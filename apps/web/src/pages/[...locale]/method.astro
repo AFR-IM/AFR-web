@@ -186,7 +186,7 @@ const FAQ = {
       a: 'Allow the known AI crawler families in robots.txt instead of blocking them, keep the homepage reachable without JavaScript or a login wall, publish a sitemap and an llms.txt file, mark up your content with JSON-LD, keep exactly one clear h1 plus a meta description, and publish a documented API with agent instructions at /agents.md. The check tables above list every sub-check with its points.',
     },
     {
-      q: 'What do the grades A through F mean?',
+      q: 'What do the grades A, B, C, D and F mean?',
       a: 'Grades are coordinates on an openness scale: A (75–100) is open to AI crawlers and agents, B and C are partially open, D is mostly closed, and F (0–24) has few observed positive signals. They describe technical openness to automated visitors, not the quality of the site\'s content.',
     },
     {
@@ -208,7 +208,7 @@ const FAQ = {
       a: '在 robots.txt 中显式放行已知的 AI 爬虫家族而不是屏蔽；保证首页不依赖 JS、无登录墙即可读；发布 sitemap 与 llms.txt；用 JSON-LD 标注内容；全页只有一个清晰的 h1 与 meta description；再公开一份有文档的 API 与 /agents.md Agent 指令。上面的子项表列出了每个子项及其分值。',
     },
     {
-      q: 'A 到 F 的等级是什么意思？',
+      q: 'A、B、C、D、F 等级是什么意思？',
       a: '等级是开放度坐标：A（75–100）对 AI 爬虫与智能体完全开放，B、C 部分开放，D 大部分关闭，F（0–24）表示本次观察到的正向信号较少。它描述的是对自动访问者的技术开放度，不是内容质量。',
     },
     {
@@ -236,7 +236,19 @@ const faqJsonLd = JSON.stringify({
       <p class="eyebrow mono">{AFR_METHOD.engineVersion} · {P.rowStandard} {AFR_METHOD.revision}</p>
       <h1>{P.title}</h1>
       <p class="lede">{P.intro}</p>
-      <nav class="toc" aria-label="contents">
+    </header>
+
+    {/* Sticky contents bar — the document is 6,290px (9,008px on phones), so
+        the TOC stays reachable under the nav the whole way down; on phones it
+        collapses to a toggle and floats as a panel over the content. The
+        inline script marks JS availability during parse (before first paint),
+        so no-JS readers keep the expanded chips — never a dead toggle. */}
+    <script is:inline>document.documentElement.classList.add('js-toc');</script>
+    <nav class="toc" aria-label={isZh ? '目录' : 'Contents'} data-toc>
+      <button class="toc-toggle mono" type="button" data-toc-toggle aria-expanded="false">
+        {isZh ? '目录' : 'Contents'}
+      </button>
+      <div class="toc-body" data-toc-body>
         {
           sectionIds.map((id, i) => (
             <a class="chip" href={`#${id}`}>
@@ -244,12 +256,31 @@ const faqJsonLd = JSON.stringify({
             </a>
           ))
         }
-      </nav>
-    </header>
+      </div>
+    </nav>
+    <script>
+      // sticky TOC: collapse/expand below 768px (desktop keeps the chips up)
+      const toc = document.querySelector('[data-toc]');
+      if (toc) {
+        const btn = toc.querySelector('[data-toc-toggle]');
+        const setOpen = (open: boolean) => {
+          toc.classList.toggle('open', open);
+          btn?.setAttribute('aria-expanded', String(open));
+        };
+        btn?.addEventListener('click', () => setOpen(!toc.classList.contains('open')));
+        toc.querySelectorAll('[data-toc-body] a').forEach((a) =>
+          a.addEventListener('click', () => setOpen(false)),
+        );
+      }
+    </script>
 
     <!-- Scoring release notes — filled client-side from /api/v1/method when an
          operator has published one; stays hidden otherwise (no build-time fetch). -->
-    <section class="sec release" id="method-release" hidden>
+    <section class="sec release" id="method-release" hidden
+      data-locale={locale}
+      data-notes-fallback={isZh
+        ? '此版本的发布说明目前没有中文版本——完整记录见 /api/v1/method。'
+        : 'These release notes are not published in English yet — the full record is at /api/v1/method.'}>
       <h2>{L.ui.methodRelease}</h2>
       <p class="release-ver">
         <span class="mono" id="method-release-engine"></span>
@@ -268,7 +299,31 @@ const faqJsonLd = JSON.stringify({
             const notes = document.getElementById('method-release-notes');
             if (!box || !engine || !notes) return;
             engine.textContent = release.engineVersion;
-            notes.textContent = typeof release.notes === 'string' ? release.notes : '';
+            // The API publishes one bilingual blob (zh paragraph + en
+            // paragraph, \n-separated). Pick the current locale's lines —
+            // a zh page must never render the English paragraph and vice
+            // versa; an explicit notes_en / notes_zh field wins if the API
+            // ever grows one. Single-language note → neutral fallback line.
+            const lang = box.getAttribute('data-locale') === 'zh-CN' ? 'zh' : 'en';
+            const hasCjk = (s) => /[\u3400-\u9fff\uf900-\ufaff]/.test(s);
+            const explicit = release[`notes_${lang}`];
+            const raw =
+              typeof explicit === 'string'
+                ? explicit
+                : typeof release.notes === 'string'
+                  ? release.notes
+                  : '';
+            if (raw) {
+              const lines = raw.split('\n');
+              const picked =
+                lang === 'zh'
+                  ? lines.filter((l) => hasCjk(l))
+                  : lines.filter((l) => !hasCjk(l));
+              notes.textContent =
+                picked.join('\n').trim() || box.getAttribute('data-notes-fallback') || '';
+            } else {
+              notes.textContent = '';
+            }
             box.hidden = false;
           })
           .catch(() => {});
@@ -495,10 +550,29 @@ const faqJsonLd = JSON.stringify({
     color: var(--text-2);
   }
   .toc {
+    position: sticky;
+    top: var(--nav-h);
+    z-index: 30;
+    margin: 4px 0 26px;
+    padding: 10px 0;
+    background: var(--bg-ink);
+    border-bottom: 1px solid var(--line);
+  }
+  .toc-body {
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
-    margin-top: 18px;
+  }
+  .toc-toggle {
+    display: none;
+    width: 100%;
+    padding: 7px 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r-1);
+    color: var(--text-1);
+    font-size: 12.5px;
+    text-align: left;
   }
   .toc .chip {
     font-size: 12px;
@@ -515,7 +589,7 @@ const faqJsonLd = JSON.stringify({
     border-radius: var(--radius);
     padding: 26px 26px 24px;
     margin-bottom: 20px;
-    scroll-margin-top: 84px;
+    scroll-margin-top: calc(var(--nav-h) + 64px);
   }
   .sec h2 {
     font-size: 22px;
@@ -775,6 +849,30 @@ const faqJsonLd = JSON.stringify({
   }
 
   @media (max-width: 767px) {
+    .toc {
+      padding: 8px 0;
+      margin-bottom: 20px;
+    }
+    /* JS present → collapse behind the toggle and float the chips as a
+       panel; without JS the inline marker never lands and the chips simply
+       stay expanded (never a dead end) */
+    :global(.js-toc) .toc-toggle {
+      display: block;
+    }
+    :global(.js-toc) .toc-body {
+      display: none;
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 100%;
+      padding: 10px;
+      background: var(--bg-surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+    }
+    :global(.js-toc) .toc.open .toc-body {
+      display: flex;
+    }
     .sec {
       padding: 20px 16px;
     }

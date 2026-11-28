@@ -3,7 +3,7 @@
 // Outline pill only; the tag sits next to the grade and never penalizes it.
 
 import type { StrategyTag as StrategyTagType } from '../../data/types.ts';
-import { getCatalog } from '../../i18n/loader.ts';
+import { getCatalog, strategyDisplayLabel } from '../../i18n/loader.ts';
 
 interface Props {
   tag: StrategyTagType;
@@ -13,7 +13,7 @@ interface Props {
 const { tag, locale } = Astro.props;
 const L = getCatalog(locale);
 const entry = L.strategies[tag];
-const label = entry?.label ?? tag;
+const label = strategyDisplayLabel(L, tag);
 const desc = entry?.desc ?? '';
 const colorVar =
   tag === 'AI-Open'
@@ -43,7 +43,7 @@ const colorTextVar =
   class="tag mono"
   style={`--tag-color:${colorVar};--tag-color-text:${colorTextVar};`}
   title={desc}
-  aria-label={`${label} — ${desc}`}
+  aria-label={`${entry?.label ?? tag} — ${desc}`}
 >
   {label}
 </span>

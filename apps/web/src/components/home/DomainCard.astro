@@ -10,7 +10,7 @@
 // data-lang / data-search), so pages never have to style child markup.
 
 import GradeRing from '../grade/GradeRing.astro';
-import { getCatalog, pathFor, type Locale } from '../../i18n/loader.ts';
+import { getCatalog, pathFor, strategyDisplayLabel, type Locale } from '../../i18n/loader.ts';
 import type { SiteCard } from '../../data/types.ts';
 import { gradeVar } from '../../utils/grade.ts';
 
@@ -27,7 +27,7 @@ const catName = site.category ? (L.categories[site.category]?.name ?? site.categ
 // "other" (Uncategorized) carries no signal — its chip is never rendered
 // (kept in data-cat so page filtering still works).
 const showCat = Boolean(catName && site.category !== 'other');
-const strategy = L.strategies[site.strategyTag]?.label ?? site.strategyTag;
+const strategy = strategyDisplayLabel(L, site.strategyTag);
 const href = pathFor(locale, `/site/${site.domain}`);
 const searchBlob = [site.domain, site.title ?? '', ...(site.tags ?? [])]
   .join(' ')

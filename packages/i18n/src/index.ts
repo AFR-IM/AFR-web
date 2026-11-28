@@ -20,7 +20,7 @@ export interface Catalog {
   checks: Record<string, string>; // engine check id -> localized name
   layers: Record<string, string>; // 'L1' | 'L2' | 'L3' -> name
   grades: Record<string, { label: string; slogan: string }>;
-  strategies: Record<string, { label: string; desc: string }>;
+  strategies: Record<string, { label: string; desc: string; gloss: string }>;
   categories: Record<string, { name: string; blurb: string }>; // 14 slugs
 }
 
@@ -436,27 +436,34 @@ const en: Catalog = {
     F: { label: 'AI-Closed', slogan: 'Closed' },
   },
 
-  // Spec §3.2 A1 StrategyTag — shown alongside the grade, never used to shame
+  // Spec §3.2 A1 StrategyTag — shown alongside the grade, never used to shame.
+  // `gloss` is a short native-language hint appended to the canonical English
+  // label on non-English pages (empty in en → the label renders alone).
   strategies: {
     'AI-Open': {
       label: 'AI-Open',
       desc: 'Allows every AI crawler: search, hybrid, and training.',
+      gloss: '',
     },
     'Middle-Path': {
       label: 'Middle-Path',
       desc: 'Allows search-type crawlers, blocks training crawlers.',
+      gloss: '',
     },
     'Training-Open': {
       label: 'Training-Open',
       desc: 'Allows training crawlers while restricting search-type crawlers.',
+      gloss: '',
     },
     'AI-Closed': {
       label: 'AI-Closed',
       desc: 'Blocks all AI crawlers site-wide.',
+      gloss: '',
     },
     Unconfigured: {
       label: 'Unconfigured',
       desc: 'No AI-specific rules in robots.txt; protocol defaults apply.',
+      gloss: '',
     },
   },
 
@@ -909,27 +916,33 @@ const zhCN: Catalog = {
     F: { label: 'AI-Closed', slogan: '封闭' },
   },
 
-  // Spec §3.2 A1 StrategyTag
+  // Spec §3.2 A1 StrategyTag — the canonical English tag stays (spec §3.2);
+  // the zh gloss keeps a Chinese page from showing a wall of English words.
   strategies: {
     'AI-Open': {
       label: 'AI-Open',
       desc: '允许全部 AI 爬虫：搜索型、混合型与训练型。',
+      gloss: '全开放',
     },
     'Middle-Path': {
       label: 'Middle-Path',
       desc: '放行搜索型爬虫，拦截训练型爬虫。',
+      gloss: '中间路线',
     },
     'Training-Open': {
       label: 'Training-Open',
       desc: '开放训练型爬虫，同时限制搜索型爬虫。',
+      gloss: '训练开放',
     },
     'AI-Closed': {
       label: 'AI-Closed',
       desc: '全站封锁所有 AI 爬虫。',
+      gloss: '全封锁',
     },
     Unconfigured: {
       label: 'Unconfigured',
       desc: 'robots.txt 无任何 AI 相关规则，按协议缺省语义处理。',
+      gloss: '未配置',
     },
   },
 
@@ -1003,4 +1016,14 @@ export const catalogs: Record<Locale, Catalog> = {
 export function getCatalog(locale?: string): Catalog {
   if (locale && Object.hasOwn(catalogs, locale)) return catalogs[locale as Locale]!;
   return catalogs.en;
+}
+
+/** Visual strategy-tag label: the canonical spec §3.2 English name, plus the
+ *  locale's short gloss when one is set (zh pages) so a Chinese page never
+ *  renders a wall of English tags. aria-labels keep the raw `label` — the
+ *  gloss is a visual aid only. */
+export function strategyDisplayLabel(catalog: Catalog, tag: string): string {
+  const entry = catalog.strategies[tag];
+  if (!entry) return tag;
+  return entry.gloss ? `${entry.label} · ${entry.gloss}` : entry.label;
 }

@@ -29,7 +29,7 @@ import RescanButton from '../../../components/detail/RescanButton.astro';
 import TorchBadge from '../../../components/detail/TorchBadge.astro';
 import TorchBoost from '../../../components/detail/TorchBoost.astro';
 import PromoCard from '../../../components/detail/PromoCard.astro';
-import { getCatalog, pathFor, toLocale, type Locale } from '../../../i18n/loader.ts';
+import { getCatalog, pathFor, strategyDisplayLabel, toLocale, type Locale } from '../../../i18n/loader.ts';
 import { uiText } from '../../../components/home/fallbacks.ts';
 import { loadRuntimeDetail } from '../../../data/runtime-detail.ts';
 import type { SiteDetail } from '../../../data/types.ts';
@@ -75,7 +75,7 @@ Astro.response.headers.set(
 const isPending = site?.grade === 'Pending';
 const gc = site ? gradeTextVar(site.grade) : 'var(--text-3)'; // ring label text
 const gradeInfo = site ? L.grades[site.grade] : undefined;
-const strategyLabel = site ? (L.strategies[site.strategyTag]?.label ?? site.strategyTag) : '';
+const strategyLabel = site ? strategyDisplayLabel(L, site.strategyTag) : '';
 const scannedAt = site
   ? new Date(site.scannedAt).toISOString().replace('T', ' ').slice(0, 16) + ' UTC'
   : '';

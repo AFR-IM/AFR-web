@@ -60,7 +60,7 @@ const websiteJsonLd = {
   alternateName: 'AI-Friendliness Rating',
   url: 'https://afr.im/',
   description:
-    'Objective AI-friendliness ratings for every website — open, reproducible A–F grades for how open a site is to AI crawlers and agents.',
+    'Objective AI-friendliness ratings for every website — open, reproducible A, B, C, D and F grades for how open a site is to AI crawlers and agents.',
   inLanguage: ['en', 'zh-CN'],
   publisher: {
     '@type': 'Organization',
@@ -70,7 +70,7 @@ const websiteJsonLd = {
   },
 };
 
-const CRUMB_NAMES: Record<string, string> = {
+const CRUMB_NAMES_EN: Record<string, string> = {
   method: 'Method',
   categories: 'Categories',
   category: 'Category',
@@ -84,6 +84,23 @@ const CRUMB_NAMES: Record<string, string> = {
   offline: 'Offline',
   site: 'Site',
 };
+// zh breadcrumb names — a zh page must not hand search engines / screen
+// readers English node names (review batch 3, VI P2)
+const CRUMB_NAMES_ZH: Record<string, string> = {
+  method: '方法',
+  categories: '分类',
+  category: '分类',
+  search: '搜索',
+  submit: '提交',
+  about: '关于',
+  bot: '爬虫礼仪',
+  badge: '徽章',
+  pro: 'AFR Pro',
+  docs: 'API 文档',
+  offline: '离线',
+  site: '站点',
+};
+const CRUMB_NAMES = isZh ? CRUMB_NAMES_ZH : CRUMB_NAMES_EN;
 const pathSegments = path.split('/').filter(Boolean).filter((s) => s !== 'zh-CN');
 const breadcrumbJsonLd =
   pathSegments.length > 0

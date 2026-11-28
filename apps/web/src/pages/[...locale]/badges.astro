@@ -30,10 +30,11 @@ const PROSE = {
     intro:
       'A badge is a live link to your report card: the ring, the grade and the score are served by AFR.IM from real scan data, and clicking it opens the full evidence chain on the detail page.',
     galleryTitle: 'Badge gallery',
-    galleryIntro: 'One badge per grade — A through F. The ring fills to the score, the letter and the number are the real rating.',
+    galleryIntro: 'One badge per grade — A, B, C, D and F. The ring fills to the score, the letter and the number are the real rating.',
     embedTitle: 'Embed code',
     embedIntro: 'Copy the HTML or Markdown snippet. Both point at the official badge URL and back to your report.',
-    showCase: 'Example for github.com (grade A)',
+    showCase:
+      'Example for github.com (grade A) — swap <domain> for your own domain (e.g. your-site.com) to embed your badge.',
     fraudTitle: 'How to verify a badge',
     fraudIntro: 'Official badges are only ever served from AFR.IM. Anything else is decoration, not a rating.',
     fraudItems: [
@@ -55,10 +56,10 @@ const PROSE = {
     intro:
       '徽章是通往你检测报告的活链接：圆环、等级与分数由 AFR.IM 依据真实扫描数据提供，点击徽章即回到详情页查看完整证据链。',
     galleryTitle: '徽章样式总览',
-    galleryIntro: '每个等级一枚——A 到 F。圆环按分数填充，字母与数字就是真实评级。',
+    galleryIntro: '每个等级一枚——A、B、C、D、F。圆环按分数填充，字母与数字就是真实评级。',
     embedTitle: '嵌入代码',
     embedIntro: '复制 HTML 或 Markdown 片段，两者都指向官方徽章地址并链回你的报告页。',
-    showCase: '以 github.com 为例（A 级）',
+    showCase: '以 github.com 为例（A 级）——把 <domain> 换成你自己的域名（如 your-site.com）即可嵌入你的徽章。',
     fraudTitle: '如何校验徽章真伪',
     fraudIntro: '官方徽章一律从 AFR.IM 提供——任何其他来源都只是装饰，不是评级。',
     fraudItems: [
@@ -121,7 +122,9 @@ const showcase = 'github.com';
       <h2>{P.embedTitle}</h2>
       <p class="sec-intro">{P.embedIntro}</p>
       <p class="showcase mono">{P.showCase}</p>
-      <BadgeEmbed domain={showcase} grade="A" locale={locale} badgeHref={href('/badges')} />
+      {/* This page IS the badge gallery — never link the embed card back to
+          itself; the flow starts at the snippet above (review batch 3, P1). */}
+      <BadgeEmbed domain={showcase} grade="A" locale={locale} showGalleryLink={false} />
     </section>
 
     <section class="sec">

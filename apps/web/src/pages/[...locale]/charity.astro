@@ -48,8 +48,6 @@ const COPY = {
   beneficiariesTitleZh: '受益人名单',
   beneficiariesEmpty: T('No beneficiary list has been published yet.', '受益人名单尚未发布。'),
   directionLabel: T('Direction', '用途'),
-  countdownTpl: T('Beneficiary list published — execution in {n} days.', '受益人名单已公示——还有 {n} 天执行。'),
-  countdownSoon: T('Beneficiary list published — execution within a day.', '受益人名单已公示——24 小时内执行。'),
   addressesTitle: 'Receiving addresses',
   addressesTitleZh: '收款地址',
   poolAddressLabel: T('Charity pool address (primary)', '公益池收款地址（主）'),
@@ -58,6 +56,7 @@ const COPY = {
   historyTitle: 'Address history',
   historyTitleZh: '地址变更历史',
   historyEmpty: T('No address has been published yet.', '尚未发布任何收款地址。'),
+  addressesEmpty: T('No receiving address has been published yet.', '尚未发布任何收款地址。'),
   historyHeads: [T('Address', '地址'), T('Fingerprint', '指纹'), T('Published', '发布时间')],
   ledgerTitle: 'Ledger',
   ledgerTitleZh: '台账',
@@ -134,9 +133,9 @@ const COPY = {
           <dd class="mono" data-charity-fingerprint></dd>
         </div>
       </dl>
-      <p class="ch-empty" data-charity-addresses-empty>{COPY.historyEmpty}</p>
+      <p class="ch-empty" data-charity-addresses-empty>{COPY.addressesEmpty}</p>
 
-      <h3 class="ch-sub">{isZh ? COPY.historyTitleZh : COPY.historyTitle}</h3>
+      <h3 class="ch-sub" data-charity-history-title hidden>{isZh ? COPY.historyTitleZh : COPY.historyTitle}</h3>
       <div class="ch-table-wrap" data-charity-history-wrap hidden>
         <table class="ch-table">
           <thead>
@@ -453,12 +452,23 @@ const COPY = {
       return parsed.toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
     };
 
+    // A failed fetch must never keep the build-time "…yet" assertions — they
+    // claim knowledge we no longer have. Swap every visible empty state for a
+    // neutral unavailable line instead (review batch 3, charity P1).
+    const EMPTY_UNAVAILABLE = isZh
+      ? '实时数据暂不可用——此处不作任何数值断言，恢复后自动刷新。'
+      : 'Live data is unavailable right now — no figures are asserted here until the API responds.';
+    const markUnavailable = (sels: string[]) => {
+      for (const sel of sels) {
+        const el = root.querySelector<HTMLElement>(sel);
+        if (el && !el.hidden) el.textContent = EMPTY_UNAVAILABLE;
+      }
+    };
+
     void (async () => {
       const [charity, ledger] = await Promise.all([fetchCharity(), fetchCharityLedger()]);
-      let loaded = false;
 
       if (charity) {
-        loaded = true;
         const { raised, target, publishedUntil } = charity.torch;
         if (raised > 0) {
           const pct = Math.min(100, Math.round((raised / target) * 100));
@@ -530,17 +540,18 @@ const COPY = {
           }
           show('[data-charity-history-wrap]');
           hide('[data-charity-history-empty]');
+          show('[data-charity-history-title]');
         } else if (charity.charityPool || charity.promoWallet) {
           const empty = root.querySelector<HTMLElement>('[data-charity-history-empty]');
           if (empty) {
             empty.textContent = isZh ? '尚无地址变更记录。' : 'No address change has been recorded.';
             empty.hidden = false;
+            show('[data-charity-history-title]');
           }
         }
       }
 
       if (ledger) {
-        loaded = true;
         const note = root.querySelector<HTMLElement>('[data-charity-ledger-note]');
         if (note) {
           note.textContent = ledger.generatedAt
@@ -594,7 +605,15 @@ const COPY = {
         }
       }
 
-      if (!loaded) show('[data-charity-load-error]');
+      if (!charity) {
+        markUnavailable([
+          '[data-charity-pool-empty]',
+          '[data-charity-beneficiaries-empty]',
+          '[data-charity-addresses-empty]',
+        ]);
+      }
+      if (!ledger) markUnavailable(['[data-charity-ledger-empty]']);
+      if (!charity || !ledger) show('[data-charity-load-error]');
     })();
   }
 </script>

@@ -5,7 +5,8 @@
 // the URL (?grade=B) — the anchors keep working as plain links without JS.
 // Counts never live inside a segment: they sit in a wrapping legend grid below
 // (one cell per grade), so nothing overlaps even at 360px.
-// Below 480px the bar becomes five vertically stacked rows.
+// The bar keeps a single proportional row at every width — a phone splits it
+// into five stacked rows, the proportion reading disappears (review batch 3).
 
 import { getCatalog, pathFor, type Locale } from '../../i18n/loader.ts';
 import type { Distribution, Grade } from '../../data/types.ts';
@@ -177,19 +178,12 @@ const countOf = (g: Grade): number => distribution[g] ?? 0;
     color: var(--text-2);
   }
 
-  /* <480px: five vertically stacked rows */
+  /* <480px: still one proportional row — only the bar shortens and the
+     tooltip anchors to the segment's left edge so it can never overflow
+     the viewport */
   @media (max-width: 479px) {
-    .bar {
-      flex-direction: column;
-      gap: 6px;
-    }
     .seg {
-      flex: 0 0 auto;
-      width: var(--share);
-      min-width: 88px;
-      height: 34px;
-      justify-content: flex-start;
-      padding-inline: 10px;
+      height: 44px;
     }
     .seg-tip {
       left: 0;

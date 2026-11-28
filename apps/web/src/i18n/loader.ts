@@ -5,11 +5,12 @@
 import {
   catalogs,
   getCatalog as getBaseCatalog,
+  strategyDisplayLabel,
   type Catalog,
   type Locale,
 } from '../../../../packages/i18n/src/index.ts';
 
-export { catalogs };
+export { catalogs, strategyDisplayLabel };
 export type { Catalog, Locale };
 
 export const LOCALES: Locale[] = ['en', 'zh-CN'];

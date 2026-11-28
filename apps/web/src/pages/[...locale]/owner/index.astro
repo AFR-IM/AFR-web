@@ -32,8 +32,8 @@ const P = {
   howTitle: T('How it works', '使用方式'),
   how: [
     T(
-      'Open any of your sites’ owner workspace in this browser — the confirmed mailbox leaves a management token here, and the panel finds every site under the same address.',
-      '先在本浏览器打开任意一个站点的站主工作区——确认邮箱时留下的管理令牌会存在这里，面板据此找到同一名下的全部站点。',
+      'On your site’s report page open the owner workspace (the “Site owner” section) and confirm the owner mailbox — the confirmed mailbox leaves a management token in this browser, and this panel finds every site under the same address.',
+      '在站点报告页打开「站主管理」并确认站主邮箱——确认时留下的管理令牌会存在本浏览器，面板据此找到同一名下的全部站点。',
     ),
     T(
       'No token here yet? Paste a management token below. It is kept only in this browser.',
@@ -52,10 +52,16 @@ const P = {
     'Stored tokens no longer work — re-confirm the mailbox on one of your sites.',
     '本机保存的令牌已失效——请在任一站点重新确认站主邮箱。',
   ),
-  emptyText: T(
-      'No management token on this device yet — open one of your sites’ owner workspace first, or paste a token above.',
-      '本机还没有管理令牌——先打开一个你站点的站主工作区，或在上方粘贴令牌。',
-    ),
+  emptyText: T('No management token on this device yet.', '本机还没有管理令牌。'),
+  emptyHint: T(
+    'A management token comes from your site’s owner workspace: report page → “Site owner” → confirm the mailbox — the token is stored in this browser only.',
+    '管理令牌来自站点的站主工作区：报告页 →「站主管理」→ 确认站主邮箱——令牌只保存在这台浏览器里。',
+  ),
+  emptyFind: T('Find my site →', '查找我的站点 →'),
+  emptySubmit: T('Submit a site for scanning →', '提交扫描 →'),
+  emptyInput: T('Paste a manage-… token first.', '请先粘贴 manage- 开头的令牌。'),
+  revealTok: T('Show token', '显示令牌'),
+  hideTok: T('Hide token', '隐藏令牌'),
   loadError: T('Could not read that token — check it and try again.', '无法读取该令牌——请检查后重试。'),
   colSite: T('Site', '站点'),
   colGrade: T('Rating', '评级'),
@@ -82,7 +88,7 @@ const P = {
     data-notify-on={P.notifyOn} data-notify-off={P.notifyOff}
     data-open={P.openText} data-bind={P.bindText}
     data-delisted={P.delistedText} data-status-error={P.statusError}
-    data-msg-stale={P.staleText}>
+    data-msg-stale={P.staleText} data-msg-empty-input={P.emptyInput}>
     <header class="hero">
       <p class="eyebrow mono">AFR.IM</p>
       <h1>{P.title}</h1>
@@ -100,6 +106,9 @@ const P = {
           <input class="tok-input mono" id="owner-token" name="token" type="password"
             autocomplete="off" spellcheck="false" placeholder={P.inputPlaceholder}
             aria-describedby="tok-status"></input>
+          <button class="btn btn-ghost tok-reveal" type="button" data-token-reveal
+            aria-pressed="false" aria-label={P.revealTok} title={P.revealTok}
+            data-label-show={P.revealTok} data-label-hide={P.hideTok}>{P.revealTok}</button>
           <button class="btn" type="submit" data-token-submit>{P.useText}</button>
         </div>
       </form>
@@ -121,7 +130,14 @@ const P = {
           <tbody data-panel-body></tbody>
         </table>
       </div>
-      <p class="empty" data-panel-empty>{P.emptyText}</p>
+      <p class="empty" data-panel-empty>
+        {P.emptyText}
+        <span class="empty-hint">{P.emptyHint}</span>
+        <span class="empty-actions">
+          <a href={href('/search')}>{P.emptyFind}</a>
+          <a href={href('/submit')}>{P.emptySubmit}</a>
+        </span>
+      </p>
     </section>
   </div>
 </Base>
@@ -282,6 +298,26 @@ const P = {
     color: var(--text-3);
     line-height: 1.7;
   }
+  .empty-hint {
+    display: block;
+    margin-top: 6px;
+    max-width: 64ch;
+  }
+  .empty-actions {
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+  }
+  .empty-actions a {
+    color: var(--brand-link);
+    font-size: 13px;
+  }
+  .tok-reveal {
+    padding: 8px 12px;
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
   @media (max-width: 767px) {
     .sec {
       padding: 18px 16px;
@@ -317,6 +353,22 @@ const P = {
     const form = page.querySelector<HTMLFormElement>('[data-token-form]');
     const input = page.querySelector<HTMLInputElement>('input[name="token"]');
     const submit = page.querySelector<HTMLButtonElement>('[data-token-submit]');
+    const reveal = page.querySelector<HTMLButtonElement>('[data-token-reveal]');
+
+    // show/hide the pasted token — it is stored in this browser only, so
+    // letting the owner read it back beats retyping a blind paste
+    reveal?.addEventListener('click', () => {
+      if (!input) return;
+      const showing = input.type === 'password';
+      input.type = showing ? 'text' : 'password';
+      reveal.setAttribute('aria-pressed', String(showing));
+      const label = attr(showing ? 'data-label-hide' : 'data-label-show');
+      if (label) {
+        reveal.textContent = label;
+        reveal.setAttribute('aria-label', label);
+        reveal.title = label;
+      }
+    });
 
     const rows = new Map<string, PanelRow>();
     let loading = false;
@@ -461,7 +513,8 @@ const P = {
       e.preventDefault();
       const token = (input?.value ?? '').trim();
       if (!token) {
-        say(attr('data-msg-error'), 'error');
+        // empty ≠ invalid: say what is missing instead of blaming the token
+        say(attr('data-msg-empty-input') || attr('data-msg-error'), 'error');
         return;
       }
       if (input) input.value = '';

@@ -42,16 +42,52 @@ const PROSE = {
     rateBody:
       'GET endpoints are free of keys and limits beyond normal politeness — identify yourself, keep to about one request per second, and cache responses (see /agents.md). POST /api/v1/submissions allows 5 requests per IP per day; POST /api/v1/search-scan allows 10 per IP per day. Badge images are cached upstream for one hour.',
     humanTitle: 'Human verification',
-    humanBody:
-      'The two POST endpoints above are protected by Cloudflare Turnstile: the request body must carry a "turnstile_token" that a browser widget minted on the AFR forms. A missing, expired or foreign token is answered 400 { "error": "turnstile_failed" } — no scan is queued and no rate-limit budget is spent. The widget is rendered by the site itself (afr.im/submit and the search page); the secret never leaves the server. An AI agent that cannot run a browser widget can instead send the "X-AFR-Agent-Key" request header: a key issued by AFR and not revoked skips the human check — for the site the key was issued for, while a key issued without a site skips it for every site (site owners issue one from their owner panel; others ask AFR).',
+    humanBody: [
+      'The two POST endpoints above are protected by Cloudflare Turnstile: the request body must carry a "turnstile_token" that a browser widget minted on the AFR forms. A missing, expired or foreign token is answered 400 { "error": "turnstile_failed" } — no scan is queued and no rate-limit budget is spent. The widget is rendered by the site itself (afr.im/submit and the search page); the secret never leaves the server.',
+      'An AI agent that cannot run a browser widget can instead send the "X-AFR-Agent-Key" request header: a key issued by AFR and not revoked skips the human check — for the site the key was issued for, while a key issued without a site skips it for every site (site owners issue one from their owner panel; others ask AFR).',
+    ],
     backToMethod: 'Read the AFR standard',
     botLink: 'What our own scanner fetches',
     ownerTitle: 'Owner mailbox (score-change notifications)',
-    ownerBody:
-      'A site owner can register one mailbox per domain and receive a mail when the AFR rating of that domain changes. Three locks guard it, and all three must open: (1) domain control — AFR hands out a challenge and reads it back from the domain itself (DNS TXT record, /.well-known/afr-mail.txt, or a homepage meta tag); (2) mailbox control — AFR mails a single-use confirmation link to that address; (3) the management token — that confirmation returns the token exactly once, and every later read or notification switch has to present it. The address is stored encrypted and is only ever reported masked (o***@example.com). The management token is never shown a second time: keep it (the AFR panel stores it in your own browser, nothing else does) — if you lose it, POST /api/v1/owners/email/recover hands out a new one: it re-proves domain control with a fresh challenge, mails the reset to the confirmed address only, and rotates the token so the old one stops working. Both write endpoints are gated by the same human check as the scans: the body carries "turnstile_token" (action afr_owner_email), a missing token is answered 400 { "error": "turnstile_failed" }, and the X-AFR-Agent-Key header skips the check for agents (scoped to the site the key was issued for; keys issued without a site are universal). Limits: 3 challenges and 3 registrations per domain per day, 5 per IP per hour.',
+    ownerIntro:
+      'A site owner can register one mailbox per domain and receive a mail when the AFR rating of that domain changes. Three locks guard it, and all three must open:',
+    ownerLocks: [
+      [
+        'Domain control',
+        'AFR hands out a challenge and reads it back from the domain itself — a DNS TXT record, a /.well-known/afr-mail.txt file, or a homepage meta tag.',
+      ],
+      ['Mailbox control', 'AFR mails a single-use confirmation link to that address.'],
+      [
+        'Management token',
+        'The confirmation returns the token exactly once, and every later read or notification switch has to present it.',
+      ],
+    ],
+    ownerAfter: [
+      'The address is stored encrypted and is only ever reported masked (o***@example.com).',
+      'The management token is never shown a second time: keep it — the AFR panel stores it in your own browser, nothing else does. If you lose it, POST /api/v1/owners/email/recover hands out a new one: it re-proves domain control with a fresh challenge, mails the reset to the confirmed address only, and rotates the token so the old one stops working.',
+      'Both write endpoints are gated by the same human check as the scans: the body carries "turnstile_token" (action afr_owner_email), a missing token is answered 400 { "error": "turnstile_failed" }, and the X-AFR-Agent-Key header skips the check for agents (scoped to the site the key was issued for; keys issued without a site are universal). Limits: 3 challenges and 3 registrations per domain per day, 5 per IP per hour.',
+    ],
     ownerErrorsTitle: 'Owner mailbox errors',
-    ownerErrorsBody:
-      'invalid_email and invalid_challenge (400), unknown_domain (404), challenge_not_found, challenge_email_mismatch and domain_control_failed (403 — the answer carries a per-method "checks" summary of what AFR saw on the domain), mailbox_already_verified (409) and rate_limited (429). A refused recovery answers 403 recovery_not_available — one opaque code for "this domain has no confirmed mailbox" and "this address is not the confirmed mailbox" — and 403 challenge_not_found.',
+    errColCode: 'Error code',
+    errColHttp: 'HTTP',
+    errColMeaning: 'Meaning',
+    ownerErrors: [
+      ['invalid_email · invalid_challenge', '400', 'Invalid or missing request parameters.'],
+      ['unknown_domain', '404', 'The domain is not in the directory.'],
+      [
+        'challenge_not_found · challenge_email_mismatch · domain_control_failed',
+        '403',
+        'Domain control did not pass — the answer carries a per-method "checks" summary of what AFR saw on the domain.',
+      ],
+      ['mailbox_already_verified', '409', 'Another mailbox is already confirmed for this domain.'],
+      ['rate_limited', '429', 'The per-domain or per-IP budget is spent.'],
+      [
+        'recovery_not_available',
+        '403',
+        'One opaque code for "this domain has no confirmed mailbox" and "this address is not the confirmed mailbox".',
+      ],
+      ['challenge_not_found (recover)', '403', 'The recovery challenge is missing, expired or not published on the domain.'],
+    ],
   },
   'zh-CN': {
     title: 'API 文档',
@@ -74,16 +110,45 @@ const PROSE = {
     rateBody:
       'GET 端点无需密钥，除常规礼貌性要求外无限制——标明身份、约每秒一次、缓存响应（见 /agents.md）。POST /api/v1/submissions 为每 IP 每天 5 次；POST /api/v1/search-scan 为每 IP 每天 10 次。徽章图片上游缓存 1 小时。',
     humanTitle: '人机校验',
-    humanBody:
-      '上述两个 POST 端点由 Cloudflare Turnstile 保护：请求体必须携带由 AFR 表单上的浏览器组件生成的 "turnstile_token"。缺少、过期或不对应的 token 返回 400 { "error": "turnstile_failed" }——不入队，也不消耗限额。组件由本站自身渲染（afr.im/submit 与搜索页），secret 不会离开服务器。无法运行浏览器组件的 AI agent 可改用 "X-AFR-Agent-Key" 请求头：由 AFR 签发且未撤销的 key 可跳过人机校验——豁免限定在 key 所属站点，未绑定站点签发的 key 通用于所有站点（站主可在站主面板自助签发同一把 key，其他人向 AFR 申请）。',
+    humanBody: [
+      '上述两个 POST 端点由 Cloudflare Turnstile 保护：请求体必须携带由 AFR 表单上的浏览器组件生成的 "turnstile_token"。缺少、过期或不对应的 token 返回 400 { "error": "turnstile_failed" }——不入队，也不消耗限额。组件由本站自身渲染（afr.im/submit 与搜索页），secret 不会离开服务器。',
+      '无法运行浏览器组件的 AI agent 可改用 "X-AFR-Agent-Key" 请求头：由 AFR 签发且未撤销的 key 可跳过人机校验——豁免限定在 key 所属站点，未绑定站点签发的 key 通用于所有站点（站主可在站主面板自助签发同一把 key，其他人向 AFR 申请）。',
+    ],
     backToMethod: '阅读 AFR 标准',
     botLink: '我们自己的扫描器抓取什么',
     ownerTitle: '站主邮箱（评分变化通知）',
-    ownerBody:
-      '站主可为每个域名登记一个邮箱，在该域名的 AFR 评级变化时收到邮件。三道锁必须全部打开：(1) 域名控制——AFR 发出挑战码，并亲自到域名上读取（DNS TXT 记录、/.well-known/afr-mail.txt 或首页 meta 标签）；(2) 邮箱控制——AFR 向该邮箱寄出一次性确认链接；(3) 管理令牌——确认时一次性返回，之后每次读取或开关通知都必须出示它。地址加密存储，对外只以掩码形式返回（o***@example.com）。管理令牌不会第二次显示：请自行保存（AFR 面板只把它保存在你自己的浏览器里）——若已丢失，POST /api/v1/owners/email/recover 可找回：它会重新验证域名控制（新挑战码）、只把重置邮件发往已确认地址，并轮换令牌（旧令牌立即失效）。两个写接口与扫描接口共用同一人机校验：请求体携带 "turnstile_token"（action afr_owner_email），缺少 token 返回 400 { "error": "turnstile_failed" }，agent 可用 X-AFR-Agent-Key 头跳过（豁免限定在 key 所属站点；未绑定站点签发的 key 通用于所有站点）。限额：每域名每天 3 次挑战码与 3 次登记、每 IP 每小时 5 次。',
+    ownerIntro: '站主可为每个域名登记一个邮箱，在该域名的 AFR 评级变化时收到邮件。三道锁必须全部打开：',
+    ownerLocks: [
+      ['域名控制', 'AFR 发出挑战码，并亲自到域名上读取——DNS TXT 记录、/.well-known/afr-mail.txt 文件或首页 meta 标签。'],
+      ['邮箱控制', 'AFR 向该邮箱寄出一次性确认链接。'],
+      ['管理令牌', '确认时一次性返回，之后每次读取或开关通知都必须出示它。'],
+    ],
+    ownerAfter: [
+      '地址加密存储，对外只以掩码形式返回（o***@example.com）。',
+      '管理令牌不会第二次显示：请自行保存——AFR 面板只把它保存在你自己的浏览器里。若已丢失，POST /api/v1/owners/email/recover 可找回：它会重新验证域名控制（新挑战码）、只把重置邮件发往已确认地址，并轮换令牌（旧令牌立即失效）。',
+      '两个写接口与扫描接口共用同一人机校验：请求体携带 "turnstile_token"（action afr_owner_email），缺少 token 返回 400 { "error": "turnstile_failed" }，agent 可用 X-AFR-Agent-Key 头跳过（豁免限定在 key 所属站点；未绑定站点签发的 key 通用于所有站点）。限额：每域名每天 3 次挑战码与 3 次登记、每 IP 每小时 5 次。',
+    ],
     ownerErrorsTitle: '站主邮箱错误码',
-    ownerErrorsBody:
-      'invalid_email 与 invalid_challenge（400）、unknown_domain（404）、challenge_not_found、challenge_email_mismatch 与 domain_control_failed（403——响应附带平台在域名上看到情况的逐方式 "checks" 摘要）、mailbox_already_verified（409）以及 rate_limited（429）。找回被拒时返回 403 recovery_not_available（“无已确认邮箱”与“地址不匹配”共用同一个不透明错误码）与 403 challenge_not_found。',
+    errColCode: '错误码',
+    errColHttp: 'HTTP',
+    errColMeaning: '含义',
+    ownerErrors: [
+      ['invalid_email · invalid_challenge', '400', '请求参数无效或缺失。'],
+      ['unknown_domain', '404', '该域名不在目录中。'],
+      [
+        'challenge_not_found · challenge_email_mismatch · domain_control_failed',
+        '403',
+        '域名控制未通过——响应附带平台在域名上看到情况的逐方式 "checks" 摘要。',
+      ],
+      ['mailbox_already_verified', '409', '该域名已确认过另一个邮箱。'],
+      ['rate_limited', '429', '该域名或该 IP 的限额已用尽。'],
+      [
+        'recovery_not_available',
+        '403',
+        '一个不透明错误码，同时代表“该域名没有已确认邮箱”与“该地址不是已确认邮箱”。',
+      ],
+      ['challenge_not_found（找回）', '403', '找回挑战码缺失、过期或未发布在域名上。'],
+    ],
   },
 } as const;
 
@@ -555,6 +620,44 @@ const endpoints: Endpoint[] = [
     example: `{ "deleted": true }`,
   },
 ];
+
+/* ── table of contents: section anchors + grouped endpoint deep links ── */
+const tocSections = [
+  { id: 'base', label: P.baseTitle },
+  { id: 'reading', label: T('Reading a lookup correctly', '如何正确解读查询结果') },
+  { id: 'endpoints', label: P.endpointsTitle },
+  { id: 'errors', label: P.errorsTitle },
+  { id: 'rate', label: P.rateTitle },
+  { id: 'human', label: P.humanTitle },
+  { id: 'owner', label: P.ownerTitle },
+  { id: 'machine', label: P.machineTitle },
+];
+
+/** Stable deep-link id for one endpoint — #ep-get-api-v1-sites-domain */
+const epId = (ep: Endpoint) =>
+  `ep-${ep.method.toLowerCase()}-${ep.path
+    .replace(/[^a-z0-9]+/gi, '-')
+    .replace(/^-+|-+$/g, '')
+    .toLowerCase()}`;
+
+/** Grouping for the TOC's endpoint jump list (Directory / Scans / Owner …). */
+const groupOf = (p: string): string => {
+  if (/^\/api\/v1\/(sites|stats|categor|leaderboard)/.test(p)) return 'directory';
+  if (/^\/api\/v1\/(owners|claims|mail)/.test(p)) return 'owner';
+  if (/^\/api\/v1\/(pro|billing|compare)/.test(p)) return 'pro';
+  if (/^\/api\/v1\/(torch|promo|ads)/.test(p)) return 'ads';
+  if (/^\/api\/v1\/(submissions|search-scan|rescan|queue|verify)/.test(p)) return 'scans';
+  return 'misc';
+};
+
+const EP_GROUPS = [
+  { key: 'directory', label: T('Directory', '目录') },
+  { key: 'scans', label: T('Scans & submissions', '扫描与提交') },
+  { key: 'owner', label: T('Owner mailbox', '站主邮箱') },
+  { key: 'pro', label: T('Pro & billing', 'Pro 与计费') },
+  { key: 'ads', label: T('Advertising', '广告') },
+  { key: 'misc', label: T('Standard & misc', '标准与其他') },
+];
 ---
 
 <Base title={P.title} description={P.description}>
@@ -565,20 +668,78 @@ const endpoints: Endpoint[] = [
       <p class="lede">{P.lede}</p>
     </header>
 
-    <section class="sec">
+    {/* Sticky TOC — the document is 11,999px with 40+ endpoints; every
+        section and endpoint carries an id so any line is deep-linkable.
+        Phones collapse it behind a toggle (JS marker set during parse, so a
+        no-JS reader keeps the expanded list). */}
+    <script is:inline>document.documentElement.classList.add('js-toc');</script>
+    <nav class="toc" aria-label={isZh ? '目录' : 'Contents'} data-toc>
+      <button class="toc-toggle mono" type="button" data-toc-toggle aria-expanded="false">
+        {isZh ? '目录' : 'Contents'}
+      </button>
+      <div class="toc-body" data-toc-body>
+        <div class="toc-chips">
+          {tocSections.map((s) => <a class="chip" href={`#${s.id}`}>{s.label}</a>)}
+        </div>
+        <details class="toc-eps">
+          <summary class="mono">
+            {isZh ? '跳到某个端点' : 'Jump to an endpoint'} ({endpoints.length})
+          </summary>
+          <div class="toc-ep-groups">
+            {
+              EP_GROUPS.map((g) => {
+                const items = endpoints.filter((ep) => groupOf(ep.path) === g.key);
+                return items.length === 0 ? null : (
+                  <div class="toc-ep-group">
+                    <span class="toc-ep-h mono">{g.label}</span>
+                    <ul>
+                      {items.map((ep) => (
+                        <li>
+                          <a href={`#${epId(ep)}`}>
+                            <span class={`m m-${ep.method.toLowerCase()}`}>{ep.method}</span>
+                            <code class="mono">{ep.path}</code>
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                );
+              })
+            }
+          </div>
+        </details>
+      </div>
+    </nav>
+    <script>
+      // sticky TOC: collapse/expand below 768px (desktop keeps the chips up)
+      const toc = document.querySelector('[data-toc]');
+      if (toc) {
+        const btn = toc.querySelector('[data-toc-toggle]');
+        const setOpen = (open: boolean) => {
+          toc.classList.toggle('open', open);
+          btn?.setAttribute('aria-expanded', String(open));
+        };
+        btn?.addEventListener('click', () => setOpen(!toc.classList.contains('open')));
+        toc.querySelectorAll('[data-toc-body] a').forEach((a) =>
+          a.addEventListener('click', () => setOpen(false)),
+        );
+      }
+    </script>
+
+    <section class="sec" id="base">
       <h2>{P.baseTitle}</h2>
       <pre class="mono" tabindex="0"><code>https://afr.im</code></pre>
     </section>
 
-    <section class="sec">
+    <section class="sec" id="reading">
       <h2>{T('Reading a lookup correctly', '如何正确解读查询结果')}</h2>
-      <p class="lede">
+      <p class="body">
         {T(
-          'Three states exist, not two. A 404 means the domain was never scanned — submit it. A 200 with grade "Pending" means it was scanned but the homepage and robots.txt were both unreadable, so it cannot be scored: a detail page exists, yet the site stays out of rankings, category pages, averages, and search. A 200 with grade A–F means it is rated and listed under /c/{category}/.',
-          '状态有三种，不是两种。404 表示该域名从未被扫描——请提交它。200 且 grade 为 "Pending" 表示已扫描，但首页与 robots.txt 均不可读、无法评分：详情页存在，但站点不进入排行、分类页、平均值与搜索。200 且 grade 为 A–F 表示已评级并在 /c/{category}/ 下收录。',
+          'Three states exist, not two. A 404 means the domain was never scanned — submit it. A 200 with grade "Pending" means it was scanned but the homepage and robots.txt were both unreadable, so it cannot be scored: a detail page exists, yet the site stays out of rankings, category pages, averages, and search. A 200 with a letter grade (A, B, C, D or F) means it is rated and listed under /c/{category}/.',
+          '状态有三种，不是两种。404 表示该域名从未被扫描——请提交它。200 且 grade 为 "Pending" 表示已扫描，但首页与 robots.txt 均不可读、无法评分：详情页存在，但站点不进入排行、分类页、平均值与搜索。200 且 grade 为字母等级（A、B、C、D 或 F）表示已评级并在 /c/{category}/ 下收录。',
         )}
       </p>
-      <p class="lede">
+      <p class="body">
         {T(
           'A working report page therefore does not by itself mean a site appears in the category page you guessed — check the site\'s category and grade fields first. status "delisted" marks an entry retired on request or after a rebrand; its page stays readable for history.',
           '因此，报告页可访问本身并不等于站点出现在你猜测的分类页中——请先检查站点的 category 与 grade 字段。status 为 "delisted" 表示条目已被下架（按请求或改名后），其页面仍可读取以供历史查阅。',
@@ -586,13 +747,20 @@ const endpoints: Endpoint[] = [
       </p>
     </section>
 
-    <section class="sec">
+    <section class="sec" id="endpoints">
       <h2>{P.endpointsTitle}</h2>
       {endpoints.map((ep) => (
-        <div class="ep">
+        <div class="ep" id={epId(ep)}>
           <div class="ep-head">
             <span class={`m m-${ep.method.toLowerCase()}`}>{ep.method}</span>
             <code class="mono">{ep.path}</code>
+            <a
+              class="ep-anchor mono"
+              href={`#${epId(ep)}`}
+              aria-label={`${ep.method} ${ep.path}`}
+              title={isZh ? '此端点的深链' : 'Deep link to this endpoint'}
+            >#
+            </a>
           </div>
           <p class="ep-desc">{ep.desc}</p>
           {ep.params && <p class="ep-params mono">{ep.params}</p>}
@@ -603,35 +771,62 @@ const endpoints: Endpoint[] = [
       ))}
     </section>
 
-    <section class="sec">
+    <section class="sec" id="errors">
       <h2>{P.errorsTitle}</h2>
       <p class="body">{P.errorsBody}</p>
       <pre class="mono" tabindex="0"><code>{`{ "error": "not_found", "domain": "unknown.example" }`}</code></pre>
     </section>
 
-    <section class="sec">
+    <section class="sec" id="rate">
       <h2>{P.rateTitle}</h2>
       <p class="body">{P.rateBody}</p>
     </section>
 
-    <section class="sec">
+    <section class="sec" id="human">
       <h2>{P.humanTitle}</h2>
-      <p class="body">{P.humanBody}</p>
+      {P.humanBody.map((t) => <p class="body">{t}</p>)}
       <pre class="mono" tabindex="0"><code>{`{ "error": "turnstile_failed", "reason": "missing_token" }`}</code></pre>
     </section>
 
-    <section class="sec">
+    <section class="sec" id="owner">
       <h2>{P.ownerTitle}</h2>
-      <p class="body">{P.ownerBody}</p>
+      <p class="body">{P.ownerIntro}</p>
+      <ol class="locks">
+        {P.ownerLocks.map(([name, detail]) => (
+          <li>
+            <strong>{name}</strong> — {detail}
+          </li>
+        ))}
+      </ol>
+      {P.ownerAfter.map((t) => <p class="body">{t}</p>)}
       <h3>{P.ownerErrorsTitle}</h3>
-      <p class="body">{P.ownerErrorsBody}</p>
+      <div class="tbl-wrap">
+        <table class="errtbl">
+          <thead>
+            <tr>
+              <th>{P.errColCode}</th>
+              <th>{P.errColHttp}</th>
+              <th>{P.errColMeaning}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {P.ownerErrors.map(([code, http, meaning]) => (
+              <tr>
+                <td class="mono">{code}</td>
+                <td class="mono http">{http}</td>
+                <td>{meaning}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
       <pre class="mono" tabindex="0"><code>{`{ "error": "domain_control_failed",
   "checks": [ { "method": "dns", "detail": "no TXT record" },
               { "method": "file", "detail": "404" },
               { "method": "meta", "detail": "tag not found" } ] }`}</code></pre>
     </section>
 
-    <section class="sec">
+    <section class="sec" id="machine">
       <h2>{P.machineTitle}</h2>
       <ul class="links">
         {P.machineItems.map(([label, detail]) => (
@@ -675,12 +870,114 @@ const endpoints: Endpoint[] = [
     color: var(--text-2);
     max-width: 72ch;
   }
+
+  /* sticky TOC (section chips + grouped endpoint jump list) */
+  .toc {
+    position: sticky;
+    top: var(--nav-h);
+    z-index: 30;
+    margin: 0 0 22px;
+    padding: 10px 0;
+    background: var(--bg-ink);
+    border-bottom: 1px solid var(--line);
+  }
+  .toc-body {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: flex-start;
+    justify-content: space-between;
+  }
+  .toc-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .toc .chip {
+    font-size: 11.5px;
+  }
+  .toc-toggle {
+    display: none;
+    width: 100%;
+    padding: 7px 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r-1);
+    color: var(--text-1);
+    font-size: 12.5px;
+    text-align: left;
+  }
+  .toc-eps {
+    position: relative;
+    font-size: 11.5px;
+    flex: none;
+  }
+  .toc-eps summary {
+    cursor: pointer;
+    padding: 4px 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-1);
+    color: var(--text-2);
+    white-space: nowrap;
+    list-style: none;
+  }
+  .toc-eps summary::-webkit-details-marker {
+    display: none;
+  }
+  .toc-eps summary:hover {
+    border-color: var(--brand);
+    color: var(--brand-link);
+  }
+  .toc-ep-groups {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 6px);
+    z-index: 40;
+    min-width: 360px;
+    max-height: 46vh;
+    overflow-y: auto;
+    padding: 12px 14px;
+    background: var(--bg-surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    display: grid;
+    gap: 12px;
+  }
+  .toc-ep-h {
+    display: block;
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-3);
+    margin-bottom: 6px;
+  }
+  .toc-ep-group ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 4px;
+  }
+  .toc-ep-group a {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-2);
+  }
+  .toc-ep-group a:hover {
+    color: var(--brand-link);
+  }
+  .toc-ep-group a code {
+    overflow-wrap: anywhere;
+  }
   .sec {
     background: var(--bg-surface);
     border: 1px solid var(--line);
     border-radius: var(--radius);
     padding: 22px 24px;
     margin-bottom: 16px;
+    scroll-margin-top: calc(var(--nav-h) + 64px);
   }
   .sec h2 {
     font-size: 19px;
@@ -712,6 +1009,16 @@ const endpoints: Endpoint[] = [
   .ep {
     padding: 14px 0;
     border-bottom: 1px solid var(--line);
+    scroll-margin-top: calc(var(--nav-h) + 64px);
+  }
+  .ep-anchor {
+    margin-left: auto;
+    font-size: 13px;
+    color: var(--text-3);
+    text-decoration: none;
+  }
+  .ep-anchor:hover {
+    color: var(--brand-link);
   }
   .ep:last-child {
     border-bottom: none;
@@ -771,6 +1078,61 @@ const endpoints: Endpoint[] = [
     font-size: 12.5px;
     color: var(--text-3);
   }
+
+  /* owner mailbox: the three locks as a list, the error codes as a table */
+  .locks {
+    margin: 0 0 16px;
+    padding-left: 20px;
+    display: grid;
+    gap: 8px;
+    color: var(--text-2);
+    font-size: 14px;
+    line-height: 1.7;
+    max-width: 78ch;
+  }
+  .locks strong {
+    color: var(--text-1);
+  }
+  .tbl-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--line);
+    border-radius: var(--r-1);
+    margin-bottom: 12px;
+  }
+  .errtbl {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  .errtbl th,
+  .errtbl td {
+    text-align: left;
+    vertical-align: top;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--line);
+  }
+  .errtbl thead th {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-3);
+    font-weight: 600;
+    background: var(--bg-ink);
+  }
+  .errtbl tbody tr:last-child td {
+    border-bottom: none;
+  }
+  .errtbl td.mono {
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .errtbl td.http {
+    color: var(--text-2);
+    width: 56px;
+  }
+  .errtbl td:last-child {
+    color: var(--text-2);
+  }
   .cta {
     display: flex;
     gap: 12px;
@@ -779,6 +1141,36 @@ const endpoints: Endpoint[] = [
   }
 
   @media (max-width: 767px) {
+    /* JS present → collapse the TOC behind the toggle and float the panel;
+       without JS the marker never lands and the list stays expanded */
+    :global(.js-toc) .toc-toggle {
+      display: block;
+    }
+    :global(.js-toc) .toc-body {
+      display: none;
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 100%;
+      padding: 10px;
+      background: var(--bg-surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      flex-direction: column;
+      align-items: stretch;
+    }
+    :global(.js-toc) .toc.open .toc-body {
+      display: flex;
+    }
+    .toc-ep-groups {
+      position: static;
+      min-width: 0;
+      max-height: 40vh;
+      padding: 10px;
+    }
+    .toc-eps summary {
+      white-space: normal;
+    }
     .sec {
       padding: 18px 16px;
     }
