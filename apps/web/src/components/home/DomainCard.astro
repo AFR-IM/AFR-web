@@ -28,6 +28,10 @@ const catName = site.category ? (L.categories[site.category]?.name ?? site.categ
 // (kept in data-cat so page filtering still works).
 const showCat = Boolean(catName && site.category !== 'other');
 const strategy = strategyDisplayLabel(L, site.strategyTag);
+// Tooltip copy for the strategy chip — the localized desc from the catalog
+// ("No AI-specific rules in robots.txt…" for Unconfigured). The chip lives
+// inside the card anchor, so a title is the only honest hook (no nested <a>).
+const strategyDesc = site.strategyTag ? (L.strategies[site.strategyTag]?.desc ?? '') : '';
 const href = pathFor(locale, `/site/${site.domain}`);
 const searchBlob = [site.domain, site.title ?? '', ...(site.tags ?? [])]
   .join(' ')
@@ -63,7 +67,7 @@ const searchBlob = [site.domain, site.title ?? '', ...(site.tags ?? [])]
       <span class="card-title">{site.title}</span>
       <span class="card-chips">
         {showCat && <span class="chip" data-chip="cat">{catName}</span>}
-        <span class="chip" data-chip="strat">{strategy}</span>
+        <span class="chip" data-chip="strat" title={strategyDesc || undefined}>{strategy}</span>
       </span>
     </span>
   </a>

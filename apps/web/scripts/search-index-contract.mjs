@@ -75,8 +75,13 @@ import { gradeFor } from '../../../packages/afr/src/index.ts';
 /** The keys an entry may carry (the grade is derived, not carried). */
 export const SEARCH_ENTRY_KEYS = ['d', 's', 'c', 't'];
 
-/** Max characters kept from a page title (cut on a word boundary). */
-export const SEARCH_TITLE_MAX = 28;
+/** Max characters kept from a page title (cut on a word boundary).
+ *
+ *  40 so a search card can fill the same two-line clamp the home and
+ *  category cards use (DomainCard `-webkit-line-clamp:2`) instead of a
+ *  one-line 28-char stub. Budgets (96 B/entry raw, 160 KB br wire) still
+ *  hold — verified by fetch-data's budget line. */
+export const SEARCH_TITLE_MAX = 40;
 
 /** Wire budget: brotli-compressed bytes of the whole index (160 KB). */
 export const SEARCH_INDEX_WIRE_BUDGET = 160 * 1024;

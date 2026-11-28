@@ -172,6 +172,11 @@ jobs:
       - name: Sync D1 from the same data checkout
         env:
           QUEUE_TOKEN: ${{ secrets.QUEUE_TOKEN }}
+          # The step also runs the directory-field backfill (category/title/lang
+          # from details/*.json) through wrangler d1 — same credentials as the
+          # restore-point step above.
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
         run: |
           node scripts/sync-release-d1.mjs
           echo '- D1 sync completed' >> "$GITHUB_STEP_SUMMARY"

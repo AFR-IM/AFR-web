@@ -3852,6 +3852,20 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
 // Cloudflare Workers entry: one shared app instance, bindings per request.
 const app = createApp();
 
+// Which scheduled trigger runs the lightweight ten-minute board poll.
+// Only a minute-stepped crontab (star-slash prefix) is a poll; everything
+// else — including the daily `30 4 * * *` — must run the full maintenance
+// body. The previous test (cron.includes('*')) matched *every* crontab
+// because the daily expression contains asterisks too, so the moment the
+// second trigger was added the daily run silently took the poll path and
+// returned: reconcile, owner notifications, mail housekeeping and the
+// monitoring record all stopped firing (observed 2026-11-27 and 2026-11-28).
+// Kept as a pure exported function so the rule is testable without a
+// scheduler.
+export function isBoardPollCron(cron: unknown): boolean {
+  return typeof cron === 'string' && cron.startsWith('*/');
+}
+
 export default {
   fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): Response | Promise<Response> {
     return app.fetch(request, env, ctx);
@@ -3864,7 +3878,7 @@ export default {
     // board merchants. Log-only on purpose — 144 success rows a day would
     // drown the monitoring board, and a missed poll is covered by the
     // webhook (and retried on the next tick).
-    if (typeof controller?.cron === 'string' && controller.cron.includes('*')) {
+    if (isBoardPollCron(controller?.cron)) {
       ctx.waitUntil((async () => {
         const db = createD1Db(env.DB);
         const result = await pollBillingOrders(db, {

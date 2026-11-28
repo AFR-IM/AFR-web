@@ -7,7 +7,14 @@ export const prerender = true;
 // render as DomainCards cloned from an inert template, with "Show more"
 // appending 50 more (bounded DOM at 100k scale). The Sponsored row appears
 // above the results only while the query is non-empty and never mixes into
-// the natural cards. Zero results → searchEmpty + submit CTA.
+// the natural cards. Zero results → query echo + popular category links +
+// submit CTA (no dead end).
+//
+// Grade filter + sorter (relevance | score | domain A–Z) run over the whole
+// loaded hit set and sync into the URL (?q=&grade=&sort=) the way the
+// category page does; changing either resets the list to its first page.
+// The default order for a query is relevance: word-boundary hits ("ai" in
+// ai.io) outrank hits inside a word ("ret**ai**lrocket").
 //
 // The index is sharded (see apps/web/scripts/search-index-contract.mjs): a
 // manifest lists the shards, and the browser fetches what it needs — the
@@ -22,12 +29,13 @@ export const prerender = true;
 
 import Base from '../../layouts/Base.astro';
 import DomainCard from '../../components/home/DomainCard.astro';
+import Sorter from '../../components/home/Sorter.astro';
 import SponsoredCard from '../../components/home/SponsoredCard.astro';
 import Turnstile from '../../components/security/Turnstile.astro';
 import { getCatalog, pathFor, toLocale } from '../../i18n/loader.ts';
-import { listSites } from '../../data/loader.ts';
+import { listCategories, listSites } from '../../data/loader.ts';
 import { uiText } from '../../components/home/fallbacks.ts';
-import { GRADE_VAR, GRADE_TEXT_VAR } from '../../utils/grade.ts';
+import { GRADES, GRADE_VAR, GRADE_TEXT_VAR, gradeVar } from '../../utils/grade.ts';
 // The grade table is NOT written into the search index any more: the browser
 // derives the grade from the score with these thresholds. They are the
 // engine's own table (packages/shared), serialized into the page — the page
@@ -47,10 +55,26 @@ const tplSite = sites[0]; // inert template placeholder (never rendered)
 // Bounded DOM: results render client-side, 50 at a time
 const PAGE_SIZE = 50;
 const countTpl = uiText(L.ui, 'siteCount', locale);
+const filteredCountTpl = uiText(L.ui, 'filteredCount', locale);
+// Sorter options — only orders the compact index can actually honour:
+// relevance/score live in it, A–Z is a pure domain sort. Rank and Newest
+// need fields the index deliberately does not carry (no index growth).
+const sortOptions = [
+  { value: 'relevance', label: L.ui.sortRelevance ?? 'Relevance' },
+  { value: 'score', label: L.ui.sortScore ?? 'Score' },
+  { value: 'az', label: L.ui.sortAZ ?? 'Domain A–Z' },
+];
 const title = uiText(L.ui, 'searchTitle', locale);
 const placeholder = L.ui.searchPlaceholder ?? 'Search a domain…';
 const emptyText = L.ui.searchEmpty ?? 'No site matches that search.';
 const submitCta = L.ui.submitCta ?? 'Submit domain';
+// Empty state: echo the query and offer real departures instead of a dead end.
+const noResultsTpl = L.ui.searchNoResults ?? 'No results for “{q}”';
+const popularLabel = L.ui.searchPopular ?? 'Popular categories';
+const popularCats = listCategories()
+  .filter((c) => c.slug !== 'other') // "Other" is not a destination anyone wants
+  .slice(0, 5)
+  .map((c) => ({ slug: c.slug, name: L.categories[c.slug]?.name ?? c.slug }));
 
 // "not collected yet" scan block — catalog-first, inline EN/ZH fallback copy
 const scanHeading = uiText(L.ui, 'scanHeading', locale);
@@ -107,7 +131,36 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
       />
     </form>
 
-    <p class="result-count mono" data-count data-count-template={countTpl} hidden></p>
+    <div class="filters" role="group" aria-label={L.ui.filterGrade}>
+      <div class="fgroup">
+        <span class="f-label mono">{L.ui.filterGrade}</span>
+        <div class="f-chips">
+          {GRADES.map((g) => (
+            <button
+              type="button"
+              class="chip g-chip"
+              data-filter="grade"
+              data-value={g}
+              aria-pressed="false"
+              style={`--g:${gradeVar(g)}`}
+            >
+              <span class="g-dot" aria-hidden="true"></span>
+              <span class="mono">{g}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <button type="button" class="clear-btn" data-clear-filters hidden>
+        {L.ui.clearFilters ?? 'Clear filters'}
+      </button>
+    </div>
+
+    <div class="list-bar">
+      <p class="result-count mono" data-count data-count-template={countTpl} data-count-filtered={filteredCountTpl} hidden></p>
+      <Sorter options={sortOptions} active="relevance" label={uiText(L.ui, 'sortBy', locale)} />
+    </div>
+
     <p class="scan-sr" data-count-live role="status" aria-atomic="true"></p>
 
     {/* the keyword slot has its own lifecycle, independent of the results */}
@@ -144,9 +197,15 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
       <p class="more-status mono" data-more-status role="status" aria-live="polite"></p>
     </div>
 
-    <div class="empty" data-empty hidden>
-      <p>{emptyText}</p>
-      <a class="btn" href={href('/submit')}>{submitCta}</a>
+    <div class="empty" data-empty hidden data-tpl-noresults={noResultsTpl}>
+      <p data-empty-msg>{emptyText}</p>
+      {popularCats.length > 0 && (
+        <div class="empty-cats">
+          <span class="empty-cats-label mono">{popularLabel}</span>
+          {popularCats.map((c) => <a class="chip" href={href(`/c/${c.slug}`)}>{c.name}</a>)}
+        </div>
+      )}
+      <a class="btn" data-empty-cta href={href('/submit')}>{submitCta}</a>
     </div>
 
     {/* "not collected yet" — shown only when a bare-domain query has zero hits */}
@@ -276,6 +335,16 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
       var cap = PAGE; /* how many matches may be rendered */
       var lastKey = null; /* query the DOM was built for */
       var currentQ = '';
+      var currentShown = ''; /* the same query, un-lowercased, for echoes/re-entry */
+
+      /* filter/sort state — the same ?grade=&sort= contract as /c/:slug.
+         Only defaults here: this script is also evaluated in slices that
+         carry no location, so the URL is read in the init block at the end. */
+      var GRADE_FILTERS = ['A', 'B', 'C', 'D', 'F'];
+      var SORTS = ['relevance', 'score', 'az'];
+      var state = { grade: '', sort: '' };
+      var queryMatches = []; /* query-level hits, index order (score desc) */
+      var boundarySet = null; /* the subset of queryMatches hit at a word boundary */
 
       var DOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
       var POLL_MS = 10000;
@@ -666,6 +735,58 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
         if (els.btn) els.btn.addEventListener('click', startScan);
       }
 
+      /* filter/sort controls — the same data-* contract as the category page */
+      var filterEls = Array.prototype.slice.call(document.querySelectorAll('[data-filter]'));
+      var sortEls = Array.prototype.slice.call(document.querySelectorAll('[data-sort]'));
+      var clearBtn = document.querySelector('[data-clear-filters]');
+
+      function syncControls() {
+        for (var i = 0; i < filterEls.length; i++) {
+          var el = filterEls[i];
+          var on = state[el.getAttribute('data-filter')] === el.getAttribute('data-value');
+          el.classList.toggle('active', on);
+          el.setAttribute('aria-pressed', String(on));
+        }
+        for (i = 0; i < sortEls.length; i++) {
+          var s = sortEls[i];
+          var son = (state.sort || 'relevance') === s.getAttribute('data-sort');
+          s.classList.toggle('active', son);
+          s.setAttribute('aria-pressed', String(son));
+        }
+        if (clearBtn) clearBtn.hidden = state.grade === '';
+      }
+
+      /* the header/drawer search fields mirror the in-page query, so the
+         two search boxes on the page never disagree */
+      function syncHeaderInputs(v) {
+        var heads = document.querySelectorAll('.nav-search input, .drawer-search input');
+        for (var i = 0; i < heads.length; i++) heads[i].value = v;
+      }
+
+      filterEls.forEach(function (el) {
+        el.addEventListener('click', function () {
+          var k = el.getAttribute('data-filter');
+          var v = el.getAttribute('data-value');
+          state[k] = state[k] === v ? '' : v;
+          apply(currentShown); /* a filter change restarts the list at one page */
+          syncUrl();
+        });
+      });
+      sortEls.forEach(function (el) {
+        el.addEventListener('click', function () {
+          state.sort = el.getAttribute('data-sort') || '';
+          apply(currentShown);
+          syncUrl();
+        });
+      });
+      if (clearBtn) {
+        clearBtn.addEventListener('click', function () {
+          state.grade = '';
+          apply(currentShown);
+          syncUrl();
+        });
+      }
+
       /* ── runtime index + card rendering (bounded: 50 matches per view) ── */
       function fetchJson(url) {
         return fetch(url, { headers: { accept: 'application/json' } }).then(function (r) {
@@ -771,13 +892,16 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
         return INDEX.fullPromise;
       }
 
-      /* What the current query needs: the slice for the browse case, the
-         whole catalog for a query. */
+      /* What the current view needs: the leaderboard slice for the plain
+         browse case, the whole catalog for a query, a grade filter or the
+         A–Z sort — those must see every rated site, not just the top slice. */
       function needIndex(q) {
-        return q === '' ? ensureTop() : ensureFull();
+        return q !== '' || state.grade !== '' || state.sort === 'az' ? ensureFull() : ensureTop();
       }
 
       function computeMatches(q) {
+        queryMatches = [];
+        boundarySet = null;
         matches = [];
         if (!INDEX.entries) return;
         var list = INDEX.entries;
@@ -785,20 +909,70 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
         if (DOMAIN_RE.test(domain)) {
           var exact = list.find(function (entry) { return normDomain(entry.d) === domain; });
           if (exact) {
-            matches.push(exact);
+            queryMatches = [exact];
+            selectMatches(q);
             return;
           }
         }
         for (var i = 0; i < list.length; i++) {
           var e = list[i];
           if (q === '') {
-            matches.push(e);
+            queryMatches.push(e);
             continue;
           }
           /* same blob the server rendered before: domain + title */
           var hay = ((e.d || '') + ' ' + (e.t || '')).toLowerCase();
-          if (hay.indexOf(q) !== -1) matches.push(e);
+          if (hay.indexOf(q) !== -1) {
+            queryMatches.push(e);
+            if (!boundarySet) boundarySet = new Set();
+            if (atWordBoundary((e.d || '').toLowerCase(), q) || atWordBoundary((e.t || '').toLowerCase(), q)) {
+              boundarySet.add(e);
+            }
+          }
         }
+        selectMatches(q);
+      }
+
+      /* A hit at a word boundary ("ai" in ai.io, "AI tools") outranks a hit
+         inside a word ("ret**ai**lrocket", "m**ai**l")). */
+      function atWordBoundary(hay, q) {
+        var i = hay.indexOf(q);
+        while (i !== -1) {
+          if (i === 0 || !/[a-z0-9]/.test(hay.charAt(i - 1))) return true;
+          i = hay.indexOf(q, i + 1);
+        }
+        return false;
+      }
+
+      /* Grade filter + sort over the query-level hit set. Default order is
+         relevance (boundary hits first, score desc inside each tier);
+         "score" keeps the index order the server sorted score desc; "az"
+         sorts by domain. Both always run against the whole hit set — apply()
+         resets pagination, so Load more pages the narrowed list. */
+      function selectMatches(q) {
+        var list = queryMatches;
+        if (state.grade) {
+          list = [];
+          for (var i = 0; i < queryMatches.length; i++) {
+            var e = queryMatches[i];
+            var g = e.g || gradeFor(Number(e.s) || 0);
+            if (g === state.grade) list.push(e);
+          }
+        }
+        var sort = state.sort || 'relevance';
+        if (sort === 'az') {
+          list = list.slice().sort(function (a, b) {
+            return (a.d < b.d ? -1 : a.d > b.d ? 1 : 0);
+          });
+        } else if (sort === 'relevance' && boundarySet) {
+          var strong = [];
+          var weak = [];
+          for (var j = 0; j < list.length; j++) {
+            (boundarySet.has(list[j]) ? strong : weak).push(list[j]);
+          }
+          list = strong.concat(weak);
+        }
+        matches = list;
       }
 
       /* clone the inert template and fill it — same classes / data-* as the
@@ -919,7 +1093,7 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
             setMoreStatus(moreWrap.getAttribute('data-msg-loading') || 'Loading…', false);
             needIndex(currentQ).then(
               function () {
-                apply(currentQ);
+                apply(currentShown);
                 setMoreStatus('', false);
                 updateMore();
               },
@@ -959,15 +1133,18 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
       }
 
       function apply(raw) {
-        var q = (raw || '').trim().toLowerCase();
+        var shown = (raw || '').trim(); /* echoed verbatim in the empty state */
+        var q = shown.toLowerCase();
         currentQ = q;
+        currentShown = shown;
         announceCount('');
 
-        /* ready means: the browse slice for an empty query, the whole
-           catalog for a query */
-        var ready = q === '' ? INDEX.entries !== null : INDEX.full;
+        /* ready means: the leaderboard slice for the plain browse case, the
+           whole catalog whenever the query or the filters need it */
+        var needsFull = q !== '' || state.grade !== '' || state.sort === 'az';
+        var ready = needsFull ? INDEX.full : INDEX.entries !== null;
         if (!ready) {
-          if (q !== '' && countEl) {
+          if (needsFull && countEl) {
             countEl.hidden = false;
             countEl.textContent = (moreWrap && moreWrap.getAttribute('data-msg-loading')) || 'Loading…';
           }
@@ -976,12 +1153,12 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
           }
           needIndex(q).then(
             function () {
-              if (q === currentQ) apply(q);
+              if (q === currentQ) apply(shown);
             },
             function () {
               if (q !== currentQ) return;
               var err = moreWrap && moreWrap.getAttribute('data-msg-error');
-              if (countEl && q !== '') {
+              if (countEl && needsFull) {
                 countEl.hidden = false;
                 countEl.textContent = err || 'Retry.';
                 announceCount(countEl.textContent);
@@ -999,16 +1176,19 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
           return;
         }
 
-        if (q !== lastKey) {
-          lastKey = q;
-          cap = PAGE;
+        var key = q + '\u0001' + state.grade + '\u0001' + state.sort;
+        if (key !== lastKey) {
+          lastKey = key;
+          cap = PAGE; /* a query/filter/sort change restarts at one page */
           computeMatches(q);
           rebuild();
           setMoreStatus('', false); /* stale progress/error from the old query */
         }
+        syncControls();
 
         var visible = matches.length;
-        var domainish = q !== '' && visible === 0 && isDomainish(q);
+        var queryEmpty = q !== '' && queryMatches.length === 0;
+        var domainish = queryEmpty && isDomainish(q);
         if (scanBox) {
           if (domainish) {
             var d = normDomain(q);
@@ -1019,20 +1199,33 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
             scanBox.hidden = true;
           }
         }
-        if (empty) empty.hidden = !(q !== '' && visible === 0 && !domainish);
-        if (grid) grid.hidden = q !== '' && visible === 0;
+        if (empty) {
+          empty.hidden = !(queryEmpty && !domainish);
+          if (!empty.hidden) {
+            /* the empty state echoes the query instead of a generic line */
+            var msgEl = empty.querySelector('[data-empty-msg]');
+            var msgTpl = empty.getAttribute('data-tpl-noresults');
+            if (msgEl && msgTpl) msgEl.textContent = msgTpl.replace('{q}', shown);
+          }
+        }
+        if (grid) grid.hidden = visible === 0;
         if (countEl) {
-          countEl.hidden = q === '';
-          if (q !== '') {
-            var txt = countTpl.replace('{n}', String(visible));
-            if (visible === 1) txt = txt.replace(/\bsites\b/, 'site'); /* EN singular */
+          /* the count speaks up for a query, a grade filter or the A–Z sort;
+             the plain browse list stays silent (home carries the totals) */
+          var narrowed = q !== '' || state.grade !== '' || state.sort === 'az';
+          countEl.hidden = !narrowed;
+          if (narrowed) {
+            var filtered = state.grade !== '';
+            var tpl = (filtered && countEl.getAttribute('data-count-filtered')) || countTpl;
+            var txt = tpl.replace('{n}', String(visible)).replace('{m}', String(queryMatches.length));
+            if (!filtered && visible === 1) txt = txt.replace(/\bsites\b/, 'site'); /* EN singular */
             countEl.textContent = txt;
             /* Zero hits: also announce the empty-state copy and its next step
-               (submit CTA) so screen-reader users hear what to do, not just
-               the count (audit P2). */
-            if (visible === 0 && empty && !empty.hidden) {
-              var emptyMsg = (empty.querySelector('p') || {}).textContent || '';
-              var emptyCta = (empty.querySelector('a') || {}).textContent || '';
+               (popular categories + submit CTA) so screen-reader users hear
+               what to do, not just the count (audit P2). */
+            if (visible === 0 && queryEmpty && empty && !empty.hidden) {
+              var emptyMsg = ((empty.querySelector('[data-empty-msg]') || {}).textContent) || '';
+              var emptyCta = ((empty.querySelector('[data-empty-cta]') || {}).textContent) || '';
               if (emptyMsg) txt = txt + '. ' + emptyMsg.trim();
               if (emptyCta) txt = txt + ' ' + emptyCta.trim();
             }
@@ -1042,10 +1235,15 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
         updateMore();
       }
 
-      function syncUrl(q) {
+      function syncUrl() {
         var url = new URL(location.href);
-        if (q) url.searchParams.set('q', q);
+        if (currentQ) url.searchParams.set('q', currentQ);
         else url.searchParams.delete('q');
+        if (state.grade) url.searchParams.set('grade', state.grade);
+        else url.searchParams.delete('grade');
+        /* relevance is the default order — only a deviation is a parameter */
+        if (state.sort && state.sort !== 'relevance') url.searchParams.set('sort', state.sort);
+        else url.searchParams.delete('sort');
         try {
           history.replaceState(null, '', url);
         } catch (err) {
@@ -1053,12 +1251,20 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
         }
       }
 
-      var initial = new URLSearchParams(location.search).get('q') || '';
+      var params = new URLSearchParams(location.search);
+      var initial = params.get('q') || '';
+      var gradeParam = (params.get('grade') || '').toUpperCase();
+      state.grade = GRADE_FILTERS.indexOf(gradeParam) !== -1 ? gradeParam : '';
+      var sortParam = params.get('sort') || '';
+      state.sort = SORTS.indexOf(sortParam) !== -1 ? sortParam : '';
+      syncControls();
+      syncHeaderInputs(initial);
       if (input) {
         input.value = initial;
         input.addEventListener('input', function () {
           apply(input.value);
-          syncUrl(input.value.trim());
+          syncUrl();
+          syncHeaderInputs(input.value);
         });
       }
       if (form) {
@@ -1066,7 +1272,8 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
           e.preventDefault();
           var v = input ? input.value : '';
           apply(v);
-          syncUrl(v.trim());
+          syncUrl();
+          syncHeaderInputs(v);
         });
       }
       apply(initial);
@@ -1111,12 +1318,87 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
   }
 
   .result-count {
-    margin: 24px 0 0;
+    margin: 0;
     font-size: 12.5px;
     color: var(--text-3);
   }
   .result-count[hidden] {
     display: none;
+  }
+
+  /* filter row + sorter — same shapes as the category page */
+  .filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px 24px;
+    margin-top: 24px;
+    padding: 14px 16px;
+    background: var(--bg-surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+  }
+  .fgroup {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .f-label {
+    font-size: 11.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-3);
+  }
+  .f-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .f-chips .chip {
+    cursor: pointer;
+    transition: border-color var(--t-micro) var(--ease), color var(--t-micro) var(--ease);
+  }
+  .f-chips .chip:hover {
+    color: var(--text-1);
+  }
+  .f-chips .chip.active {
+    border-color: var(--brand);
+    color: var(--text-1);
+  }
+  .f-chips .g-chip {
+    gap: 6px;
+    padding: 4px 10px;
+  }
+  .f-chips .g-chip:hover,
+  .f-chips .g-chip.active {
+    border-color: var(--g);
+  }
+  .g-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: var(--r-1);
+    background: var(--g);
+    flex: none;
+  }
+  .clear-btn {
+    margin-left: auto;
+    font-size: 12.5px;
+    color: var(--text-2);
+    transition: color var(--t-micro) var(--ease);
+  }
+  .clear-btn:hover {
+    color: var(--brand-link);
+  }
+  .clear-btn[hidden] {
+    display: none;
+  }
+
+  .list-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin-top: 14px;
   }
 
   .grid {
@@ -1167,6 +1449,31 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
   }
   .empty[hidden] {
     display: none;
+  }
+  .empty-cats {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .empty-cats-label {
+    font-size: 11.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-3);
+    margin-right: 4px;
+  }
+  .empty-cats a.chip {
+    color: var(--text-2);
+    transition: border-color var(--t-micro) var(--ease), color var(--t-micro) var(--ease);
+  }
+  .empty-cats a.chip:hover {
+    border-color: var(--brand);
+    color: var(--text-1);
+  }
+  .empty-cats a.chip:focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: 2px;
   }
 
   /* ── "not collected yet" scan block ─────────────────────────────────── */

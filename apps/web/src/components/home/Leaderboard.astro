@@ -24,7 +24,9 @@ const L = getCatalog(locale);
         <span class="lb-rank mono">{String(i + 1).padStart(2, '0')}</span>
         <span class="lb-domain mono">{s.domain}</span>
         <span class="lb-title">{s.title}</span>
-        <span class="lb-strategy chip">{strategyDisplayLabel(L, s.strategyTag)}</span>
+        {/* localized strategy desc as tooltip ("Unconfigured" had no
+            explanation anywhere on the browse surface) */}
+        <span class="lb-strategy chip" title={(s.strategyTag && L.strategies[s.strategyTag]?.desc) || undefined}>{strategyDisplayLabel(L, s.strategyTag)}</span>
         <span class="lb-grade mono" style={`color:${gradeTextVar(s.grade)}`}>{s.grade}</span>
         <span class="lb-score mono">{s.score}</span>
       </a>

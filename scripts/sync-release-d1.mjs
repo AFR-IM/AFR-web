@@ -2,6 +2,7 @@ import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { runDirectoryBackfill } from './d1-directory-backfill.mjs';
 
 export async function syncRelease({ dates, dataSha, requestPage, log = console.log, pause = delay }) {
   if (!/^[0-9a-f]{40}$/.test(dataSha ?? '')) throw new Error('Expected the checked-out data commit');
@@ -56,6 +57,10 @@ async function main() {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     return response.json();
   } });
+  // The sync never writes category_id/title/lang; fetch-data.mjs (earlier in
+  // the same workflow) already derived them into details/*.json. Fill only the
+  // missing ones — a checkout without those build artifacts warns and skips.
+  await runDirectoryBackfill({ log: console.log });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
