@@ -41,12 +41,13 @@ jobs:
   rebuild:
     needs: test
     runs-on: ubuntu-latest
-    # 60 min: the D1 date-walk pages through the fresh snapshots (~30 pages
+    # 180 min: the D1 date-walk pages through the fresh snapshots (~30 pages
     # at 32/page for a full scan day) after a missed dispatch backfills a
-    # whole day. A page now costs ~20 s instead of ~2.5 min, so the walk
-    # fits in minutes; the hour stays as a safety net for a multi-day
-    # backfill.
-    timeout-minutes: 60
+    # whole day. A write page costs ~20 s; a full-catalog re-score rewrites
+    # every blob sha, so ~500 pages must really write (~110 min) — the hour
+    # cap cancelled that run mid-walk. Already-synced pages sha-skip for
+    # free, so a retry of the same data commit resumes where it stopped.
+    timeout-minutes: 180
     steps:
       - name: Checkout web repo
         uses: actions/checkout@v4
