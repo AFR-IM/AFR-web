@@ -30,6 +30,9 @@ export async function syncRelease({ dates, dataSha, requestPage, log = console.l
           break;
         } catch (err) {
           const message = `${dataSha} ${date}@${offset}, attempt ${attempt}/${attempts}: ${err.message}`;
+          // The daily D1 quota is not transient: every write fails until
+          // 00:00 UTC, so burn neither the retry budget nor the log on it.
+          if (/exceeded D1's free tier daily/i.test(err.message)) throw new Error(message, { cause: err });
           if (attempt === attempts) throw new Error(message, { cause: err });
           log(message);
           await pause(Math.min(30_000, 5_000 * attempt) + Math.floor(Math.random() * 3_000));
