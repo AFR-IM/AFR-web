@@ -10,7 +10,12 @@ export async function syncRelease({ dates, dataSha, requestPage, log = console.l
     let offset = 0;
     for (;;) {
       let page;
-      for (let attempt = 1; attempt <= 3; attempt++) {
+      // The production worker answers an occasional 503 under a sustained
+      // walk (bursts last minutes); a three-attempt budget killed two runs
+      // mid-walk. Ride the burst out, and keep the body so a real failure
+      // is diagnosable instead of a bare status.
+      const attempts = 10;
+      for (let attempt = 1; attempt <= attempts; attempt++) {
         try {
           page = await requestPage({ date, dataSha, offset });
           if (page?.dataSha !== dataSha || page.date !== date || page.offset !== offset) {
@@ -24,10 +29,10 @@ export async function syncRelease({ dates, dataSha, requestPage, log = console.l
           }
           break;
         } catch (err) {
-          const message = `${dataSha} ${date}@${offset}, attempt ${attempt}/3: ${err.message}`;
-          if (attempt === 3) throw new Error(message, { cause: err });
+          const message = `${dataSha} ${date}@${offset}, attempt ${attempt}/${attempts}: ${err.message}`;
+          if (attempt === attempts) throw new Error(message, { cause: err });
           log(message);
-          await pause(5_000 * attempt);
+          await pause(Math.min(30_000, 5_000 * attempt) + Math.floor(Math.random() * 3_000));
         }
       }
       log(`${date}@${offset}: ${page.scans} synced, ${page.skipped} skipped, next=${page.nextOffset ?? 'done'}`);
@@ -54,7 +59,10 @@ async function main() {
       headers: { 'X-Queue-Token': token, 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      throw new Error(`HTTP ${response.status}: ${text.replace(/\s+/g, ' ').slice(0, 300)}`);
+    }
     return response.json();
   } });
   // The sync never writes category_id/title/lang; fetch-data.mjs (earlier in
