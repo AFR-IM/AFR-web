@@ -22,7 +22,7 @@ export async function syncRelease({ dates, dataSha, requestPage, log = console.l
             throw new Error('sync response does not match requested commit/date/offset');
           }
           if (page.errors !== 0 || page.ok !== true) {
-            throw new Error(`snapshot failures: ${JSON.stringify(page.failedPaths ?? [])}`);
+            throw new Error(`snapshot failures: first=${JSON.stringify(page.firstError ?? null)} paths=${JSON.stringify(page.failedPaths ?? [])}`);
           }
           if (page.nextOffset !== null && (!Number.isSafeInteger(page.nextOffset) || page.nextOffset <= offset)) {
             throw new Error('sync cursor did not advance');
