@@ -18,13 +18,13 @@ test('retries a partially failed page at the same pinned cursor', async () => {
   assert.deepEqual(requests, [0, 0, 32].map((offset) => ({ date, dataSha, offset })));
 });
 
-test('fails after ten retries and reports the pinned page and failed paths', async () => {
+test('fails after twenty-five retries and reports the pinned page and failed paths', async () => {
   const requests = [];
   await assert.rejects(syncRelease({ ...options, async requestPage(request) {
     requests.push(request);
     return { ...request, ok: false, errors: 1, nextOffset: 32, failedPaths: ['scans/failed.json'] };
-  } }), /2026\/11\/24@0, attempt 10\/10: .*scans\/failed.json/);
-  assert.deepEqual(requests.map(({ offset }) => offset), Array(10).fill(0));
+  } }), /2026\/11\/24@0, attempt 25\/25: .*scans\/failed.json/);
+  assert.deepEqual(requests.map(({ offset }) => offset), Array(25).fill(0));
 });
 
 test('rejects responses from an unpinned worker and non-advancing cursors', async () => {

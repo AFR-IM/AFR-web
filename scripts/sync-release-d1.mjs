@@ -14,7 +14,7 @@ export async function syncRelease({ dates, dataSha, requestPage, log = console.l
       // walk (bursts last minutes); a three-attempt budget killed two runs
       // mid-walk. Ride the burst out, and keep the body so a real failure
       // is diagnosable instead of a bare status.
-      const attempts = 10;
+      const attempts = 25;
       for (let attempt = 1; attempt <= attempts; attempt++) {
         try {
           page = await requestPage({ date, dataSha, offset });
@@ -61,7 +61,9 @@ async function main() {
     });
     if (!response.ok) {
       const text = await response.text().catch(() => '');
-      throw new Error(`HTTP ${response.status}: ${text.replace(/\s+/g, ' ').slice(0, 300)}`);
+      const code = text.match(/Error\s+\d{3,5}|error code["'\s:]*\d{3,5}/i)?.[0] ?? '';
+      const detail = text.match(/<p[^>]*>[^<]{20,200}/i)?.[0]?.replace(/<[^>]+>/g, '').trim() ?? '';
+      throw new Error(`HTTP ${response.status}${code ? ` [${code}]` : ''}: ${detail || text.replace(/\s+/g, ' ').slice(0, 200)}`);
     }
     return response.json();
   } });
