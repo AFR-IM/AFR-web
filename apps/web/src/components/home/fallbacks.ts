@@ -142,6 +142,10 @@ export const COPY = {
     en: 'Could not reach the server — please try again.',
     zh: '无法连接服务器——请重试。',
   },
+  submitWriteLimit: {
+    en: 'The submission database is out of daily write capacity — it resets at 00:00 UTC (08:00 Beijing). Please try again after that.',
+    zh: '提交数据库今日写入额度已用尽——00:00 UTC（北京时间 08:00）重置，请到时再提交。',
+  },
   // detail page — real re-scan flow (POST /api/v1/rescan + polling)
   rescanQueuedEta: { en: 'queued · ~{n} min', zh: '已入队 · 约 {n} 分钟' },
   rescanPolling: { en: 'watching for the new report…', zh: '正在等待新报告……' },

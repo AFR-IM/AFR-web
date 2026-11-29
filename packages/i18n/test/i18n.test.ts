@@ -108,7 +108,7 @@ describe('catalog parity', () => {
       'evidencePrinciple', 'checksLabel', 'evidenceNone', 'sourceLabel', 'checkIdLabel',
       'historyEmpty', 'outOf100',
       'submitNoteLabel', 'submitNotePlaceholder', 'submitBusy', 'submitQueued',
-      'submitRateLimited', 'submitError', 'badgeEmbedNote',
+      'submitRateLimited', 'submitError', 'submitWriteLimit', 'badgeEmbedNote',
       'turnstileLabel', 'turnstileHint', 'turnstileRequired', 'turnstileFailed',
       'turnstileUnavailable',
       'backToDirectory', 'lastSync', 'cachedSites',

@@ -246,6 +246,8 @@ const en: Catalog = {
       'Only registered domains are accepted (example.com) — subdomains like blog.example.com are not.',
     submitRateLimited: 'Submission limit reached from this network — try again later.',
     submitError: 'Could not reach the server — please try again.',
+    submitWriteLimit:
+      'The submission database is out of daily write capacity — it resets at 00:00 UTC (08:00 Beijing). Please try again after that.',
     submitStandardsTitle: 'Inclusion standards',
     submitStandardRegistered:
       'Registered domains only — example.com qualifies; subdomains like blog.example.com are rejected.',
@@ -744,6 +746,7 @@ const zhCN: Catalog = {
     submitSubdomain: '只接受注册域名（example.com）——blog.example.com 这类子域名不接受。',
     submitRateLimited: '该网络的提交次数已达上限——请稍后再试。',
     submitError: '无法连接服务器——请重试。',
+    submitWriteLimit: '提交数据库今日写入额度已用尽——00:00 UTC（北京时间 08:00）重置，请到时再提交。',
     submitStandardsTitle: '收录标准',
     submitStandardRegistered: '只接受注册域名——example.com 可以，blog.example.com 这类子域名拒绝。',
     submitStandardReachable:

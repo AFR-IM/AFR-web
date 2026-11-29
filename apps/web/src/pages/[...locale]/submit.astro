@@ -34,6 +34,9 @@ const busyText = uiText(L.ui, 'submitBusy', locale);
 const queuedTpl = uiText(L.ui, 'submitQueued', locale);
 const rateText = uiText(L.ui, 'submitRateLimited', locale);
 const errorText = uiText(L.ui, 'submitError', locale);
+// 503 = the worker's daily D1 write quota (see its onError mapping); the
+// English API message must not leak into a localized page.
+const quotaText = uiText(L.ui, 'submitWriteLimit', locale);
 const flowTitle = uiText(L.ui, 'submitFlow', locale);
 const standardsTitle = uiText(L.ui, 'submitStandardsTitle', locale);
 const standards = [
@@ -77,6 +80,7 @@ const turnstileUnavailableText =
       data-queued={queuedTpl}
       data-rate={rateText}
       data-error={errorText}
+      data-quota={quotaText}
       data-sub={subText}
       data-exists={existsTpl}
       data-deferred={deferredTpl}
@@ -340,6 +344,8 @@ const turnstileUnavailableText =
                     }
                     showQueued(v, eta, !!(body && body.dispatch === 'deferred'));
                   }
+                } else if (r.status === 503) {
+                  showErr(attr('data-quota'));
                 } else if (r.status === 429) {
                   showErr(msgOf(body, attr('data-rate')));
                 } else if (r.status === 400) {
