@@ -39,7 +39,7 @@ const PROSE = {
       'The AFR scoring rules, evidence checks, grade thresholds and steps to recompute scores from complete saved inputs.',
     intro:
       'AFR (AI-Friendliness Rating) scores observable public signals about how open a website is to AI crawlers and agents, on a scale of 0–100. The rules below describe the evidence and heuristics behind the grade.',
-    toc: ['Three layers', 'Every check', 'Grades & strategies', 'Engine versions', 'Recompute', 'Neutrality', 'Data sources', 'Machine-readable'],
+    toc: ['Three layers', 'Every check', 'Grades & strategies', 'Engine versions', 'Known limits', 'Recompute', 'Neutrality', 'Data sources', 'Machine-readable'],
     layerHeading: 'The three-layer model',
     layerIntro:
       'The total is 100 = 35 + 40 + 25. Legibility carries the most weight because machine-readable content is what AI-friendliness actually means: a site that is technically open but unreadable still fails on AI usefulness.',
@@ -67,6 +67,37 @@ const PROSE = {
     rowUa: 'Crawler user-agent',
     engineNote:
       'Every snapshot stores engine_version; historical scores are never re-graded with a newer engine — they stay attached to the version that produced them.',
+    limitsHeading: 'Known scanner limits',
+    limitsIntro:
+      'Honest disclosure of where a score can be wrong. The scanner is a plain HTTP client: it reads the HTML the server sends, never executes JavaScript, and matches feature names by whole tokens. The cases below are known false negatives — a feature that exists but the scan does not record it:',
+    limitsItems: [
+      [
+        'No JavaScript execution',
+        'A widget or feature that only appears after the page runs its scripts cannot be seen. If the initial HTML does not name it, the scan records “not present”.',
+      ],
+      [
+        'Word-boundary matching',
+        'Vendor detection matches whole tokens with non-alphanumeric boundaries (intercom, zendesk, …). A configuration key glued inside inline script — such as intercomSupportAppId on chess.com — is not recognised as the Intercom widget.',
+      ],
+      [
+        'Component islands',
+        'Only semantic attributes (id / class / name / aria / data-*) are read. Framework islands that carry the widget in other attributes — calendly.com ships component-export=“IntercomChatIsland” — are missed because the vendor name is glued to the component name.',
+      ],
+      [
+        'Payloads excluded on purpose',
+        'JSON payloads are ignored so an embedded catalog, marketing copy or third-party data can never trigger a feature. The cost: a widget configured only through such a payload is not counted.',
+      ],
+      [
+        'Single vantage point',
+        'One scan is one fetch from one network vantage (plus a browser-UA retry when challenged). Sites that serve different markup to crawlers, or vary by geography or A/B test, can present a different page than visitors see.',
+      ],
+      [
+        'What it affects',
+        'These limits touch homepage-derived signals only — the in-site AI feature signals (C4, up to 7 points) are the main one. Directly fetched files such as robots.txt and llms.txt are unaffected.',
+      ],
+    ],
+    limitsFoot:
+      'Sites are re-scanned on the daily and weekly cycles, so a changed markup page is picked up automatically. Report a missed feature through corrections/ in the data repository; verified owners may publish a statement beside their score.',
     honestyLine:
       'Recompute with the recorded version and complete inputs. Some snapshots have had response bodies pruned and cannot be fully recomputed.',
     recomputeHeading: 'Recompute from a complete snapshot',
@@ -100,7 +131,7 @@ const PROSE = {
       'AFR 评分规则、证据检查、等级阈值与使用完整历史输入复算的方法。',
     intro:
       'AFR（AI-Friendliness Rating，AI 友好度评级）根据可观测的公开信号，用 0–100 分衡量网站对 AI 爬虫和智能体的开放程度。各项证据与启发式规则如下。',
-    toc: ['三层模型', '全部子项', '等级与策略', '引擎版本', '复算指南', '中立性', '数据来源', '机读标准'],
+    toc: ['三层模型', '全部子项', '等级与策略', '引擎版本', '扫描局限', '复算指南', '中立性', '数据来源', '机读标准'],
     layerHeading: '三层模型',
     layerIntro:
       '总分 100 = 35 + 40 + 25。可懂层权重最高，因为“内容机器可读”才是 AI 友好的本体：技术上全开放但内容混乱的站，在 AI 实用性上仍然不及格。',
@@ -125,6 +156,37 @@ const PROSE = {
     rowScanner: '扫描器',
     rowUa: '爬虫 User-Agent',
     engineNote: '每份快照都存 engine_version；历史分数绝不用新引擎重算——始终绑定产出它的那个版本。',
+    limitsHeading: '扫描器已知局限',
+    limitsIntro:
+      '诚实披露分数可能出错的地方。扫描器是一个普通 HTTP 客户端：只读服务器返回的 HTML，从不执行 JavaScript，按整词匹配功能名。以下为已知假阴性——功能确实存在但扫描未记录：',
+    limitsItems: [
+      [
+        '不执行 JavaScript',
+        '只有在页面运行脚本后才出现的挂件或功能无法被看到。初始 HTML 没有命名它，扫描就记为“无”。',
+      ],
+      [
+        '整词匹配',
+        '供应商识别按整词匹配、边界需非字母数字（intercom、zendesk 等）。内联脚本里粘连的配置键——如 chess.com 的 intercomSupportAppId——不会被认作 Intercom 挂件。',
+      ],
+      [
+        '组件岛',
+        '只读语义属性（id / class / name / aria / data-*）。框架岛把挂件写在其他属性里就看不到——calendly.com 的 component-export=“IntercomChatIsland” 中供应商名粘在组件名上，因此漏检。',
+      ],
+      [
+        '有意排除 payload',
+        'JSON payload 一律忽略，这样内嵌目录、营销文案或第三方数据永远不会触发功能判定。代价：只通过这类 payload 配置的挂件不会被计数。',
+      ],
+      [
+        '单一观测点',
+        '一次扫描 = 一个网络位置的一次抓取（被挑战时另加一次浏览器 UA 回退）。对爬虫返回不同标记、或按地理/AB 测试差异化的站，扫描看到的页面可能与访客不同。',
+      ],
+      [
+        '影响范围',
+        '这些局限只影响从首页推导的信号——主要是站内 AI 功能信号（C4，最多 7 分）。robots.txt、llms.txt 等直接抓取的文件不受影响。',
+      ],
+    ],
+    limitsFoot:
+      '站点在每日与每周扫描周期中重扫，页面改版后会自动被重新观察。漏检可通过数据仓 corrections/ 提交报告；已验证站方可在分数旁发布声明。',
     honestyLine: '复算需要对应的引擎版本和完整输入。部分历史快照已裁剪响应正文，无法完整复算。',
     recomputeHeading: '使用完整快照复算',
     recomputeIntro: '评分引擎是纯函数：无 IO、无时钟、无网络。切换到快照记录的引擎版本，运行测试，再输入完整的扫描信号。',
@@ -168,7 +230,7 @@ console.log(result.score, result.grade, result.engineVersion);`;
 
 const strategyOrder: StrategyTagType[] = ['AI-Open', 'Middle-Path', 'Training-Open', 'AI-Closed', 'Unconfigured'];
 
-const sectionIds = ['layers', 'checks', 'grades', 'engine', 'recompute', 'neutrality', 'data', 'schema'];
+const sectionIds = ['layers', 'checks', 'grades', 'engine', 'limits', 'recompute', 'neutrality', 'data', 'schema'];
 
 /* ── FAQPage structured data (product FAQ; mirrors the page's own prose) ── */
 const FAQ = {
@@ -474,7 +536,24 @@ const faqJsonLd = JSON.stringify({
       <p class="honest mono">{P.honestyLine}</p>
     </section>
 
-    <!-- (e) recompute guide -->
+    <!-- (e) known scanner limits — honest false-negative disclosure -->
+    <section class="sec" id="limits">
+      <h2>{P.limitsHeading}</h2>
+      <p>{P.limitsIntro}</p>
+      <dl class="sources">
+        {
+          P.limitsItems.map(([k, v]) => (
+            <div class="src-row">
+              <dt class="mono">{k}</dt>
+              <dd>{v}</dd>
+            </div>
+          ))
+        }
+      </dl>
+      <p class="note">{P.limitsFoot}</p>
+    </section>
+
+    <!-- (f) recompute guide -->
     <section class="sec" id="recompute">
       <h2>{L.ui.recomputeTitle ?? P.recomputeHeading}</h2>
       <p>{P.recomputeIntro}</p>
