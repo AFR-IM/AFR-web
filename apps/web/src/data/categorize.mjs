@@ -3164,6 +3164,23 @@ const RULES = [
 
   // ── batch 2026-11-28 marker gaps (corpus-verified) ──────────────────
 
+  // ── manual review batch 2026-11-30 (Tranco segments 14,001-16,000) ───────
+  ['gladly.com', 'dev-tools'], // borderline — customer-service SaaS (zendesk/intercom precedent)
+  ['kismet.my', 'entertainment'], // site self-declares entertainment positioning
+  ['lum-sdk.io', 'dev-tools'], // Bright Data SDK — web data infrastructure
+  ['migoo.ai', 'ai-tools'], // AI video generation tool (video agent)
+  ['misa.vn', 'dev-tools'], // borderline — enterprise software with AI positioning (genesys/outreach precedent)
+  ['myglobalgames.com', 'entertainment'], // browser games portal
+  ['nostairsplease.com', 'entertainment'], // borderline — music venue directory (music-first desc)
+  ['sberkassa.site', 'finance'], // fiscal cash-register arm of Sber (bank + online-kassa precedent)
+  ['shareanynudes.com', 'entertainment'], // adult content
+  ['smartvend.ru', 'finance'], // cashless-payment terminals for vending (payments vertical)
+  ['spectator.com', 'news'], // global brand — weekly magazine (nymag/time.com precedent)
+  ['tenjin', 'dev-tools'], // label rule — mobile marketing analytics (amplitude/mixpanel precedent); covers tenjin.com + tenjin.io
+  ['ves.io', 'dev-tools'], // F5 vanity domain (f5.com precedent)
+  ['wyze.com', 'ecommerce'], // same brand as wyzecam.com — hardware shop
+  ['yononewgamess.com', 'entertainment'], // gambling-games affiliate (allnewyonoapps.com precedent)
+
 ];
 
 const TITLE_RULES = RULES.filter((r) => r[2] === true && !r[0].includes('.'));
@@ -4166,7 +4183,7 @@ export const META_MARKERS = [
   ['entertainment', 3, 'betting odds'],
   ['entertainment', 3, 'matka'],
   ['entertainment', 3, 'satta'],
-  ['entertainment', 2, 'lottery'],
+  ['entertainment', 3, 'lottery'], // batch 2026-11-30 — was 2; title-only hits scored 2 < 3 and never decided (5 corpus title/og hits, all lottery-result sites)
   // The Czech spelling of the same phrase.
   ['entertainment', 2, 'loterie'],
   ['entertainment', 2, 'apuestas'],
@@ -4351,6 +4368,17 @@ export const META_MARKERS = [
   ['ai-tools', 3, 'coding agent'], // #17 — AI coding agents (7 hits; policy: ai-tools, not dev-tools)
   ['dev-tools', 2, 'registrar'], // #17 — domain registrars (8 hits, weight 2: also hosters)
 
+  // ── manual review batch 2026-11-30 (Tranco segments 14,001-16,000) ───────
+  ['entertainment', 3, 'html5 games'], // myglobalgames + browser-games portals (1 corpus title hit, decisive phrase)
+  ['ecommerce', 3, 'picture frame'], // nixplay + pushd (Aura Frames) — hardware shops (2 corpus title hits)
+  ['dev-tools', 3, 'marketing analytics'], // tenjin.com/tenjin.io (2 corpus title hits; amplitude/mixpanel precedent)
+  ['dev-tools', 3, 'ai customer service'], // tidio + intercom family (3 corpus title hits; zendesk/intercom precedent)
+  ['ai-tools', 3, 'text to speech'], // readspeaker + speechify + fish.audio (3 corpus title hits; speech-to-text sibling)
+  ['ecommerce', 3, 'security system'], // rhombus/eufylife/aosulife/ring hardware (5 corpus title hits)
+  ['dev-tools', 3, 'empregos'], // PT job boards: riovagas/net-empregos/catho (3 corpus title hits; indeed/glassdoor precedent)
+  ['dev-tools', 3, 'облачные сервисы'], // RU cloud: sbercloud/mango-office/beget (3 corpus title hits; хостинг sibling)
+  ['entertainment', 3, 'rummy'], // yono family gambling apps (2 corpus title hits)
+  ['entertainment', 3, 'nude'], // adult content (5 corpus title + 5 desc hits, all adult sites)
 ];
 
 /**
