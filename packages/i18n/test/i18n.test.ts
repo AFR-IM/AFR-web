@@ -114,6 +114,8 @@ describe('catalog parity', () => {
       'backToDirectory', 'lastSync', 'cachedSites',
       // PWA install prompt (InstallBanner.astro)
       'installPrompt', 'installCta', 'installLater', 'installDismiss',
+      // SW update toast (SwUpdateToast.astro)
+      'swUpdateToast', 'swUpdateAction', 'swUpdateDismiss',
       // owner mailbox self-service (detail page — OwnerMailbox.astro)
       'ownerMailTitle', 'ownerMailDesc', 'ownerMailEmailLabel', 'ownerMailStart', 'ownerMailBusy',
       'ownerMailPublishTitle', 'ownerMailPublishDesc', 'ownerMailChallengeLabel', 'ownerMailExpires',

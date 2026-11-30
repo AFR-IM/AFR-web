@@ -8,6 +8,7 @@ import { alternatePath, getCatalog, pathFor, toLocale, type Locale } from '../i1
 import { AFR_METHOD } from '../../../../packages/afr/src/method.ts';
 import Logo from '../components/brand/Logo.astro';
 import InstallBanner from '../components/InstallBanner.astro';
+import SwUpdateToast from '../components/SwUpdateToast.astro';
 import '../styles/tokens.css';
 import '../styles/global.css';
 
@@ -236,6 +237,9 @@ const ldJson = (obj: unknown) => JSON.stringify(obj).replace(/</g, '\\u003c');
 
     {/* PWA install prompt — hidden until the browser offers an install. */}
     <InstallBanner locale={locale} />
+
+    {/* SW update toast — hidden until a new worker takes over the page. */}
+    <SwUpdateToast locale={locale} />
 
     <main id="main" tabindex="-1">
       <slot />

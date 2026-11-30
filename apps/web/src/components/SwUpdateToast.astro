@@ -1,0 +1,184 @@
+---
+// SwUpdateToast.astro — announce a newly activated service worker (A8).
+//
+// sw.js calls skipWaiting() on install, so an updated worker takes over the
+// controlled pages immediately. That keeps the caching rules fresh but leaves
+// the open page on yesterday's markup with no hint that anything happened —
+// this toast is that hint. We keep skipWaiting() (no VERSION bump, no
+// check-offline cascade) and surface the takeover instead.
+//
+// Contract:
+//   - the first `controllerchange` on a page that loaded WITHOUT a controller
+//     is the initial install claiming the page, not an update → stays silent;
+//   - every later `controllerchange` is a real takeover → reveal the toast;
+//   - ships `hidden` in the SSR markup → without JS there is no empty box;
+//   - Refresh reloads (the new worker's cache is already in place), the close
+//     button just hides it — a later update will announce itself again;
+//   - `role="status"` + aria-live announces politely without stealing focus.
+//
+// Copy lives in the i18n catalog (en + zh-CN), with a COPY fallback like
+// every other string. Visual language mirrors InstallBanner.astro (fixed
+// card, bottom-left desktop / bottom sheet phones, --bg-surface + --line).
+
+import { getCatalog, toLocale } from '../i18n/loader.ts';
+
+interface Props {
+  /** UI locale ('en' | 'zh-CN'). */
+  locale?: string;
+}
+
+const { locale: localeProp } = Astro.props;
+const L = getCatalog(toLocale(localeProp));
+const text = L.ui.swUpdateToast ?? 'New version active — refresh to see it';
+const action = L.ui.swUpdateAction ?? 'Refresh';
+const dismiss = L.ui.swUpdateDismiss ?? 'Dismiss the update notice';
+---
+
+<div class="sw-toast" data-sw-update-toast role="status" aria-live="polite" hidden>
+  <div class="sw-toast-inner">
+    <span class="sw-toast-icon" aria-hidden="true">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M20 11a8 8 0 0 0-13.7-5.7L4 7.5" />
+        <path d="M4 4v3.5H7.5" />
+        <path d="M4 13a8 8 0 0 0 13.7 5.7L20 16.5" />
+        <path d="M20 20v-3.5h-3.5" />
+      </svg>
+    </span>
+
+    <p class="sw-toast-text">{text}</p>
+
+    <div class="sw-toast-actions">
+      <button class="btn sw-toast-refresh" type="button" data-sw-update-refresh>{action}</button>
+      <button class="sw-toast-close" type="button" data-sw-update-dismiss aria-label={dismiss} title={dismiss}>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M6 6l12 12M18 6L6 18" />
+        </svg>
+      </button>
+    </div>
+  </div>
+</div>
+
+<style>
+  /* Same surface language as .install-banner, parked bottom-left on desktop
+     so the two prompts never stack on top of each other. */
+  .sw-toast {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: 12px;
+    z-index: 61; /* above the install banner — a takeover outranks a prompt */
+    display: grid;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--bg-surface);
+    box-shadow: 0 10px 30px rgb(0 0 0 / 30%);
+  }
+  /* the class sets `display: grid`, which would beat the UA [hidden] rule */
+  .sw-toast[hidden] {
+    display: none;
+  }
+  .sw-toast-inner {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    align-items: center;
+    gap: 10px 12px;
+    padding: 12px 14px;
+  }
+  .sw-toast-icon {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    border-radius: var(--r-2);
+    background: color-mix(in srgb, var(--brand) 14%, transparent);
+    color: var(--brand-link);
+    flex: none;
+  }
+  .sw-toast-text {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text-2);
+  }
+  .sw-toast-actions {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .sw-toast-refresh {
+    padding: 7px 14px;
+    font-size: 13px;
+  }
+  .sw-toast-close {
+    margin-left: auto;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: var(--r-2);
+    color: var(--text-3);
+    transition:
+      color var(--t-micro) var(--ease),
+      background var(--t-micro) var(--ease);
+  }
+  .sw-toast-close:hover {
+    color: var(--text-1);
+    background: var(--bg-elevated);
+  }
+  .sw-toast-close:focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: 2px;
+  }
+
+  @media (min-width: 768px) {
+    .sw-toast {
+      left: 24px;
+      right: auto;
+      bottom: 24px;
+      width: min(420px, calc(100vw - 48px));
+    }
+    .sw-toast-inner {
+      grid-template-columns: auto 1fr auto;
+      gap: 12px;
+    }
+    .sw-toast-actions {
+      grid-column: auto;
+    }
+    .sw-toast-close {
+      margin-left: 0;
+    }
+  }
+</style>
+
+<script>
+  // Reveal the toast when a newly activated service worker takes over this
+  // page. The listener is attached at script run (before the throttled
+  // registration.update() can find anything), so no event is missed.
+  const toast = document.querySelector<HTMLElement>('[data-sw-update-toast]');
+  if (toast && 'serviceWorker' in navigator) {
+    // A page that loaded without a controller gets claimed by the very first
+    // install — that event is setup, not an update. Anything after it (or
+    // anything on an already-controlled page) is a genuine takeover.
+    let firstTakeover = !navigator.serviceWorker.controller;
+
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (firstTakeover) {
+        firstTakeover = false;
+        return;
+      }
+      // Every later controllerchange is a real activation: show again even
+      // if an earlier toast was dismissed (the content may be stale again).
+      toast.hidden = false;
+    });
+
+    toast
+      .querySelector<HTMLButtonElement>('[data-sw-update-refresh]')
+      ?.addEventListener('click', () => {
+        location.reload();
+      });
+    toast.querySelector<HTMLButtonElement>('[data-sw-update-dismiss]')?.addEventListener('click', () => {
+      toast.hidden = true;
+    });
+  }
+</script>

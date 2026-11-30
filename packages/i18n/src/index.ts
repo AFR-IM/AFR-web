@@ -408,6 +408,11 @@ const en: Catalog = {
     installCta: 'Install',
     installLater: 'Later',
     installDismiss: 'Dismiss the install prompt',
+
+    // SW update toast (SwUpdateToast.astro)
+    swUpdateToast: 'New version active — refresh to see it',
+    swUpdateAction: 'Refresh',
+    swUpdateDismiss: 'Dismiss the update notice',
   },
 
   // Engine check ids (packages/afr/src/l1.ts, l2.ts, l3.ts) — EN values = `name` in source
@@ -892,6 +897,11 @@ const zhCN: Catalog = {
     installCta: '安装',
     installLater: '稍后再说',
     installDismiss: '关闭安装提示',
+
+    // SW 更新提示（SwUpdateToast.astro）
+    swUpdateToast: '新版本已生效，刷新查看最新内容',
+    swUpdateAction: '刷新',
+    swUpdateDismiss: '关闭更新提示',
   },
 
   // Engine check ids (packages/afr/src/l1.ts, l2.ts, l3.ts) — ZH = faithful translation,

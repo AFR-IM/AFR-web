@@ -229,6 +229,10 @@ export const COPY = {
   claimError: { en: 'Could not submit — try again.', zh: '无法提交——请重试。' },
   // detail page — runtime views counter
   viewsLabel: { en: 'Views', zh: '浏览' },
+  // SW update toast (SwUpdateToast.astro)
+  swUpdateToast: { en: 'New version active — refresh to see it', zh: '新版本已生效，刷新查看最新内容' },
+  swUpdateAction: { en: 'Refresh', zh: '刷新' },
+  swUpdateDismiss: { en: 'Dismiss the update notice', zh: '关闭更新提示' },
 } satisfies Record<string, Copy>;
 
 export type CopyKey = keyof typeof COPY;
