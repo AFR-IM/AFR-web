@@ -34,6 +34,7 @@ import { CATEGORY_SLUGS, categorize } from '../src/data/categorize.mjs';
 import { CATEGORY_OVERRIDES_FILE, CLAIMS_FILE, SITE_PATHS_FILE, buildDetail, resolveCategorySlug } from '../src/data/detail.ts';
 import { fetchCategoryOverrides } from './fetch-category-overrides.mjs';
 import { fetchPublishedClaims } from './fetch-claims.mjs';
+import { attachRank, loadTrancoRanks, rankOf } from './tranco-rank.mjs';
 import { CHARITY_LEDGER_FILE, fetchCharityLedger } from './fetch-charity-ledger.mjs';
 import { resolvePageLang, resolvePageMeta, resolvePageTitle } from '../../../packages/scanner/src/page-meta.ts';
 import {
@@ -342,6 +343,10 @@ async function main() {
   // The append-only ledger is an asset as well: the repo carries a mirror so
   // the trail stays verifiable even when the live endpoint is unreachable.
   const ledger = await fetchCharityLedger();
+  // The Tranco rank for every SiteCard-shaped payload (category pages sort
+  // by it, the leaderboard and the detail payload carry it). Auxiliary
+  // data: a failed download ships cards without the key instead of dying.
+  const ranks = await loadTrancoRanks();
   let overridden = 0;
   for (const s of sites) {
     const resolved = resolveCategorySlug(domainOf(s), s.category, overrides);
@@ -366,13 +371,24 @@ async function main() {
     card.strategyTag = s.afr.strategyTag;
     card.category = s.category;
     if (s.lang) card.lang = s.lang;
+    attachRank(card, ranks, domainOf(s));
     card.scannedAt = s.afr.scannedAt;
     return card;
   };
 
   // The detail payload comes from the shared builder (src/data/detail.ts) —
   // the same one the on-demand detail pages use, so the two cannot drift.
-  const detailOf = (s) => buildDetail({ afr: s.afr, signals: { homepage: s.probe } }, domainOf(s), DELISTED, overrides, claims);
+  // The Tranco rank is the one field the build joins (the on-demand page
+  // has no list to join and renders no rank).
+  const detailOf = (s) =>
+    buildDetail(
+      { afr: s.afr, signals: { homepage: s.probe } },
+      domainOf(s),
+      DELISTED,
+      overrides,
+      claims,
+      rankOf(ranks, domainOf(s)),
+    );
 
   // ── home payload (scored only) ────────────────────────────────────────────
   const scoredCards = scored.map(cardOf).sort(byScoreDesc);
@@ -604,6 +620,8 @@ async function main() {
   console.log(`avg score  : ${home.avgScore} (scored only)`);
   console.log(`distribution: ${distStr}`);
   console.log(`categories : ${categories.length} non-empty, coverage ${mapped}/${sites.length} (${coverage}%) by keyword/TLD, rest → other`);
+  const ranked = scoredCards.filter((c) => c.rankSource !== undefined).length;
+  console.log(`tranco rank: ${ranked}/${scoredCards.length} scored cards carry a rankSource (rest not in the top 1M)`);
   console.log(`written    : src/data/generated/index.json, home.json, categories.json, details/*.json (${(detailBytes / 1024).toFixed(0)} KB)`);
   console.log(`             home.json ${(homeBytes / 1024).toFixed(1)} KB · categories.json ${(catBytes / 1024).toFixed(1)} KB`);
   const rawBudget = searchIndex.length * SEARCH_INDEX_RAW_PER_ENTRY;

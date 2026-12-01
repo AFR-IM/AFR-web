@@ -145,6 +145,11 @@ export function resolveCategorySlug(
  * the homepage body as the fallback (packages/scanner/src/page-meta.ts).
  * The category is the heuristic's answer unless a manual label overrides
  * it — the same label the API and the badge show.
+ *
+ * `rankSource` is the Tranco rank the build joined for this domain: the
+ * build passes it (apps/web/scripts/tranco-rank.mjs), the on-demand page
+ * has no list to join and passes nothing, so its payload carries no rank
+ * — the detail page renders none either way.
  */
 export function buildDetail(
   snapshot: SnapshotLike,
@@ -152,6 +157,7 @@ export function buildDetail(
   delisted?: DelistedMap,
   overrides?: CategoryOverrideMap,
   claims?: ClaimMap,
+  rankSource?: number,
 ): SiteDetail | undefined {
   const afr = snapshot?.afr;
   if (!afr || typeof afr.score !== 'number' || !Array.isArray(afr.layers)) return undefined;
@@ -196,6 +202,10 @@ export function buildDetail(
     strategyTag: detail.strategyTag,
     category: detail.category,
     ...(lang ? { lang } : {}),
+    // A rank outside the list is never written: no key, not a zero.
+    ...(typeof rankSource === 'number' && Number.isFinite(rankSource) && rankSource > 0
+      ? { rankSource }
+      : {}),
     scannedAt: detail.scannedAt,
     ...(delisted?.[domain] ? { delistedNote: delisted[domain] } : {}),
     ...(claims?.[domain] ? { claim: claims[domain] } : {}),

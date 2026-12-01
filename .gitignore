@@ -1,6 +1,8 @@
 node_modules/
 dist/
 .wrangler/
+# Tranco top-1M download (scripts/backfill-tranco-ranks.mjs + apps/web/scripts/tranco-rank.mjs)
+tmp/
 .env
 .env.*
 *.log
