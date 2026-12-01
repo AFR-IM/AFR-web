@@ -1343,7 +1343,7 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     return null;
   };
   const admin = (c: Context<AppEnv>) =>
-    handleAdmin(c.req.raw, c.env ?? {}, () => dbOf(c, overrides), adminLoginLimitOf(c));
+    handleAdmin(c.req.raw, c.env ?? {}, () => dbOf(c, overrides), adminLoginLimitOf(c), overrides.fetchImpl ?? fetch);
   app.all('/admin', admin);
   app.all('/admin/*', admin);
   app.get('/robots.txt', (c) => c.text('User-agent: *\nDisallow: /admin\n'));

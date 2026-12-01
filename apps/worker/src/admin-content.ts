@@ -24,11 +24,17 @@ import type { HtmlEscapedString } from 'hono/utils/html';
 // gets a second definition of "the same domain".
 import { normalizeDomain as stripHost } from '../../../packages/scanner/src/http.ts';
 import {
+  operatorLabel,
+  renderAuditTable,
   requestReserved,
   reserveRequestStatement,
   readAdminAudit,
   type AdminAuditEntryView,
 } from './admin-audit.ts';
+// The audit subject label is a shared concern (the audit page and the scoring
+// board use it too); it lives with the trail it decorates and is re-exported
+// here for the existing importers.
+export { operatorLabel };
 import {
   adminAlert,
   adminField,
@@ -592,22 +598,6 @@ export async function closeCorrectionTicket(
   return { result: 'applied' };
 }
 
-/**
- * The operator as the console shows it. The audit keeps the full subject; the
- * page shows an opaque id, so the console never prints a login address.
- */
-export function operatorLabel(subject: string): string {
-  const value = subject.trim();
-  if (!value) return '—';
-  if (value.startsWith('local:')) {
-    const email = value.slice('local:'.length);
-    const at = email.indexOf('@');
-    const name = at === -1 ? email : email.slice(0, at);
-    return `local:${name.slice(0, 1)}***`;
-  }
-  return value.length > 32 ? `${value.slice(0, 32)}…` : value;
-}
-
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
@@ -619,7 +609,7 @@ export function renderContentBoard(board: ContentBoard): HtmlEscapedString {
     ${adminPanel('纠错工单', ticketsSection(board))}
     ${adminPanel('已验证站点抽查', verifiedSection(board))}
     ${adminPanel('批量重分类', reclassifySection(board))}
-    ${adminPanel('最近审计记录', auditSection(board))}`;
+    ${adminPanel('最近审计记录', renderAuditTable(board.audit, '共享审计轨迹，最近 50 条。'))}`;
 }
 
 /**
@@ -768,22 +758,3 @@ function reclassifySection(board: ContentBoard): HtmlEscapedString {
     ${adminForm('/admin/content/reclassify', crypto.randomUUID(), fields, '应用重分类', '批量重分类')}`;
 }
 
-/** The recent audit rows of the shared trail. */
-function auditSection(board: ContentBoard): HtmlEscapedString {
-  const rows = board.audit.map(entry =>
-    h`<tr>
-      <th scope="row">${entry.id}</th>
-      <td>${entry.created_at}</td>
-      <td>${operatorLabel(entry.subject)}</td>
-      <td>${entry.action}</td>
-      <td>${entry.target}</td>
-      <td>${JSON.stringify(entry.before)}</td>
-      <td>${JSON.stringify(entry.after)}</td>
-    </tr>`,
-  );
-  return adminTable(
-    ['编号', '时间', '操作人', '动作', '对象', '变更前', '变更后'],
-    rows,
-    '共享审计轨迹，最近 50 条。',
-  );
-}

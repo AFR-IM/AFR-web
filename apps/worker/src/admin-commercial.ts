@@ -17,6 +17,7 @@ import type { HtmlEscapedString } from 'hono/utils/html';
 import {
   auditStatement,
   readAdminAudit,
+  renderAuditTable,
   requestReserved,
   reserveRequestStatement,
   type AdminAuditEntryView,
@@ -413,7 +414,7 @@ export function renderCommercialBoard(board: CommercialBoard): HtmlEscapedString
     ${adminPanel('机器密钥', apiKeysSection(board))}
     ${adminPanel('推广审核', promoSection(board))}
     ${adminPanel('公益池与捐赠', charitySection(board))}
-    ${adminPanel('最近审计记录', auditSection(board))}`;
+    ${adminPanel('最近审计记录', renderAuditTable(board.audit, '共享审计轨迹，最近 50 条。'))}`;
 }
 
 const PROMO_STATE_LABEL: Record<string, string> = {
@@ -599,22 +600,3 @@ function revokeKeyForm(domain: string, keyHash: string): HtmlEscapedString {
   );
 }
 
-/** The recent audit rows of the shared trail. */
-function auditSection(board: CommercialBoard): HtmlEscapedString {
-  const rows = board.audit.map(entry =>
-    h`<tr>
-      <th scope="row">${entry.id}</th>
-      <td>${entry.created_at}</td>
-      <td>${entry.subject}</td>
-      <td>${entry.action}</td>
-      <td>${entry.target}</td>
-      <td>${JSON.stringify(entry.before)}</td>
-      <td>${JSON.stringify(entry.after)}</td>
-    </tr>`,
-  );
-  return adminTable(
-    ['编号', '时间', '操作人', '动作', '对象', '变更前', '变更后'],
-    rows,
-    '共享审计轨迹，最近 50 条。',
-  );
-}

@@ -2,6 +2,9 @@ import { html } from 'hono/html';
 import type { HtmlEscapedString } from 'hono/utils/html';
 import { AdminAccessTemporarilyUnavailable, verifyAdminAccess, type AdminAccessEnv } from './admin-access.ts';
 import { adminLoginEnabled, clearAdminSession, issueAdminSession, readAdminCredentials, verifyAdminSession, type AdminLoginEnv } from './admin-login.ts';
+import { readAdminAuditPage, renderAuditPage } from './admin-audit.ts';
+import { describeAipaySlots, renderAipayVerificationPage, verifyAipaySlots } from './admin-aipay.ts';
+import type { AipayEnv } from './aipay.ts';
 import { readAdminQueue, retryAdminSubmission } from './admin-queue.ts';
 import {
   closeCorrectionTicket,
@@ -190,7 +193,29 @@ function claimIdsOf(form: URLSearchParams): number[] | null {
   return ids;
 }
 
-export async function handleAdmin(request: Request, env: AdminAccessEnv & AdminLoginEnv & { ADS_SALES_OPEN?: string; PAID_SALES_OPEN?: string }, getDb: () => Db, loginLimiter?: RateLimiter): Promise<Response> {
+/**
+ * Everything `handleAdmin` reads from the bindings: access + self-service
+ * login, the two sales switches, and the three AIPAY merchant keys (the main
+ * one comes from `AipayEnv`, which the AIPAY board merchants extend). The
+ * runtime already passes the full `c.env`; only this signature was narrower.
+ */
+export type AdminEnv = AdminAccessEnv
+  & AdminLoginEnv
+  & AipayEnv
+  & {
+    AIPAY_CHARITY_API_KEY?: string;
+    AIPAY_PROMO_API_KEY?: string;
+    ADS_SALES_OPEN?: string;
+    PAID_SALES_OPEN?: string;
+  };
+
+export async function handleAdmin(
+  request: Request,
+  env: AdminEnv,
+  getDb: () => Db,
+  loginLimiter?: RateLimiter,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Response> {
   try {
     const url = new URL(request.url);
     const isBoard = url.pathname === '/admin' || url.pathname === '/admin/';
@@ -309,7 +334,30 @@ export async function handleAdmin(request: Request, env: AdminAccessEnv & AdminL
       if (url.pathname === '/admin/settings') {
         const snapshot = await readSettings(db);
         const notice = NOTICES[(url.searchParams.get('notice') ?? '').trim()];
-        return page('设置', renderSettingsPage(snapshot, notice ? { kind: 'ok', text: notice } : undefined));
+        // The AIPAY block is described from the bindings only: rendering the
+        // settings page must never call the AIPAY API (the operator pulls the
+        // profiles through the verify button instead).
+        return page('设置', renderSettingsPage(
+          snapshot,
+          notice ? { kind: 'ok', text: notice } : undefined,
+          describeAipaySlots(env, snapshot),
+        ));
+      }
+      if (url.pathname === '/admin/aipay-profiles') {
+        // Read-only verification: parallel profile pulls, one overall 8 s
+        // bound, no audit row, no request-id claim, no settings write.
+        const snapshot = await readSettings(db);
+        const slots = await verifyAipaySlots(env, snapshot, fetchImpl);
+        return page('AIPAY 商户核验', renderAipayVerificationPage(slots, new Date().toISOString()));
+      }
+      if (url.pathname === '/admin/audit') {
+        const rawPage = Number(url.searchParams.get('page') ?? '1');
+        const board = await readAdminAuditPage(db, {
+          action: (url.searchParams.get('action') ?? '').trim().slice(0, 64),
+          actor: (url.searchParams.get('actor') ?? '').trim().slice(0, 128),
+          page: Number.isFinite(rawPage) ? rawPage : 1,
+        });
+        return page('审计日志', renderAuditPage(board));
       }
       return Response.json({ error: 'not_found' }, { status: 404, headers });
     }

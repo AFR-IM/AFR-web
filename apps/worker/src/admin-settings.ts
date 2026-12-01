@@ -28,6 +28,7 @@
 
 import { html } from 'hono/html';
 import type { HtmlEscapedString } from 'hono/utils/html';
+import { renderAipaySlots, type AipaySlot } from './admin-aipay.ts';
 import { requestReserved, reserveRequestStatement } from './admin-audit.ts';
 import { adminAlert, adminField, adminForm, adminNav, adminPanel, adminStat, adminTable } from './admin-ui.ts';
 import type { Db } from './db.ts';
@@ -527,10 +528,17 @@ async function currentFingerprint(db: Db): Promise<string | null> {
  *     mirror of the stored list.
  *   - `promo_wallet` — the promo receiving address.
  *   - `charity_pool` — the charity pool receiving address.
+ *
+ * `aipaySlots` is the read-only AIPAY merchant verification block (coverage
+ * audit P1-4). The caller describes the slots from the bindings alone — no
+ * network traffic on a page load — and hands the result here; the operator
+ * pulls the real profiles through the verify button. Omitting the argument
+ * renders the page without the block.
  */
 export function renderSettingsPage(
   snapshot: SettingsSnapshot,
   notice?: { kind: 'ok' | 'error'; text: string },
+  aipaySlots?: AipaySlot[],
 ): HtmlEscapedString {
   const rows: HtmlEscapedString[] = [];
   for (let index = 0; index < BENEFICIARY_MAX; index += 1) {
@@ -582,5 +590,11 @@ export function renderSettingsPage(
     ${adminPanel('公益地址指纹公示', h`${adminStat('当前公益池地址', snapshot.charityPool || '未设置')}
       ${adminStat('地址指纹', snapshot.poolFingerprint ?? '尚未公示')}
       ${adminStat('最近公示时间', snapshot.poolPublishedAt ?? '尚未公示')}
-      ${historyTable}`)}`;
+      ${historyTable}`)}
+    ${aipaySlots ? adminPanel('AIPAY 商户核验', h`${renderAipaySlots(aipaySlots)}
+      <p class="muted">三个 AIPAY 商户（主商户收 Pro 与广告、公益商户收火把、推广商户收推广）的实收地址只读核验：
+      点击按钮才会实时拉取，页面加载不会请求 AIPAY；核验不修改任何设置。</p>
+      <form method="get" action="/admin/aipay-profiles">
+        <button type="submit" class="btn-primary">拉取 AIPAY 商户资料并核验</button>
+      </form>`) : ''}`;
 }
