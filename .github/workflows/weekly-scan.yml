@@ -130,7 +130,7 @@ jobs:
             git commit -m "scan $(date -u +%F) weekly-top${TOPN}"
             git push
             echo "pushed=true" >> "$GITHUB_OUTPUT"
-            # Inline dispatch (same fix as scan.yml, see SSOT §2.3-16): a
+            # Inline dispatch (same fix as scan.yml, see SSOT §6-39): a
             # separate step with a cross-step `if` silently evaluates false
             # on schedule runs (observed 2026-11-16: steps skipped despite
             # commit success). Only step-local conditions are reliable.
@@ -147,7 +147,7 @@ jobs:
       - name: Generate distribution report
         id: report
         # always()-gated: the cross-step `steps.commit.result` reference
-        # silently evaluates false on schedule runs (SSOT §2.3-16 family).
+        # silently evaluates false on schedule runs (SSOT §6-39 family).
         # The run body already tolerates missing data.
         if: always() && !cancelled()
         env:
@@ -175,7 +175,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           exit $STATUS
           # NOTE: the site-rebuild dispatch is inlined inside the commit step
-          # above (immediately after git push) — see SSOT §2.3-16. Do not
+          # above (immediately after git push) — see SSOT §6-39. Do not
           # reintroduce a separate step with a cross-step `if`.
 
       # Report the run outcome to the AFR monitoring board (M9 domain D):
