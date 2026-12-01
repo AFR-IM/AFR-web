@@ -113,6 +113,9 @@ jobs:
           cd data
           git config user.name "afr-bot"
           git config user.email "dev@afr.im"
+          # Snapshots ship as evidence only — prune the raw bodies before
+          # anything is staged (see scan.yml; idempotent, a no-op once clean).
+          node ../scripts/prune-snapshot-bodies.mjs scans --write --keep 0 --prune-text all --quiet
           # Redact secret-looking examples that target sites publish in their own
           # pages (GitHub push protection blocks pushes containing them).
           REDACT='s/r8_[A-Za-z0-9_-]{16,}/r8_[redacted]/g; s/sk-[A-Za-z0-9_-]{16,}/sk-[redacted]/g; s/ghp_[A-Za-z0-9]{20,}/ghp_[redacted]/g; s/AKIA[0-9A-Z]{16}/[redacted-key]/g; s/xox[baprs]-[A-Za-z0-9-]{10,}/[redacted]/g; s/AIza[0-9A-Za-z_-]{30,}/[redacted]/g'
