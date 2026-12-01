@@ -9,6 +9,8 @@ on:
         description: "Comma- or newline-separated registered domains (maximum 20)"
         required: true
         type: string
+  repository_dispatch:
+    types: [corrections-rescan]
 
 permissions:
   contents: read
@@ -42,7 +44,7 @@ jobs:
       - name: Validate domain list
         id: targets
         env:
-          DOMAINS_INPUT: ${{ inputs.domains }}
+          DOMAINS_INPUT: ${{ github.event.client_payload.domains || inputs.domains }}
         run: |
           python3 - <<'PY'
           import os, re, sys
