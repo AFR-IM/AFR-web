@@ -52,7 +52,7 @@ export interface ProEntitlementState {
   termDays: number | null;
 }
 
-interface EntitlementEventRow {
+export interface EntitlementEventRow {
   id: number;
   source_merchant_order_id: string;
   subject_id: string;
@@ -62,9 +62,9 @@ interface EntitlementEventRow {
 }
 
 /** Order ids used by the billing ledger (see aipay.ts). */
-const ORDER_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+export const ORDER_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 /** Admin-issued revocation reference: `admin:<uuid>`. */
-const ADMIN_REF_RE = /^admin:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const ADMIN_REF_RE = /^admin:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function toMillis(value: number | string): number {
   if (typeof value === 'number') return Number.isFinite(value) ? value : Date.now();
@@ -82,7 +82,7 @@ function termDaysOf(event: EntitlementEventRow): number {
   return Number.isFinite(days) && days > 0 ? Math.floor(days) : DEFAULT_PRO_TERM_DAYS;
 }
 
-interface ReplayedTerm {
+export interface ReplayedTerm {
   grantedAt: number | null;
   expiresAt: number | null;
   revokedAt: number | null;
@@ -100,7 +100,7 @@ interface ReplayedTerm {
  * - revoke: the term ends immediately (expiresAt = occurredAt) and revokedAt is
  *   recorded. A later grant/renew starts a new term (the subject is restored).
  */
-function replay(events: EntitlementEventRow[]): ReplayedTerm {
+export function replay(events: EntitlementEventRow[]): ReplayedTerm {
   let grantedAt: number | null = null;
   let expiresAt: number | null = null;
   let revokedAt: number | null = null;

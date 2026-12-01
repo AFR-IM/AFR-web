@@ -44,16 +44,21 @@ import {
   touchApiKeyUsage,
 } from './api-key.ts';
 import {
+  cancelApiOrder,
   cancelProOrder,
+  createApiOrder,
   createProOrder,
   grantProForConfirmedOrders,
   grantProForWebhook,
   issueApiKey,
   ownerOwnsDomain,
+  readApiOrder,
+  readApiStatus,
   readProOrder,
   readProStatus,
   revokeApiKeys,
 } from './commercial.ts';
+import { grantApiForConfirmedOrders, grantApiForWebhook } from './api-entitlements.ts';
 import { pruneMailArtifacts } from './mail-gc.ts';
 import {
   createTorchOrder,
@@ -198,6 +203,7 @@ export interface AppOverrides {
   /** Injected paid-order rate limiters (tests use isolated in-memory stores) */
   adApplyLimit?: RateLimiter;
   proOrderLimit?: RateLimiter;
+  apiOrderLimit?: RateLimiter;
   /** Injected fetch for the GitHub dispatch (tests pass a fake) */
   fetchImpl?: typeof fetch;
   /** Injected fetch for the Turnstile siteverify call (tests pass a fake);
@@ -262,9 +268,11 @@ export const EMAIL_START_IP_LIMIT = 5; // domain-control challenges per IP per h
 // Paid-order creation limits: per site (registrable domain) per UTC day.
 // Only an attempt that proves domain ownership spends the budget, so an
 // outsider cannot exhaust someone else's allowance. Numbers must match the
-// public contract (openapi.json / docs): 10 ad applications, 5 Pro orders.
+// public contract (openapi.json / docs): 10 ad applications, 5 Pro orders,
+// 5 data-API plan orders.
 export const ADS_APPLY_DOMAIN_LIMIT = 10;
 export const PRO_ORDER_DOMAIN_LIMIT = 5;
+export const API_ORDER_DOMAIN_LIMIT = 5;
 
 // PV pixel: daily D1 write budget, enforced inside the count upsert
 export const PV_DAILY_WRITE_CAP = 20_000; // leave headroom for scans + sync inside the 100k/day free tier
@@ -1289,13 +1297,17 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
   // Paid-order guards (per app instance — same reasoning as adminLoginFallback):
   // only an attempt that proves domain ownership spends the budget, so an
   // outsider cannot exhaust someone else's allowance. Numbers must match the
-  // public contract (openapi.json / docs): 10 ad applications, 5 Pro orders.
+  // public contract (openapi.json / docs): 10 ad applications, 5 Pro orders,
+  // 5 data-API plan orders.
   const adApplyFallback =
     overrides.adApplyLimit ??
     new RateLimiter(memoryStore(), ADS_APPLY_DOMAIN_LIMIT, DAY_MS, 'ads-apply');
   const proOrderFallback =
     overrides.proOrderLimit ??
     new RateLimiter(memoryStore(), PRO_ORDER_DOMAIN_LIMIT, DAY_MS, 'pro-order');
+  const apiOrderFallback =
+    overrides.apiOrderLimit ??
+    new RateLimiter(memoryStore(), API_ORDER_DOMAIN_LIMIT, DAY_MS, 'api-order');
   const adApplyLimitOf = (c: Context<AppEnv>): RateLimiter =>
     c.env?.KV && !overrides.adApplyLimit
       ? new RateLimiter(kvStore(c.env.KV), ADS_APPLY_DOMAIN_LIMIT, DAY_MS, 'ads-apply')
@@ -1304,6 +1316,32 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     c.env?.KV && !overrides.proOrderLimit
       ? new RateLimiter(kvStore(c.env.KV), PRO_ORDER_DOMAIN_LIMIT, DAY_MS, 'pro-order')
       : proOrderFallback;
+  const apiOrderLimitOf = (c: Context<AppEnv>): RateLimiter =>
+    c.env?.KV && !overrides.apiOrderLimit
+      ? new RateLimiter(kvStore(c.env.KV), API_ORDER_DOMAIN_LIMIT, DAY_MS, 'api-order')
+      : apiOrderFallback;
+
+  // The per-site daily budget of one paid-order attempt. The budget is only
+  // spent by an attempt that proves domain ownership — an outsider's probes
+  // are refused without touching the owner's allowance. Returns the 429
+  // answer when the budget is spent, null when the attempt may proceed.
+  const paidOrderBudget = async (c: Context<AppEnv>, limiter: RateLimiter,
+    domain: unknown): Promise<Response | null> => {
+    const requested = typeof domain === 'string' ? normalizeDomain(domain) : null;
+    if (!requested || !(await ownerOwnsDomain(dbOf(c, overrides), requested, bearerToken(c)))) return null;
+    const key = directoryDomain(requested);
+    const decision = await limiter.check(key);
+    if (!decision.allowed) {
+      const { retryAfter, nextAllowedAt } = retryPayload(limiter);
+      return c.json(
+        { error: 'rate_limited', scope: 'domain', retryAfter, nextAllowedAt },
+        429,
+        { 'Retry-After': String(retryAfter) },
+      );
+    }
+    await limiter.consume(key);
+    return null;
+  };
   const admin = (c: Context<AppEnv>) =>
     handleAdmin(c.req.raw, c.env ?? {}, () => dbOf(c, overrides), adminLoginLimitOf(c));
   app.all('/admin', admin);
@@ -1389,6 +1427,9 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
       // can never extend the term twice.
       if (result === 'applied') {
         await grantProForWebhook(db, raw.subarray(0, size));
+        // The data-API plan is granted the same way: the ledger says "paid",
+        // the grant is derived from the confirmed order, never from the body.
+        await grantApiForWebhook(db, raw.subarray(0, size));
         // …and the board rows follow their ledger row (idempotent).
         await syncBoardLedgers(db, 'webhook');
       }
@@ -3624,6 +3665,11 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     c.header('Cloudflare-CDN-Cache-Control', 'no-store');
     await next();
   });
+  app.use('/api/v1/api/*', async (c, next) => {
+    c.header('Cache-Control', 'no-store');
+    c.header('Cloudflare-CDN-Cache-Control', 'no-store');
+    await next();
+  });
 
   // POST /api/v1/billing/pro/orders {domain} — start a Pro subscription.
   //
@@ -3642,21 +3688,8 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     }
     // Per-site daily budget: only an attempt that proves domain ownership
     // spends it, so an outsider cannot exhaust someone else's allowance.
-    const requested = normalizeDomain(payload.domain);
-    if (requested && await ownerOwnsDomain(dbOf(c, overrides), requested, bearerToken(c))) {
-      const limiter = proOrderLimitOf(c);
-      const key = directoryDomain(requested);
-      const decision = await limiter.check(key);
-      if (!decision.allowed) {
-        const { retryAfter, nextAllowedAt } = retryPayload(limiter);
-        return c.json(
-          { error: 'rate_limited', scope: 'domain', retryAfter, nextAllowedAt },
-          429,
-          { 'Retry-After': String(retryAfter) },
-        );
-      }
-      await limiter.consume(key);
-    }
+    const budget = await paidOrderBudget(c, proOrderLimitOf(c), payload.domain);
+    if (budget) return budget;
     const result = await createProOrder(dbOf(c, overrides), {
       domain: payload.domain,
       manageToken: bearerToken(c),
@@ -3682,6 +3715,62 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
       c.env as AipayEnv | undefined, overrides.fetchImpl ?? fetch);
     if (!result.ok) return c.json({ error: result.error }, result.status);
     return c.json({ cancelled: result.cancelled });
+  });
+
+  // -------------------------------------------------------------------------
+  // Data-API commerce (L3: the paid machine-API quota)
+  //
+  // $29 buys 30 days of the paid API budget for a site. Same shape as the
+  // Pro flow above — ledger first, only a webhook confirms, and nothing here
+  // touches a score. The plan grants quota and *nothing else*: no Pro perk
+  // ever comes with it (see api-entitlements.ts).
+  // -------------------------------------------------------------------------
+
+  // POST /api/v1/billing/api/orders {domain} — start a data-API plan order.
+  app.post('/api/v1/billing/api/orders', async (c) => {
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'invalid_json' }, 400);
+    }
+    const payload = (body ?? {}) as { domain?: unknown };
+    if (typeof payload.domain !== 'string') {
+      return c.json({ error: 'invalid_domain' }, 400);
+    }
+    const budget = await paidOrderBudget(c, apiOrderLimitOf(c), payload.domain);
+    if (budget) return budget;
+    const result = await createApiOrder(dbOf(c, overrides), {
+      domain: payload.domain,
+      manageToken: bearerToken(c),
+      env: c.env,
+      fetchImpl: overrides.fetchImpl ?? fetch,
+    });
+    if (!result.ok) return c.json({ error: result.error }, result.status);
+    return c.json(result.order, 201);
+  });
+
+  // GET /api/v1/billing/api/orders/:reference — the state of one order.
+  app.get('/api/v1/billing/api/orders/:reference', async (c) => {
+    const result = await readApiOrder(dbOf(c, overrides), c.req.param('reference'), bearerToken(c));
+    if (!result.ok) return c.json({ error: result.error }, result.status);
+    return c.json(result.order);
+  });
+
+  // POST /api/v1/billing/api/orders/:reference/cancel — drop an open order.
+  app.post('/api/v1/billing/api/orders/:reference/cancel', async (c) => {
+    const result = await cancelApiOrder(dbOf(c, overrides), c.req.param('reference'), bearerToken(c),
+      c.env as AipayEnv | undefined, overrides.fetchImpl ?? fetch);
+    if (!result.ok) return c.json({ error: result.error }, result.status);
+    return c.json({ cancelled: result.cancelled });
+  });
+
+  // GET /api/v1/api/status?domain= — the data-API plan of a site and the
+  // budget a key of that site is entitled to right now. Never the key.
+  app.get('/api/v1/api/status', async (c) => {
+    const result = await readApiStatus(dbOf(c, overrides), c.req.query('domain') ?? '', bearerToken(c));
+    if (!result.ok) return c.json({ error: result.error }, result.status);
+    return c.json(result.status);
   });
 
   // GET /api/v1/owners/domains — the multi-domain panel. The presented
@@ -3900,8 +3989,9 @@ export default {
         await runAipayReconcileCron(db, env);
         // An order that AIPAY confirmed while the local ledger did not know
         // it yet (the webhook arrived too early and was ignored) still has to
-        // grant the term it paid for.
+        // grant the term it paid for — Pro and the data-API plan alike.
         await grantProForConfirmedOrders(db);
+        await grantApiForConfirmedOrders(db);
       })().catch((error) => {
         // A failed optional reconciliation must not reject the invocation:
         // an unhandled rejection here takes the whole scheduled run down

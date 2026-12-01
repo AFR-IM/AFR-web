@@ -15,6 +15,7 @@
 import { html } from 'hono/html';
 import type { HtmlEscapedString } from 'hono/utils/html';
 import {
+  auditStatement,
   readAdminAudit,
   requestReserved,
   reserveRequestStatement,
@@ -29,8 +30,14 @@ import {
   adminStat,
   adminTable,
 } from './admin-ui.ts';
-import { resolveSiteKey } from './commercial.ts';
-import { listProEntitlements, type ProTermSummary } from './entitlements.ts';
+import { hashApiKey } from './api-key.ts';
+import { newApiKeyPlaintext, resolveSiteKey } from './commercial.ts';
+import { listProEntitlements, computeProEntitlement, type ProTermSummary } from './entitlements.ts';
+import {
+  computeApiEntitlement,
+  listApiEntitlements,
+  type ApiTermSummary,
+} from './api-entitlements.ts';
 import { readSettings, type Beneficiary } from './admin-settings.ts';
 import { readTorchPool, type TorchPool } from './torch.ts';
 import type { Db, SqlParam } from './db.ts';
@@ -48,6 +55,7 @@ const REQUEST_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 
 export interface LedgerOrderRow {
   merchant_order_id: string;
+  purpose: string;
   subject_id: string;
   status: string;
   amount: string;
@@ -69,6 +77,7 @@ export interface ApiKeyRow {
 
 export interface CommercialBoard {
   subscribers: ProTermSummary[];
+  apiTerms: ApiTermSummary[];
   orders: LedgerOrderRow[];
   apiKeys: ApiKeyRow[];
   audit: AdminAuditEntryView[];
@@ -106,13 +115,14 @@ export interface DonationRow {
 
 /** The private board data. Call only after the admin access check passed. */
 export async function readCommercialBoard(db: Db): Promise<CommercialBoard> {
-  const [subscribers, orders, apiKeys, audit, promos, donations, pool, settings] = await Promise.all([
+  const [subscribers, apiTerms, orders, apiKeys, audit, promos, donations, pool, settings] = await Promise.all([
     listProEntitlements(db, BOARD_LIMIT),
+    listApiEntitlements(db, BOARD_LIMIT),
     db
       .prepare(
-        `SELECT merchant_order_id, subject_id, status, amount, asset, chain_key, term_days,
+        `SELECT merchant_order_id, purpose, subject_id, status, amount, asset, chain_key, term_days,
                 created_at, aipay_reference
-         FROM billing_orders WHERE purpose = 'pro'
+         FROM billing_orders WHERE purpose IN ('pro', 'api')
          ORDER BY id DESC LIMIT ?`,
       )
       .all<LedgerOrderRow>(BOARD_LIMIT),
@@ -145,7 +155,7 @@ export async function readCommercialBoard(db: Db): Promise<CommercialBoard> {
     readTorchPool(db),
     readSettings(db),
   ]);
-  return { subscribers, orders, apiKeys, audit, promos, donations, pool, beneficiaries: settings.beneficiaries };
+  return { subscribers, apiTerms, orders, apiKeys, audit, promos, donations, pool, beneficiaries: settings.beneficiaries };
 }
 
 // ---------------------------------------------------------------------------
@@ -255,6 +265,134 @@ export async function revokeApiKeyForDomain(db: Db, input: {
   return { result: 'applied' };
 }
 
+/**
+ * Issue (or rotate) a machine key by hand — the operator's fallback when the
+ * owner panel cannot be used (a lost mailbox token, a migration window).
+ *
+ * The plaintext is returned to the operator exactly once: this answer (the
+ * console page rendered from it) is its only copy — the database stores the
+ * SHA-256 like every other key. The batch is one transaction: the request-id
+ * claim, the audit row, the rotation of the old key and the insert of the
+ * new one land together or not at all.
+ */
+export async function issueApiKeyForDomain(db: Db, input: {
+  requestId: string;
+  subject: string;
+  domain: string;
+}): Promise<{ result: 'applied' | 'replayed' | 'conflict'; key?: string }> {
+  const requestId = normalizeRequestId(input.requestId);
+  const subject = normalizeSubject(input.subject);
+  const domain = String(input.domain ?? '').trim().toLowerCase();
+  if (!requestId || !subject || !/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/.test(domain) || domain.length > 120) {
+    return { result: 'conflict' };
+  }
+  if (await requestReserved(db, requestId)) return { result: 'replayed' };
+
+  // The key is filed under the directory name of the site when AFR lists it.
+  const target = (await resolveSiteKey(db, domain)) ?? domain;
+  // The recorded tier follows the live entitlements (Pro term or data-API
+  // plan); the budget itself is always derived live, never from this row.
+  let tier = 'free';
+  try {
+    if ((await computeProEntitlement(db, target)).active) tier = 'pro';
+    else if ((await computeApiEntitlement(db, target)).active) tier = 'pro';
+  } catch {
+    // A database without the entitlement tables issues a free key.
+  }
+
+  const plaintext = newApiKeyPlaintext();
+  const keyHash = await hashApiKey(plaintext);
+  const createdAt = new Date().toISOString();
+  const writes = [
+    reserveRequestStatement({ requestId, action: 'apikey.issue', subject }),
+    auditStatement({
+      requestId,
+      action: 'apikey.issue',
+      subject,
+      target: `apikey:${keyHash}`,
+      before: null,
+      after: { domain: target, tier, key_hash: keyHash, created_at: createdAt },
+    }),
+    {
+      sql: `UPDATE api_keys SET revoked_at = ? WHERE domain = ? AND revoked_at IS NULL`,
+      params: [createdAt, target],
+    },
+    {
+      sql: `INSERT INTO api_keys (key_hash, domain, tier, created_at, revoked_at, last_used_at)
+            VALUES (?, ?, ?, ?, NULL, NULL)`,
+      params: [keyHash, target, tier, createdAt],
+    },
+  ];
+  try {
+    await db.batch(writes);
+  } catch (error) {
+    if (isReplayViolation(error) && (await requestReserved(db, requestId))) {
+      return { result: 'replayed' };
+    }
+    throw error;
+  }
+  if ((await landedCount(db, requestId, 'apikey.issue')) !== 1) return { result: 'conflict' };
+  return { result: 'applied', key: plaintext };
+}
+
+/**
+ * Revoke the data-API plan of a site (a refund, a chargeback, an abuse
+ * report). Same form as the Pro revocation: an event in the append-only log
+ * with the request id as its reference, plus one audit row — both in one
+ * transaction. A site that buys the plan again gets a new term.
+ */
+export async function revokeApiPlanForDomain(db: Db, input: {
+  requestId: string;
+  subject: string;
+  domain: string;
+}): Promise<{ result: 'applied' | 'replayed' | 'conflict' }> {
+  const requestId = normalizeRequestId(input.requestId);
+  const subject = normalizeSubject(input.subject);
+  if (!requestId || !subject) return { result: 'conflict' };
+  const domain = await resolveSiteKey(db, String(input.domain ?? '').trim().toLowerCase());
+  if (!domain) return { result: 'conflict' };
+  if (await requestReserved(db, requestId)) return { result: 'replayed' };
+
+  const last = await db
+    .prepare(
+      `SELECT kind, occurred_at, term_days FROM api_entitlement_events
+       WHERE subject_id = ? AND kind IN ('grant', 'renew') ORDER BY id DESC LIMIT 1`,
+    )
+    .get<{ kind: string; occurred_at: string; term_days: number | null }>(domain);
+  if (!last) return { result: 'conflict' };
+
+  const reference = `admin:${requestId}`;
+  const stamp = new Date().toISOString();
+  const writes: { sql: string; params: SqlParam[] }[] = [
+    reserveRequestStatement({ requestId, action: 'api.revoke', subject }),
+    auditStatement({
+      requestId,
+      action: 'api.revoke',
+      subject,
+      target: `api:${domain}`,
+      before: last,
+      after: { revoked_at: stamp, reference },
+    }),
+    {
+      sql: `INSERT INTO api_entitlement_events
+              (source_merchant_order_id, subject_id, kind, term_days, occurred_at, created_at)
+            VALUES (?, ?, 'revoke', NULL, ?, ?)
+            ON CONFLICT(source_merchant_order_id) WHERE kind = 'revoke' DO NOTHING`,
+      params: [reference, domain, stamp, stamp],
+    },
+  ];
+  try {
+    await db.batch(writes);
+  } catch (error) {
+    if (isReplayViolation(error) && (await requestReserved(db, requestId))) {
+      return { result: 'replayed' };
+    }
+    throw error;
+  }
+  if ((await landedCount(db, requestId, 'api.revoke')) !== 1) return { result: 'conflict' };
+  return { result: 'applied' };
+}
+
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
@@ -270,6 +408,7 @@ function termState(term: ProTermSummary): string {
 export function renderCommercialBoard(board: CommercialBoard): HtmlEscapedString {
   return h`${adminNav('/admin/commercial')}
     ${adminPanel('Pro 订阅', subscribersSection(board))}
+    ${adminPanel('Data API 权益', apiTermsSection(board))}
     ${adminPanel('最近订单', ordersSection(board))}
     ${adminPanel('机器密钥', apiKeysSection(board))}
     ${adminPanel('推广审核', promoSection(board))}
@@ -363,11 +502,43 @@ function revokeProForm(domain: string): HtmlEscapedString {
   );
 }
 
+/** The data-API plans and the form that revokes one. */
+function apiTermsSection(board: CommercialBoard): HtmlEscapedString {
+  const rows = board.apiTerms.map(term =>
+    h`<tr>
+      <th scope="row">${term.subjectId}</th>
+      <td>${termState(term)}</td>
+      <td>${term.termDays ?? ''}</td>
+      <td>${term.grantedAt ?? ''}</td>
+      <td>${term.expiresAt ?? ''}</td>
+      <td>${term.sourceOrderId ?? ''}</td>
+      <td>${term.kind === 'revoke' ? '' : revokeApiPlanForm(term.subjectId)}</td>
+    </tr>`,
+  );
+  const table = adminTable(
+    ['域名', '状态', '期限（天）', '开始', '到期', '来源', '操作'],
+    rows,
+    'Data API 权益（$29 / 30 天）由已确认的 purpose=api 订单推导；撤销即写入一条撤销事件，与 Pro 权益互不影响。',
+  );
+  return h`${adminStat('Data API 站点数', String(board.apiTerms.length))} ${table}`;
+}
+
+/** The form that revokes the data-API plan of one site. */
+function revokeApiPlanForm(domain: string): HtmlEscapedString {
+  return adminForm(
+    '/admin/commercial/api/revoke',
+    crypto.randomUUID(),
+    h`<input type="hidden" name="domain" value="${domain}">`,
+    '撤销 Data API',
+  );
+}
+
 /** The recent orders of the ledger. */
 function ordersSection(board: CommercialBoard): HtmlEscapedString {
   const rows = board.orders.map(order =>
     h`<tr>
       <th scope="row">${order.merchant_order_id}</th>
+      <td>${order.purpose}</td>
       <td>${order.subject_id}</td>
       <td>${order.status}</td>
       <td>${order.amount} ${order.asset}</td>
@@ -377,9 +548,9 @@ function ordersSection(board: CommercialBoard): HtmlEscapedString {
     </tr>`,
   );
   return adminTable(
-    ['订单号', '域名', '状态', '金额', '链', '期限（天）', '创建时间'],
+    ['订单号', '商品', '域名', '状态', '金额', '链', '期限（天）', '创建时间'],
     rows,
-    '本地账本最近 50 条 Pro 订单；确认后才会发放 Pro。',
+    '本地账本最近 50 条付费订单（Pro 与 Data API）；确认后才会发放对应权益。',
   );
 }
 
@@ -401,7 +572,20 @@ function apiKeysSection(board: CommercialBoard): HtmlEscapedString {
     rows,
     '只有哈希被保存；吊销后该密钥立即失效。',
   );
-  return h`${board.apiKeys.length ? '' : adminAlert('warn', '还没有发放过机器密钥。')} ${table}`;
+  return h`${board.apiKeys.length ? '' : adminAlert('warn', '还没有发放过机器密钥。')}
+    ${table}
+    ${adminAlert('warn', '手动发放是站主面板不可用时的后备：明文只在结果页显示一次，面板会轮换掉旧密钥。')}
+    ${issueKeyForm()}`;
+}
+
+/** The form that issues a machine key by hand (the operator's fallback). */
+function issueKeyForm(): HtmlEscapedString {
+  return adminForm(
+    '/admin/commercial/api-key/issue',
+    crypto.randomUUID(),
+    h`${adminField('域名', h`<input name="domain" maxlength="120" placeholder="example.com" required>`)}`,
+    '发放密钥（明文只显示一次）',
+  );
 }
 
 /** The form that revokes one machine key. */

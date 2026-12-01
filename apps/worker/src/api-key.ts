@@ -11,10 +11,11 @@
 // Quota has two UTC budgets: daily and monthly. Site keys share both across
 // rotations. Keys without a site have their own budgets.
 //
-// Which budget applies is derived from the *live* Pro entitlement of the
-// key's site, not from the tier stored on the key row: a key issued while
-// the site had Pro drops back to the free budget as soon as the Pro term
-// ends. The stored tier only records what the key was issued with.
+// Which budget applies is derived from the *live* entitlements of the
+// key's site — the Pro term (L1) or the data-API plan (L3) — not from the
+// tier stored on the key row: a key issued while either was live drops back
+// to the free budget as soon as both end. The stored tier only records what
+// the key was issued with.
 //
 // The counters live in D1 (`api_key_usage`), not in KV: the free KV plan
 // allows 1,000 writes a day, while a Pro key alone may call the API 10,000
@@ -26,6 +27,7 @@
 
 import type { Db } from './db.ts';
 import { computeProEntitlement } from './entitlements.ts';
+import { computeApiEntitlement } from './api-entitlements.ts';
 import type { KvLike } from './rate-limit.ts';
 
 export { type KvLike };
@@ -211,10 +213,16 @@ export function apiKeyUsagePeriods(now: number | string = Date.now()): ApiKeyUsa
  * The tier a key is entitled to *right now*.
  *
  * The tier stored on the key row is what the key was issued with; the budget
- * follows the live Pro entitlement of the key's site instead. A key issued
- * while the site had Pro therefore drops back to the free budget the moment
- * the Pro term ends or is revoked, and a key of a site that gains Pro gets
- * the Pro budget without being re-issued.
+ * follows the live entitlements of the key's site instead:
+ *
+ *   * the Pro term (L1, $12) — the historical source of the paid budget;
+ *   * the data-API plan (L3, $29/30 days) — bought for the API alone. It
+ *     grants the very same paid budget and *nothing else*: a plan never
+ *     unlocks a Pro perk, and Pro never disappears because a plan ended.
+ *
+ * A key issued while either entitlement is live drops back to the free
+ * budget the moment both end, and a key of a site that gains either gets the
+ * paid budget without being re-issued.
  *
  * A missing entitlement table (the migration was not applied) or a failing
  * read yields the free budget: the budget is a fairness mechanism and
@@ -225,8 +233,13 @@ export async function effectiveApiKeyTier(db: Db, record: ApiKeyRecord,
   const subject = ownerDomain(record.domain);
   if (!subject) return 'free';
   try {
-    const state = await computeProEntitlement(db, subject, now);
-    return state.active ? 'pro' : 'free';
+    if ((await computeProEntitlement(db, subject, now)).active) return 'pro';
+  } catch {
+    // Fall through to the plan check: a database without either table ends
+    // on the free budget either way.
+  }
+  try {
+    return (await computeApiEntitlement(db, subject, now)).active ? 'pro' : 'free';
   } catch {
     return 'free';
   }

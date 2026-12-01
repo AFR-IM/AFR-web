@@ -516,6 +516,32 @@ const endpoints: Endpoint[] = [
   },
   {
     method: 'POST',
+    path: '/api/v1/billing/api/orders',
+    desc: T(
+      'Open a data-API plan order for a domain. Body: { "domain": "example.com" } — 29 USDC on the Base chain buys 30 days of the paid machine-API budget (10,000 requests a day, 300,000 a month) for that site’s key, instead of the free 100 a day. The answer carries the checkout URL, the amount and the expiry; one open plan order per domain. Requires the management token of that domain. The plan is granted only by a webhook-confirmed payment, and it buys quota only: no Pro perk ever comes with it, and payment never changes a score, a grade or a ranking position. Reads and cancellation: GET /api/v1/billing/api/orders/:reference and POST /api/v1/billing/api/orders/:reference/cancel (a paid order cannot be cancelled). Rate-limited to 5 attempts per site per UTC day.',
+      '为某域名开一个数据 API 套餐订单。请求体：{ "domain": "example.com" }——Base 链上 29 USDC 买 30 天付费机器 API 配额（每天 10,000 次、每月 300,000 次，代替免费档的每天 100 次）。响应含支付链接、金额与有效期；每域名同时只能有一个未完成订单。需携带该域名的管理令牌。只有 webhook 确认付款才发放权益，且只买配额——不含任何 Pro 权益，付费永远不改变评分、等级或排名位置。查询与取消：GET /api/v1/billing/api/orders/:reference 与 POST /api/v1/billing/api/orders/:reference/cancel（已支付订单不可取消）。每域名每天限 5 次尝试。',
+    ),
+    params: 'domain · Authorization: Bearer <manageToken>',
+    example: `{ "orderId": "api-example.com-…", "reference": "aipay-ref-…",
+  "checkoutUrl": "https://…", "amount": "29", "asset": "USDC",
+  "chainKey": "base", "expiresAt": "2026-12-26T17:30:00.000Z" }`,
+  },
+  {
+    method: 'GET',
+    path: '/api/v1/api/status',
+    desc: T(
+      'Data-API plan state of a site plus the budget its key is entitled to right now: tier (paid while either the plan or a Pro term is live), the daily and monthly limits and the recorded UTC counters. Requires the management token of that domain. The key itself is never part of the answer — issue or rotate it with POST /api/v1/pro/api-key (the plaintext exists exactly once).',
+      '某站点的数据 API 套餐状态，以及它的 key 当前可用的配额：档位（套餐或 Pro 任一生效即为付费档）、日/月上限与已记录的 UTC 计数。需携带该域名的管理令牌。响应永远不含 key 本身——发放/轮换用 POST /api/v1/pro/api-key（明文只显示一次）。',
+    ),
+    params: 'domain · Authorization: Bearer <manageToken>',
+    example: `{ "domain": "example.com",
+  "api": { "active": true, "expiresAt": "2026-12-26T09:00:00.000Z",
+           "termDays": 30, "source": "api-example.com-…" },
+  "quota": { "tier": "pro", "limit": 10000, "monthLimit": 300000,
+             "day": 0, "month": 0 } }`,
+  },
+  {
+    method: 'POST',
     path: '/api/v1/owners/email/start',
     desc: T(
       'Step 1 of the owner mailbox: ask for a domain-control challenge. Body: { "domain": "example.com", "email": "owner@example.com" } — the answer carries the challenge plus the three ways to publish it on the domain (DNS TXT record, /.well-known/afr-mail.txt, homepage meta tag). The challenge is bound to that address and valid for 24 hours; 3 per domain per day, 5 per IP per hour. A human check is part of the contract: the body must also carry { "turnstile_token": "…" } (action afr_owner_email), otherwise 400 { "error": "turnstile_failed" } — the X-AFR-Agent-Key header skips it for agents (scoped to the site the key was issued for; keys issued without a site are universal).',

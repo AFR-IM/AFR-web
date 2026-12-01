@@ -1,5 +1,5 @@
-// src/commercial.ts — the paid side of afr.im: the Pro subscription and the
-// machine API key.
+// src/commercial.ts — the paid side of afr.im: the Pro subscription, the
+// data-API plan (L3) and the machine API key.
 //
 // Four rules hold everywhere in this module:
 //
@@ -14,9 +14,10 @@
 //  4. The plaintext of a key exists exactly once — in the response that
 //     created it. The database only ever holds its SHA-256.
 
-import { cancelAipayOrder, createBillingOrder, type AipayEnv } from './aipay.ts';
-import { hashApiKey } from './api-key.ts';
+import { cancelAipayOrder, createBillingOrder, type AipayEnv, type BillingPurpose } from './aipay.ts';
+import { hashApiKey, API_KEY_MONTHLY_QUOTA_LIMITS, API_KEY_QUOTA_LIMITS, readDomainApiKeyUsage } from './api-key.ts';
 import { computeProEntitlement, DEFAULT_PRO_TERM_DAYS, syncEntitlementFromBilling } from './entitlements.ts';
+import { computeApiEntitlement, DEFAULT_API_TERM_DAYS } from './api-entitlements.ts';
 import { hashToken } from './email.ts';
 import type { Db } from './db.ts';
 import { normalizeDomain, registrableDomain } from './domain.ts';
@@ -29,6 +30,39 @@ export const PRO_PRICE_CHAIN = 'base';
 export const PRO_ORDER_TTL_SECONDS = 900;
 /** The product page the buyer returns to after the payment. */
 export const PRO_RETURN_PATH = '/owner/';
+
+/** The price of one data-API plan term: 29 USDC on the Base chain (L3). */
+export const API_PRICE_AMOUNT = '29';
+export const API_PRICE_ASSET = 'USDC';
+export const API_PRICE_CHAIN = 'base';
+/** How long the checkout session lives (seconds). */
+export const API_ORDER_TTL_SECONDS = 900;
+/** The product page the buyer returns to after the payment. */
+export const API_RETURN_PATH = '/owner/';
+
+/** The two products this module sells, with the terms of one order each. */
+interface PaidProduct {
+  amount: string;
+  asset: string;
+  chain: string;
+  termDays: number;
+  ttl: number;
+  label: string;
+  returnPath: string;
+}
+
+const PRODUCTS: Record<'pro' | 'api', PaidProduct> = {
+  pro: {
+    amount: PRO_PRICE_AMOUNT, asset: PRO_PRICE_ASSET, chain: PRO_PRICE_CHAIN,
+    termDays: DEFAULT_PRO_TERM_DAYS, ttl: PRO_ORDER_TTL_SECONDS, label: 'AFR Pro',
+    returnPath: PRO_RETURN_PATH,
+  },
+  api: {
+    amount: API_PRICE_AMOUNT, asset: API_PRICE_ASSET, chain: API_PRICE_CHAIN,
+    termDays: DEFAULT_API_TERM_DAYS, ttl: API_ORDER_TTL_SECONDS, label: 'AFR Data API',
+    returnPath: API_RETURN_PATH,
+  },
+};
 
 /** The error codes the billing routes answer with. */
 export type ProErrorCode =
@@ -116,10 +150,10 @@ export async function resolveSiteKey(db: Db, domain: string): Promise<string | n
   return row?.domain ?? null;
 }
 
-/** The merchant order id of one Pro order. */
-export async function proOrderId(domain: string): Promise<string> {
+/** The merchant order id of one order of the given product. */
+async function orderIdFor(kind: 'pro' | 'api', domain: string): Promise<string> {
   const suffix = crypto.randomUUID();
-  const full = `pro-${domain}-${suffix}`;
+  const full = `${kind}-${domain}-${suffix}`;
   if (full.length <= 64) return full;
   // The ledger's id field is bounded; a long domain is replaced by a short
   // digest of it (the uuid still makes the id unique).
@@ -128,12 +162,19 @@ export async function proOrderId(domain: string): Promise<string> {
     .map(byte => byte.toString(16).padStart(2, '0'))
     .join('')
     .slice(0, 16);
-  return `pro-${hash}-${suffix}`;
+  return `${kind}-${hash}-${suffix}`;
+}
+
+/** The merchant order id of one Pro order. */
+export function proOrderId(domain: string): Promise<string> {
+  return orderIdFor('pro', domain);
 }
 
 /** The ledger row of an order, addressed by its AIPAY reference or by its
- * merchant order id. */
-export async function findLedgerOrder(db: Db, reference: string): Promise<LedgerOrder | null> {
+ * merchant order id. The purpose selects the product: a Pro page never
+ * reads a data-API order and vice versa. */
+export async function findLedgerOrder(db: Db, reference: string,
+  purpose: BillingPurpose = 'pro'): Promise<LedgerOrder | null> {
   const value = String(reference ?? '').trim();
   if (!value) return null;
   const row = await db
@@ -141,26 +182,31 @@ export async function findLedgerOrder(db: Db, reference: string): Promise<Ledger
       `SELECT merchant_order_id, subject_id, status, amount, asset, chain_key, term_days,
               aipay_reference, checkout_url, expires_at, created_at
        FROM billing_orders
-       WHERE purpose = 'pro' AND (aipay_reference = ? OR merchant_order_id = ?)
+       WHERE purpose = ? AND (aipay_reference = ? OR merchant_order_id = ?)
        ORDER BY id DESC LIMIT 1`,
     )
-    .get<LedgerOrder>(value, value);
+    .get<LedgerOrder>(purpose, value, value);
   return row ?? null;
 }
 
 /**
- * Create one Pro order.
+ * Create one order of either product — Pro (L1) or the data-API plan (L3).
  *
  * The ledger is written first (status `creating`), then AIPAY is called. A
  * failed call cancels the ledger row: an order nobody can pay for must not
  * sit in the ledger as a pending order forever.
  */
-export async function createProOrder(db: Db, input: {
+export interface PaidOrderInput {
   domain: string;
   manageToken: string | null;
   env: AipayEnv;
   fetchImpl?: typeof fetch;
+}
+
+async function createPaidOrder(db: Db, input: PaidOrderInput & {
+  purpose: 'pro' | 'api';
 }): Promise<{ ok: true; order: ProOrderView } | ProFailure> {
+  const product = PRODUCTS[input.purpose];
   const requested = normalizeDomain(input.domain);
   if (!requested) return { ok: false, error: 'invalid_domain', status: 400 };
   if (!input.manageToken?.trim()) return { ok: false, error: 'unauthorized', status: 401 };
@@ -173,49 +219,49 @@ export async function createProOrder(db: Db, input: {
   const subject = await resolveSiteKey(db, requested);
   if (!subject) return { ok: false, error: 'unknown_domain', status: 404 };
 
-  // One open order per domain: a second checkout for the same subscription
-  // would be a second payment for the same term.
+  // One open order per product per domain: a second checkout for the same
+  // subscription would be a second payment for the same term.
   const open = await db
     .prepare(
       `SELECT merchant_order_id FROM billing_orders
-       WHERE purpose = 'pro' AND subject_id = ? AND status IN ('creating', 'pending', 'review')
+       WHERE purpose = ? AND subject_id = ? AND status IN ('creating', 'pending', 'review')
        LIMIT 1`,
     )
-    .get<{ merchant_order_id: string }>(subject);
+    .get<{ merchant_order_id: string }>(input.purpose, subject);
   if (open) return { ok: false, error: 'order_pending', status: 409 };
 
-  const merchantOrderId = await proOrderId(subject);
+  const merchantOrderId = await orderIdFor(input.purpose, subject);
   try {
     const { order } = await createBillingOrder(
       db,
       input.env,
       {
         merchantOrderId,
-        purpose: 'pro',
+        purpose: input.purpose,
         subjectId: subject,
-        amount: PRO_PRICE_AMOUNT,
-        asset: PRO_PRICE_ASSET,
-        chainKey: PRO_PRICE_CHAIN,
-        termDays: DEFAULT_PRO_TERM_DAYS,
-        description: `AFR Pro · ${subject}`,
-        ttlSeconds: PRO_ORDER_TTL_SECONDS,
-        returnUrl: `https://afr.im${PRO_RETURN_PATH}${subject}/`,
+        amount: product.amount,
+        asset: product.asset,
+        chainKey: product.chain,
+        termDays: product.termDays,
+        description: `${product.label} · ${subject}`,
+        ttlSeconds: product.ttl,
+        returnUrl: `https://afr.im${product.returnPath}${subject}/`,
       },
       input.fetchImpl ?? fetch,
     );
     if (!order.checkoutUrl) throw new Error('aipay_checkout_url_missing');
     const expiresAt = Number.isFinite(order.expiresAt)
       ? new Date(order.expiresAt as number).toISOString()
-      : new Date(Date.now() + PRO_ORDER_TTL_SECONDS * 1000).toISOString();
+      : new Date(Date.now() + product.ttl * 1000).toISOString();
     return {
       ok: true,
       order: {
         orderId: merchantOrderId,
         reference: order.reference,
         checkoutUrl: order.checkoutUrl,
-        amount: PRO_PRICE_AMOUNT,
-        asset: PRO_PRICE_ASSET,
-        chainKey: PRO_PRICE_CHAIN,
+        amount: product.amount,
+        asset: product.asset,
+        chainKey: product.chain,
         expiresAt,
       },
     };
@@ -223,7 +269,7 @@ export async function createProOrder(db: Db, input: {
     // Nobody can pay for this order: it leaves the ledger as cancelled.
     // The reason is logged — a silent 502 is the worst kind of failure.
     console.warn(
-      `pro order failed for ${subject}: ${error instanceof Error ? error.message : String(error)}`,
+      `${input.purpose} order failed for ${subject}: ${error instanceof Error ? error.message : String(error)}`,
     );
     try {
       await db
@@ -239,7 +285,22 @@ export async function createProOrder(db: Db, input: {
   }
 }
 
-/** The state of one order, as the buyer's status page shows it. */
+/** Create one Pro order (L1). */
+export function createProOrder(db: Db, input: PaidOrderInput):
+  Promise<{ ok: true; order: ProOrderView } | ProFailure> {
+  return createPaidOrder(db, { ...input, purpose: 'pro' });
+}
+
+/** Create one data-API plan order (L3). */
+export function createApiOrder(db: Db, input: PaidOrderInput):
+  Promise<{ ok: true; order: ProOrderView } | ProFailure> {
+  return createPaidOrder(db, { ...input, purpose: 'api' });
+}
+
+/** The state of one order, as the buyer's status page shows it.
+ *
+ * Exactly one entitlement field is set: `pro` for a Pro order, `api` for a
+ * data-API plan order — the two products never leak into each other. */
 export interface ProOrderStatus {
   reference: string;
   orderId: string;
@@ -250,19 +311,22 @@ export interface ProOrderStatus {
   chainKey: string;
   expiresAt: string | null;
   checkoutUrl?: string;
-  pro: { active: boolean; expiresAt: string | null };
+  pro?: { active: boolean; expiresAt: string | null };
+  api?: { active: boolean; expiresAt: string | null };
 }
 
-/** Read one order (and the Pro state it produced). */
-export async function readProOrder(db: Db, reference: string,
-  manageToken: string | null): Promise<{ ok: true; order: ProOrderStatus } | ProFailure> {
+/** The alias the data-API routes read their order status with. */
+export type ApiOrderStatus = ProOrderStatus;
+
+/** Read one order (and the entitlement of the product it buys). */
+async function readPaidOrder(db: Db, reference: string, manageToken: string | null,
+  purpose: 'pro' | 'api'): Promise<{ ok: true; order: ProOrderStatus } | ProFailure> {
   if (!manageToken?.trim()) return { ok: false, error: 'unauthorized', status: 401 };
-  const row = await findLedgerOrder(db, reference);
+  const row = await findLedgerOrder(db, reference, purpose);
   if (!row) return { ok: false, error: 'not_found', status: 404 };
   if (!(await ownerOwnsDomain(db, row.subject_id, manageToken))) {
     return { ok: false, error: 'unauthorized', status: 401 };
   }
-  const pro = await computeProEntitlement(db, row.subject_id);
   const view: ProOrderStatus = {
     reference: row.aipay_reference ?? row.merchant_order_id,
     orderId: row.merchant_order_id,
@@ -272,18 +336,36 @@ export async function readProOrder(db: Db, reference: string,
     asset: row.asset,
     chainKey: row.chain_key,
     expiresAt: row.expires_at,
-    pro: { active: pro.active, expiresAt: pro.expiresAt },
   };
+  if (purpose === 'pro') {
+    const pro = await computeProEntitlement(db, row.subject_id);
+    view.pro = { active: pro.active, expiresAt: pro.expiresAt };
+  } else {
+    const plan = await computeApiEntitlement(db, row.subject_id);
+    view.api = { active: plan.active, expiresAt: plan.expiresAt };
+  }
   if (row.checkout_url) view.checkoutUrl = row.checkout_url;
   return { ok: true, order: view };
 }
 
-/** Cancel one open order. A paid order cannot be cancelled. */
-export async function cancelProOrder(db: Db, reference: string,
-  manageToken: string | null, env?: AipayEnv, fetchImpl: typeof fetch = fetch):
+/** Read one Pro order (and the Pro state it produced). */
+export function readProOrder(db: Db, reference: string,
+  manageToken: string | null): Promise<{ ok: true; order: ProOrderStatus } | ProFailure> {
+  return readPaidOrder(db, reference, manageToken, 'pro');
+}
+
+/** Read one data-API plan order (and the plan state it produces). */
+export function readApiOrder(db: Db, reference: string,
+  manageToken: string | null): Promise<{ ok: true; order: ApiOrderStatus } | ProFailure> {
+  return readPaidOrder(db, reference, manageToken, 'api');
+}
+
+/** Cancel one open order of either product. A paid order cannot be cancelled. */
+async function cancelPaidOrder(db: Db, reference: string, manageToken: string | null,
+  purpose: 'pro' | 'api', env?: AipayEnv, fetchImpl: typeof fetch = fetch):
   Promise<{ ok: true; cancelled: boolean } | ProFailure> {
   if (!manageToken?.trim()) return { ok: false, error: 'unauthorized', status: 401 };
-  const row = await findLedgerOrder(db, reference);
+  const row = await findLedgerOrder(db, reference, purpose);
   if (!row) return { ok: false, error: 'not_found', status: 404 };
   if (!(await ownerOwnsDomain(db, row.subject_id, manageToken))) {
     return { ok: false, error: 'unauthorized', status: 401 };
@@ -310,7 +392,8 @@ export async function cancelProOrder(db: Db, reference: string,
 
   // The buyer must not be able to pay a cancelled order: the checkout link
   // dies at the provider too. A late payment would otherwise land as a
-  // 'review' order — paid, but with no Pro behind it and no refund channel.
+  // 'review' order — paid, but with no entitlement behind it and no refund
+  // channel.
   if (Number(changed) > 0 && row.aipay_reference && env?.AIPAY_API_KEY) {
     try {
       await cancelAipayOrder(env, String(row.aipay_reference), fetchImpl);
@@ -319,6 +402,20 @@ export async function cancelProOrder(db: Db, reference: string,
     }
   }
   return { ok: true, cancelled: Number(changed) > 0 };
+}
+
+/** Cancel one open Pro order. */
+export function cancelProOrder(db: Db, reference: string,
+  manageToken: string | null, env?: AipayEnv, fetchImpl: typeof fetch = fetch):
+  Promise<{ ok: true; cancelled: boolean } | ProFailure> {
+  return cancelPaidOrder(db, reference, manageToken, 'pro', env, fetchImpl);
+}
+
+/** Cancel one open data-API plan order. */
+export function cancelApiOrder(db: Db, reference: string,
+  manageToken: string | null, env?: AipayEnv, fetchImpl: typeof fetch = fetch):
+  Promise<{ ok: true; cancelled: boolean } | ProFailure> {
+  return cancelPaidOrder(db, reference, manageToken, 'api', env, fetchImpl);
 }
 
 /** The Pro state of a domain, plus the metadata of its machine key. */
@@ -390,6 +487,71 @@ export async function readProStatus(db: Db, domain: string,
   };
 }
 
+/** The data-API plan (L3) of the owner's domain and the budget it buys. */
+export interface ApiStatusView {
+  domain: string;
+  api: {
+    active: boolean;
+    expiresAt: string | null;
+    termDays: number;
+    source: string | null;
+  };
+  /** The budget a key of this domain is entitled to right now — the paid
+   * tier while either the Pro term or the data-API plan is live. `day` and
+   * `month` are the recorded UTC counters (null while they are unreadable). */
+  quota: {
+    tier: string;
+    limit: number;
+    monthLimit: number;
+    day: number | null;
+    month: number | null;
+  };
+}
+
+/** The data-API plan status of the owner's domain (never the key itself). */
+export async function readApiStatus(db: Db, domain: string,
+  manageToken: string | null): Promise<{ ok: true; status: ApiStatusView } | ProFailure> {
+  const requested = normalizeDomain(domain);
+  if (!requested) return { ok: false, error: 'invalid_domain', status: 400 };
+  if (!manageToken?.trim()) return { ok: false, error: 'unauthorized', status: 401 };
+  if (!(await ownerOwnsDomain(db, requested, manageToken))) {
+    return { ok: false, error: 'unauthorized', status: 401 };
+  }
+  const subject = (await resolveSiteKey(db, requested)) ?? directoryDomain(requested);
+  const plan = await computeApiEntitlement(db, subject);
+  // The budget mapping mirrors effectiveApiKeyTier: the Pro term (L1) also
+  // buys the paid API budget, so a Pro site never needs the plan for quota.
+  let paid = plan.active;
+  if (!paid) {
+    try {
+      paid = (await computeProEntitlement(db, subject)).active;
+    } catch {
+      // No Pro table (migration missing): the plan alone decides.
+    }
+  }
+  const tier = paid ? 'pro' : 'free';
+  const usage = await readDomainApiKeyUsage(db, subject);
+  return {
+    ok: true,
+    status: {
+      domain: subject,
+      api: {
+        active: plan.active,
+        expiresAt: plan.expiresAt,
+        termDays: plan.termDays ?? DEFAULT_API_TERM_DAYS,
+        source: plan.sourceOrderId,
+      },
+      quota: {
+        tier,
+        limit: API_KEY_QUOTA_LIMITS[tier],
+        monthLimit: API_KEY_MONTHLY_QUOTA_LIMITS[tier],
+        day: usage?.day ?? null,
+        month: usage?.month ?? null,
+      },
+    },
+  };
+}
+
 /** The hexadecimal SHA-256 of a text (the digest of a ledger event). */
 async function sha256Hex(text: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
@@ -408,7 +570,9 @@ export function newApiKeyPlaintext(): string {
  *
  * A new key replaces the previous one: the old key is revoked in the same
  * transaction, so a domain never has two live keys. The plaintext is
- * returned once and never stored.
+ * returned once and never stored. The recorded tier follows the live
+ * entitlements (Pro term or data-API plan); the *budget* is always derived
+ * live from them, so the stored tier is a record, not a limit.
  */
 export async function issueApiKey(db: Db, domain: string,
   manageToken: string | null): Promise<{ ok: true; key: string; tier: string; createdAt: string } | ProFailure> {
@@ -420,7 +584,9 @@ export async function issueApiKey(db: Db, domain: string,
   }
   const subject = (await resolveSiteKey(db, requested)) ?? directoryDomain(requested);
   const pro = await computeProEntitlement(db, subject);
-  const tier = pro.active ? 'pro' : 'free';
+  // computeApiEntitlement answers "no plan" when the migration is missing.
+  const plan = pro.active ? null : await computeApiEntitlement(db, subject);
+  const tier = pro.active || plan?.active ? 'pro' : 'free';
   const plaintext = newApiKeyPlaintext();
   const keyHash = await hashApiKey(plaintext);
   const createdAt = new Date().toISOString();

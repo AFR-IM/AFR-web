@@ -1,0 +1,836 @@
+---
+// OwnerApi — the L3 data-API plan panel of the site owner workspace.
+//
+// $29 buys 30 days of the paid machine-API budget (10,000 req/day and
+// 300,000 req/month instead of the free 100/3,000). The flow is the same
+// on-chain checkout the Pro panel uses:
+//
+//   1. the owner presses "Buy the plan" → AFR creates an order
+//      (POST /api/v1/billing/api/orders) and answers with a checkout link,
+//   2. the owner pays that link (AIPAY wallet or an on-chain transfer),
+//   3. the panel polls the order (GET …/orders/:reference) every 5 s for at
+//      most 10 minutes — polling pauses while the tab is hidden — and
+//      switches to "plan active" once the webhook confirmed the payment,
+//   4. the machine key itself is issued in the API key section above
+//      (POST /api/v1/pro/api-key); its plaintext exists exactly once.
+//
+// The plan buys quota and nothing else: no Pro perk comes with it, and
+// paying never changes a score, a grade or a ranking position.
+//
+// The credential is the management token of the confirmed owner mailbox —
+// the same token the owner-mail panel keeps in localStorage under
+// `afr-owner-mail-<domain>`.
+
+import { getCatalog, toLocale, type Locale } from '../../i18n/loader.ts';
+
+interface Props {
+  domain: string;
+  locale: string;
+}
+
+const { domain, locale } = Astro.props;
+const loc: Locale = toLocale(locale);
+const L = getCatalog(loc);
+const isZh = loc === 'zh-CN';
+
+/** Catalog first, inline bilingual fallback second. */
+const t = (key: string, en: string, zh: string): string => L.ui[key] ?? (isZh ? zh : en);
+
+const title = t('ownerApiTitle', 'Data API', '数据 API');
+const desc = t(
+  'ownerApiDesc',
+  'The paid machine-API quota for this site: $29 for 30 days of 10,000 requests a day (300,000 a month) instead of the free 100 a day. It buys quota only — no Pro perk, never a score.',
+  '本站的机器 API 付费配额：$29 / 30 天，每天 10,000 次、每月 300,000 次（免费档为每天 100 次）。它只买配额——不含任何 Pro 权益，更不影响评分。',
+);
+const lockedDesc = t(
+  'ownerApiLockedDesc',
+  'Confirm your owner mailbox above first — only a confirmed owner can buy the plan.',
+  '请先在上方确认站主邮箱——只有确认过的站主才能购买。',
+);
+const manageCta = t('ownerApiManageCta', 'Manage owner mailbox', '管理站主邮箱');
+const loadingText = t('ownerApiLoading', 'Reading your plan status…', '正在读取你的套餐状态…');
+const inactiveDesc = t(
+  'ownerApiInactiveDesc',
+  'No data-API plan is active for this site yet.',
+  '本站还没有开通数据 API 套餐。',
+);
+const activeDesc = t(
+  'ownerApiActiveDesc',
+  'The data-API plan is active: your key runs on the paid budget until the term ends.',
+  '数据 API 套餐已生效：在到期前，你的 key 使用付费配额。',
+);
+const activeTitle = t('ownerApiActiveTitle', 'Plan active', '套餐已生效');
+const expiresLabel = t('ownerApiExpiresLabel', 'Valid until', '有效期至');
+const termLabel = t('ownerApiTermLabel', 'Term', '期限');
+const daysText = t('ownerApiDays', '{n} days', '{n} 天');
+const priceAmount = '29';
+const priceTerm = t('ownerApiPriceTerm', '/ 30 days', '/ 30 天');
+const priceAsset = t('ownerApiPriceAsset', 'USDC · Base chain', 'USDC · Base 链');
+const priceNote = t(
+  'ownerApiPriceNote',
+  'One term, paid on-chain. There is no auto-renewal — the panel asks again before the next term. Free quota (100 requests a day) stays for sites that never buy.',
+  '一次买断，链上支付。没有自动续费——下一期之前面板会再问一次。不购买的站点始终保留免费配额（每天 100 次）。',
+);
+const quotaLabel = t('ownerApiQuotaLabel', 'Budget', '配额');
+const quotaDay = t('ownerApiQuotaDay', 'today', '今日');
+const quotaMonth = t('ownerApiQuotaMonth', 'this month', '本月');
+const quotaUsed = t('ownerApiQuotaUsed', '{used} / {limit} used', '已用 {used} / {limit}');
+const quotaUnknown = t('ownerApiQuotaUnknown', 'counters unreadable', '计数暂不可读');
+
+const buyText = t('ownerApiBuy', 'Buy the plan', '购买套餐');
+const renewText = t('ownerApiRenew', 'Renew the plan', '续期套餐');
+const buyingText = t('ownerApiBuying', 'Creating the order…', '正在创建订单…');
+const orderTitle = t('ownerApiOrderTitle', 'Payment link', '付款链接');
+const orderHint = t(
+  'ownerApiOrderHint',
+  'Pay with the AIPAY wallet or an on-chain transfer on Base. The link is valid for 15 minutes.',
+  '用 AIPAY 钱包或在 Base 链上转账支付。链接 15 分钟内有效。',
+);
+const checkoutLabel = t('ownerApiCheckoutLabel', 'Checkout link', '付款链接');
+const cancelText = t('ownerApiCancel', 'Cancel this order', '取消这笔订单');
+const cancellingText = t('ownerApiCancelling', 'Cancelling…', '正在取消…');
+const cancelledText = t('ownerApiCancelled', 'The order was cancelled.', '订单已取消。');
+const cancelFailedText = t(
+  'ownerApiCancelFailed',
+  'This order is already paid — it cannot be cancelled.',
+  '该订单已付款，无法取消。',
+);
+const pollingText = t('ownerApiPolling', 'Waiting for the payment…', '等待付款中…');
+const paidText = t('ownerApiPaid', 'The plan is active — the payment landed.', '套餐已生效——付款已到账。');
+const timeoutText = t(
+  'ownerApiTimeout',
+  'The payment window closed before the order was paid. Create a new order if you still want the plan.',
+  '付款窗口已结束，订单仍未支付。如果仍要购买，请重新下单。',
+);
+const keyCtaText = t('ownerApiKeyCta', 'Issue your API key in the key section →', '到密钥区块领取你的 API 密钥 →');
+const refreshText = t('ownerApiRefresh', 'Refresh', '刷新');
+const pledge = t(
+  'ownerApiPledge',
+  'Payment never changes a score, a grade or a ranking position.',
+  '付费永远不改变评分、等级或排名位置。',
+);
+
+const errUnauthorized = t(
+  'ownerApiErrUnauthorized',
+  'The management token is not valid — confirm your owner mailbox again.',
+  '管理令牌无效——请重新确认站主邮箱。',
+);
+const lockedMsg = t(
+  'ownerApiMsgLocked',
+  'Confirm your owner mailbox above — then the plan can be bought here.',
+  '请先在上方确认站主邮箱——之后就能在这里购买套餐。',
+);
+const errUnknownDomain = t(
+  'ownerApiErrUnknownDomain',
+  'This domain is not listed in AFR yet.',
+  '该域名尚未被 AFR 收录。',
+);
+const errOrderPending = t(
+  'ownerApiErrOrderPending',
+  'There is already an open plan order for this site — finish or cancel it first.',
+  '该站点已有一笔未完成的套餐订单——请先完成或取消它。',
+);
+const errNotConfigured = t(
+  'ownerApiErrNotConfigured',
+  'Payments are not configured on this deployment yet.',
+  '当前部署尚未开通收款。',
+);
+const errUnavailable = t(
+  'ownerApiErrUnavailable',
+  'The payment provider did not answer — try again in a moment.',
+  '支付服务没有响应——请稍后重试。',
+);
+const errQuota = t(
+  'ownerApiErrQuota',
+  'The quota is exhausted — try again later.',
+  '配额已用尽——请稍后再试。',
+);
+const errNotFound = t('ownerApiErrNotFound', 'That order no longer exists.', '该订单不存在。');
+const errInvalidDomain = t('ownerApiErrInvalidDomain', 'This domain is not valid.', '该域名无效。');
+const errInvalidJson = t('ownerApiErrInvalidJson', 'The request was malformed.', '请求格式有误。');
+const errKeysUnavailable = t(
+  'ownerApiErrKeysUnavailable',
+  'API keys are not available on this deployment.',
+  '当前部署暂不可用 API 密钥。',
+);
+const errGeneric = t('ownerApiError', 'Could not reach the server — try again.', '无法连接服务器——请重试。');
+
+const copyLabel = L.ui.copy ?? 'Copy';
+const copiedLabel = `${L.ui.copied ?? 'Copied'} ✓`;
+---
+
+<section
+  class="oa"
+  data-owner-api
+  data-domain={domain}
+  data-desc-locked={lockedDesc}
+  data-desc-loading={loadingText}
+  data-desc-inactive={inactiveDesc}
+  data-desc-active={activeDesc}
+  data-tpl-days={daysText}
+  data-tpl-quota={quotaUsed}
+  data-label-quota={quotaLabel}
+  data-label-day={quotaDay}
+  data-label-month={quotaMonth}
+  data-label-buy={buyText}
+  data-label-renew={renewText}
+  data-label-buying={buyingText}
+  data-label-cancel={cancelText}
+  data-label-cancelling={cancellingText}
+  data-msg-error={errGeneric}
+  data-msg-paid={paidText}
+  data-msg-cancelled={cancelledText}
+  data-msg-cancel-failed={cancelFailedText}
+  data-msg-polling={pollingText}
+  data-msg-timeout={timeoutText}
+  data-msg-locked={lockedMsg}
+  data-msg-unauthorized={errUnauthorized}
+  data-msg-quota-unknown={quotaUnknown}
+  data-err-unauthorized={errUnauthorized}
+  data-err-unknown-domain={errUnknownDomain}
+  data-err-order-pending={errOrderPending}
+  data-err-billing-not-configured={errNotConfigured}
+  data-err-billing-unavailable={errUnavailable}
+  data-err-quota-exceeded={errQuota}
+  data-err-not-found={errNotFound}
+  data-err-invalid-domain={errInvalidDomain}
+  data-err-invalid-json={errInvalidJson}
+  data-err-api-keys-unavailable={errKeysUnavailable}
+  aria-labelledby="owner-api-title"
+>
+  <header class="oa-head">
+    <h2 id="owner-api-title">{title}</h2>
+    <button class="oa-refresh" type="button" data-oa-refresh hidden>{refreshText}</button>
+  </header>
+
+  <p class="oa-desc" data-oa-desc>{desc}</p>
+
+  <p class="oa-price">
+    <span class="oa-amount mono">${priceAmount}</span>
+    <span class="oa-term">{priceTerm}</span>
+    <span class="oa-asset mono">{priceAsset}</span>
+  </p>
+  <p class="oa-note">{priceNote}</p>
+
+  <p class="oa-pledge">{pledge}</p>
+
+  {/* ── state: the status is on its way ─────────────────────── */}
+  <div class="oa-state" data-oa-state="loading" hidden>
+    <p class="oa-note">{loadingText}</p>
+  </div>
+
+  {/* ── state: no confirmed owner mailbox in this browser ───── */}
+  <div class="oa-state" data-oa-state="locked" hidden>
+    <p class="oa-note">{lockedDesc}</p>
+    <a class="oa-link" href="#owner-mailbox-title">{manageCta} →</a>
+  </div>
+
+  {/* ── state: no plan yet ──────────────────────────────────── */}
+  <div class="oa-state" data-oa-state="inactive" hidden>
+    <button class="btn oa-btn" type="button" data-oa-buy>{buyText}</button>
+  </div>
+
+  {/* ── state: the plan runs until the term ends ────────────── */}
+  <div class="oa-state" data-oa-state="active" hidden>
+    <p class="oa-title-sm">{activeTitle}</p>
+    <p class="oa-meta">
+      {expiresLabel} <span class="mono" data-oa-expires></span>
+      <span class="oa-sep" aria-hidden="true">·</span>
+      {termLabel} <span data-oa-term></span>
+    </p>
+    <button class="btn btn-ghost oa-btn" type="button" data-oa-renew>{renewText}</button>
+    <a class="oa-link" data-oa-keylink href="#owner-pro-keys">{keyCtaText}</a>
+  </div>
+
+  {/* ── the budget of this domain (filled by the status read) ─ */}
+  <p class="oa-meta" data-oa-quota></p>
+
+  {/* ── the open order: link, copy, cancel ──────────────────── */}
+  <div class="oa-order" data-oa-order hidden>
+    <p class="oa-title-sm">{orderTitle}</p>
+    <p class="oa-note">{orderHint}</p>
+    <div class="snippet">
+      <div class="snippet-top">
+        <span class="kind mono">{checkoutLabel}</span>
+        <button class="copy mono" type="button" data-oa-copy-link data-label={copyLabel} data-done={copiedLabel}>
+          {copyLabel}
+        </button>
+      </div>
+      <a class="oa-checkout mono" data-oa-checkout href="#" target="_blank" rel="noopener noreferrer">
+        {checkoutLabel}
+      </a>
+    </div>
+    <div class="oa-actions">
+      <button class="btn btn-ghost oa-btn" type="button" data-oa-cancel>{cancelText}</button>
+    </div>
+  </div>
+
+  <p class="oa-status mono" data-oa-status role="status" aria-live="polite"></p>
+</section>
+
+<style>
+  .oa {
+    background: var(--bg-surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 14px;
+    display: grid;
+    gap: 10px;
+    scroll-margin-top: calc(var(--nav-h) + 20px);
+  }
+  .oa-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .oa-head h2 {
+    font-size: 15px;
+    margin: 0;
+  }
+  .oa-refresh {
+    font-size: 11.5px;
+    color: var(--text-3);
+    border: 1px solid var(--line);
+    border-radius: var(--r-1);
+    padding: 2px 8px;
+  }
+  .oa-refresh:hover {
+    border-color: var(--brand);
+    color: var(--brand-link);
+  }
+  .oa-refresh[hidden] {
+    display: none;
+  }
+  .oa-desc,
+  .oa-note {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: var(--text-2);
+  }
+  .oa-note {
+    color: var(--text-3);
+  }
+  .oa-title-sm {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-1);
+  }
+  .oa-price {
+    margin: 0;
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .oa-amount {
+    font-size: 22px;
+    font-weight: 600;
+    color: var(--text-1);
+  }
+  .oa-term {
+    font-size: 13px;
+    color: var(--text-2);
+  }
+  .oa-asset {
+    font-size: 11.5px;
+    color: var(--text-3);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 1px 8px;
+  }
+  .oa-pledge {
+    margin: 0;
+    padding: 8px 10px;
+    background: var(--bg-ink);
+    border: 1px solid var(--line);
+    border-left: 2px solid var(--brand);
+    border-radius: var(--r-1);
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--text-2);
+  }
+  .oa-meta {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--text-2);
+  }
+  .oa-meta:empty {
+    display: none;
+  }
+  .oa-sep {
+    margin: 0 6px;
+    color: var(--text-3);
+  }
+  .oa-btn {
+    justify-self: start;
+  }
+  .oa-btn[disabled] {
+    cursor: not-allowed;
+    opacity: 0.85;
+  }
+  .oa-actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .oa-state {
+    display: grid;
+    gap: 8px;
+    justify-items: start;
+  }
+  .oa-state[hidden],
+  .oa-order[hidden] {
+    display: none;
+  }
+  .oa-order {
+    border-top: 1px solid var(--line);
+    padding-top: 10px;
+    display: grid;
+    gap: 8px;
+  }
+  .snippet {
+    border: 1px solid var(--line);
+    border-radius: var(--r-1);
+    overflow: hidden;
+  }
+  .snippet-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    background: var(--bg-elevated);
+    border-bottom: 1px solid var(--line);
+  }
+  .kind {
+    font-size: 11px;
+    color: var(--text-3);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .copy {
+    padding: 3px 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-1);
+    font-size: 11.5px;
+    color: var(--text-1);
+  }
+  .copy:hover {
+    border-color: var(--brand);
+    color: var(--brand-link);
+  }
+  .copy[data-state='done'] {
+    border-color: var(--grade-a);
+    color: var(--grade-a-text);
+  }
+  .oa-checkout {
+    display: block;
+    padding: 8px 10px;
+    background: var(--bg-ink);
+    color: var(--brand-link);
+    font-size: 11.5px;
+    line-height: 1.6;
+    word-break: break-all;
+  }
+  .oa-checkout:hover {
+    text-decoration: underline;
+  }
+  .oa-link {
+    font-size: 12.5px;
+    color: var(--brand-link);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    justify-self: start;
+  }
+  .oa-status {
+    margin: 0;
+    min-height: 1.2em;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--text-3);
+  }
+  .oa-status:empty {
+    display: none;
+  }
+  .oa-status[data-tone='error'] {
+    color: var(--grade-f-text);
+  }
+  .oa-status[data-tone='ok'] {
+    color: var(--grade-a-text);
+  }
+</style>
+
+<script>
+  // OwnerApi — the data-API plan panel. Same machine as OwnerPro, different
+  // product: the order is created against /api/v1/billing/api/orders, the
+  // status is read from /api/v1/api/status, and the panel never claims Pro.
+
+  const POLL_MS = 5000;
+  const POLL_MAX_MS = 10 * 60 * 1000;
+
+  function readJson(r: Response): Promise<any> {
+    return r.json().catch(() => null);
+  }
+
+  for (const root of document.querySelectorAll<HTMLElement>('[data-owner-api]')) {
+    const domain = root.dataset.domain ?? '';
+    const attr = (name: string) => root.getAttribute(name) ?? '';
+
+    const desc = root.querySelector<HTMLElement>('[data-oa-desc]');
+    const expires = root.querySelector<HTMLElement>('[data-oa-expires]');
+    const term = root.querySelector<HTMLElement>('[data-oa-term]');
+    const quota = root.querySelector<HTMLElement>('[data-oa-quota]');
+    const status = root.querySelector<HTMLElement>('[data-oa-status]');
+    const refreshBtn = root.querySelector<HTMLButtonElement>('[data-oa-refresh]');
+    const buyBtn = root.querySelector<HTMLButtonElement>('[data-oa-buy]');
+    const renewBtn = root.querySelector<HTMLButtonElement>('[data-oa-renew]');
+    const cancelBtn = root.querySelector<HTMLButtonElement>('[data-oa-cancel]');
+    const orderBox = root.querySelector<HTMLElement>('[data-oa-order]');
+    const checkout = root.querySelector<HTMLAnchorElement>('[data-oa-checkout]');
+
+    const tokenKey = `afr-owner-mail-${domain}`;
+
+    let state = 'loading';
+    let order: { reference: string; checkoutUrl: string } | null = null;
+    let pollTimer = 0;
+    let pollDeadline = 0;
+
+    function loadToken(): string {
+      try {
+        return localStorage.getItem(tokenKey) ?? '';
+      } catch {
+        return '';
+      }
+    }
+
+    function say(msg: string, tone?: string) {
+      if (!status) return;
+      status.textContent = msg;
+      if (tone) status.dataset.tone = tone;
+      else delete status.dataset.tone;
+    }
+
+    function setState(next: string) {
+      state = next;
+      for (const el of root.querySelectorAll<HTMLElement>('[data-oa-state]')) {
+        el.hidden = el.dataset.oaState !== next;
+      }
+      if (desc) {
+        if (next === 'locked') desc.textContent = attr('data-desc-locked');
+        else if (next === 'loading') desc.textContent = attr('data-desc-loading');
+        else if (next === 'active') desc.textContent = attr('data-desc-active');
+        else desc.textContent = attr('data-desc-inactive');
+      }
+      if (refreshBtn) refreshBtn.hidden = next === 'locked';
+    }
+
+    /** The backend speaks error codes; the owner reads sentences. */
+    function errorFor(code: string): string {
+      switch (code) {
+        case 'unauthorized':
+          return attr('data-err-unauthorized');
+        case 'unknown_domain':
+          return attr('data-err-unknown-domain');
+        case 'order_pending':
+          return attr('data-err-order-pending');
+        case 'billing_not_configured':
+          return attr('data-err-billing-not-configured');
+        case 'billing_unavailable':
+          return attr('data-err-billing-unavailable');
+        case 'quota_exceeded':
+          return attr('data-err-quota-exceeded');
+        case 'not_found':
+          return attr('data-err-not-found');
+        case 'invalid_domain':
+          return attr('data-err-invalid-domain');
+        case 'invalid_json':
+          return attr('data-err-invalid-json');
+        case 'api_keys_unavailable':
+          return attr('data-err-api-keys-unavailable');
+        default:
+          return attr('data-msg-error');
+      }
+    }
+
+    function authHeaders(): Record<string, string> {
+      return { accept: 'application/json', authorization: 'Bearer ' + loadToken() };
+    }
+
+    function fmtDate(value: unknown): string {
+      const raw = String(value ?? '');
+      if (!raw) return '—';
+      const d = new Date(raw);
+      if (isNaN(d.getTime())) return raw;
+      return d.toISOString().slice(0, 10);
+    }
+
+    function fmtCount(value: unknown): string {
+      const n = Number(value);
+      /* fixed locale: the grouping must not depend on the browser locale */
+      return Number.isFinite(n) ? n.toLocaleString('en-US') : '—';
+    }
+
+    /** `Budget: today 12 / 10,000 · this month 300 / 300,000` */
+    function quotaLine(body: any): string {
+      const q = body && body.quota;
+      if (!q || typeof q.limit !== 'number') return '';
+      const tpl = attr('data-tpl-quota');
+      const day = tpl.replace('{used}', fmtCount(q.day)).replace('{limit}', fmtCount(q.limit));
+      const month = tpl.replace('{used}', fmtCount(q.month)).replace('{limit}', fmtCount(q.monthLimit));
+      if (q.day === null && q.month === null) return `${attr('data-msg-quota-unknown')} · ${q.tier}`;
+      return `${attr('data-label-quota')}: ${attr('data-label-day')} ${day} · ${attr('data-label-month')} ${month}`;
+    }
+
+    /* ── the plan state + the budget ─────────────────────────── */
+    function applyStatus(body: any) {
+      const api = (body && body.api) || {};
+      if (api.active === true) {
+        if (expires) expires.textContent = fmtDate(api.expiresAt);
+        if (term) {
+          const days = Number(api.termDays);
+          const n = Number.isFinite(days) && days > 0 ? Math.floor(days) : 30;
+          term.textContent = attr('data-tpl-days').replace('{n}', String(n));
+        }
+        if (quota) quota.textContent = quotaLine(body);
+        setState('active');
+      } else {
+        if (quota) quota.textContent = quotaLine(body);
+        setState('inactive');
+      }
+    }
+
+    async function loadStatus(): Promise<void> {
+      const token = loadToken();
+      if (!token) {
+        setState('locked');
+        say(attr('data-msg-locked'));
+        return;
+      }
+      setState('loading');
+      try {
+        const r = await fetch('/api/v1/api/status?domain=' + encodeURIComponent(domain), {
+          headers: authHeaders(),
+        });
+        const body = await readJson(r);
+        if (r.status === 401) {
+          setState('locked');
+          say(attr('data-msg-unauthorized'), 'error');
+          return;
+        }
+        if (!r.ok || !body) {
+          say(errorFor(String((body && body.error) || '')), 'error');
+          setState('inactive');
+          return;
+        }
+        applyStatus(body);
+        say('');
+      } catch {
+        say(attr('data-msg-error'), 'error');
+        setState('inactive');
+      }
+    }
+
+    /* ── the payment window ─────────────────────────────────── */
+    function stopPolling() {
+      if (pollTimer) {
+        window.clearTimeout(pollTimer);
+        pollTimer = 0;
+      }
+    }
+
+    function schedulePoll() {
+      stopPolling();
+      if (!order) return;
+      pollTimer = window.setTimeout(() => {
+        pollTimer = 0;
+        void poll();
+      }, POLL_MS);
+    }
+
+    async function poll(): Promise<void> {
+      if (!order) return;
+      /* a hidden tab does not poll — the owner comes back to a fresh read */
+      if (document.hidden) return;
+      if (Date.now() > pollDeadline) {
+        stopPolling();
+        say(attr('data-msg-timeout'), 'error');
+        return;
+      }
+      let r: Response;
+      try {
+        r = await fetch('/api/v1/billing/api/orders/' + encodeURIComponent(order.reference), {
+          headers: authHeaders(),
+        });
+      } catch {
+        schedulePoll();
+        return;
+      }
+      const body = await readJson(r);
+      if (r.status === 401) {
+        stopPolling();
+        setState('locked');
+        say(attr('data-msg-unauthorized'), 'error');
+        return;
+      }
+      if (!r.ok || !body) {
+        schedulePoll();
+        return;
+      }
+      if (body.paid === true) {
+        stopPolling();
+        order = null;
+        if (orderBox) orderBox.hidden = true;
+        /* the status is read first — its own message must not overwrite the
+           one that tells the owner the payment landed */
+        await loadStatus();
+        say(attr('data-msg-paid'), 'ok');
+        return;
+      }
+      schedulePoll();
+    }
+
+    /* ── create the order ───────────────────────────────────── */
+    function startOrder(btn: HTMLButtonElement | null, idleAttr: string) {
+      if (!btn || btn.disabled) return;
+      const token = loadToken();
+      if (!token) {
+        setState('locked');
+        say(attr('data-msg-locked'), 'error');
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = attr('data-label-buying');
+      say('');
+
+      fetch('/api/v1/billing/api/orders', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json', authorization: 'Bearer ' + token },
+        body: JSON.stringify({ domain }),
+      })
+        .then((r) => readJson(r).then((body) => ({ r, body })))
+        .then(({ r, body }) => {
+          btn.disabled = false;
+          btn.textContent = attr(idleAttr);
+          if (r.status >= 200 && r.status < 300 && body && body.reference) {
+            order = { reference: String(body.reference), checkoutUrl: String(body.checkoutUrl ?? '') };
+            pollDeadline = Date.now() + POLL_MAX_MS;
+            if (checkout) {
+              checkout.setAttribute('href', order.checkoutUrl || '#');
+              checkout.textContent = order.checkoutUrl || attr('data-msg-error');
+            }
+            if (orderBox) orderBox.hidden = false;
+            say(attr('data-msg-polling'));
+            schedulePoll();
+            return;
+          }
+          say(errorFor(String((body && body.error) || '')), 'error');
+        })
+        .catch(() => {
+          btn.disabled = false;
+          btn.textContent = attr(idleAttr);
+          say(attr('data-msg-error'), 'error');
+        });
+    }
+
+    buyBtn?.addEventListener('click', () => startOrder(buyBtn, 'data-label-buy'));
+    renewBtn?.addEventListener('click', () => startOrder(renewBtn, 'data-label-renew'));
+
+    /* ── cancel the open order ──────────────────────────────── */
+    cancelBtn?.addEventListener('click', () => {
+      if (cancelBtn.disabled) return;
+      if (!order) return;
+      cancelBtn.disabled = true;
+      cancelBtn.textContent = attr('data-label-cancelling');
+      say('');
+
+      fetch('/api/v1/billing/api/orders/' + encodeURIComponent(order.reference) + '/cancel', {
+        method: 'POST',
+        headers: authHeaders(),
+      })
+        .then((r) => readJson(r).then((body) => ({ r, body })))
+        .then(({ r, body }) => {
+          if (cancelBtn) {
+            cancelBtn.disabled = false;
+            cancelBtn.textContent = attr('data-label-cancel');
+          }
+          if (r.status === 401) {
+            setState('locked');
+            say(attr('data-msg-unauthorized'), 'error');
+            return;
+          }
+          if (r.ok && body && body.cancelled === true) {
+            stopPolling();
+            order = null;
+            if (orderBox) orderBox.hidden = true;
+            say(attr('data-msg-cancelled'), 'ok');
+            return;
+          }
+          if (r.ok && body && body.cancelled === false) {
+            say(attr('data-msg-cancel-failed'), 'error');
+            return;
+          }
+          say(errorFor(String((body && body.error) || '')), 'error');
+        })
+        .catch(() => {
+          if (cancelBtn) {
+            cancelBtn.disabled = false;
+            cancelBtn.textContent = attr('data-label-cancel');
+          }
+          say(attr('data-msg-error'), 'error');
+        });
+    });
+
+    /* ── copy buttons ───────────────────────────────────────── */
+    const copyTimers = new WeakMap<Element, number>();
+    function flash(btn: HTMLButtonElement) {
+      btn.textContent = btn.dataset.done ?? 'Copied ✓';
+      btn.dataset.state = 'done';
+      const prev = copyTimers.get(btn);
+      if (prev) window.clearTimeout(prev);
+      copyTimers.set(
+        btn,
+        window.setTimeout(() => {
+          btn.textContent = btn.dataset.label ?? 'Copy';
+          delete btn.dataset.state;
+        }, 1500),
+      );
+    }
+    root.querySelectorAll<HTMLButtonElement>('[data-oa-copy-link]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        void (async () => {
+          try {
+            await navigator.clipboard.writeText(checkout?.getAttribute('href') ?? '');
+          } catch {
+            /* clipboard blocked — the value stays selectable */
+          }
+        })();
+        flash(btn);
+      });
+    });
+
+    /* ── the owner asks for a fresh reading ─────────────────── */
+    refreshBtn?.addEventListener('click', () => {
+      void loadStatus();
+    });
+
+    /* ── a hidden tab does not poll ─────────────────────────── */
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        stopPolling();
+        return;
+      }
+      if (order) schedulePoll();
+    });
+
+    /* ── the panel restores itself from the token in this browser ─ */
+    if (loadToken()) {
+      setState('loading');
+      void loadStatus();
+    } else {
+      setState('locked');
+    }
+  }
+</script>

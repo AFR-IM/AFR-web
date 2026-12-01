@@ -191,6 +191,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_pro_entitlement_events_order_revoke
 CREATE INDEX IF NOT EXISTS idx_pro_entitlement_events_subject
   ON pro_entitlement_events(subject_id, id);
 
+-- Append-only data-API plan event log (L3: the paid machine-API quota).
+-- Same shape and same replay rules as pro_entitlement_events above; the two
+-- products stay separate on purpose (src/api-entitlements.ts).
+CREATE TABLE IF NOT EXISTS api_entitlement_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_merchant_order_id TEXT NOT NULL,
+  subject_id TEXT NOT NULL CHECK (trim(subject_id) <> ''),
+  kind TEXT NOT NULL CHECK (kind IN ('grant', 'renew', 'revoke')),
+  term_days INTEGER,
+  occurred_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_api_entitlement_events_order_term
+  ON api_entitlement_events(source_merchant_order_id) WHERE kind IN ('grant', 'renew');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_api_entitlement_events_order_revoke
+  ON api_entitlement_events(source_merchant_order_id) WHERE kind = 'revoke';
+CREATE INDEX IF NOT EXISTS idx_api_entitlement_events_subject
+  ON api_entitlement_events(subject_id, id);
+
 -- Ad slots
 CREATE TABLE IF NOT EXISTS ads (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

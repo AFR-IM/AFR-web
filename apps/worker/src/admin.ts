@@ -13,9 +13,11 @@ import {
   renderContentBoard,
 } from './admin-content.ts';
 import {
+  issueApiKeyForDomain,
   readCommercialBoard,
   renderCommercialBoard,
   revokeApiKeyForDomain,
+  revokeApiPlanForDomain,
   revokeProForDomain,
 } from './admin-commercial.ts';
 import { readMonitorBoard, renderMonitorBoard } from './admin-monitor.ts';
@@ -66,6 +68,7 @@ const NOTICES: Record<string, string> = {
   ticket_created: '纠错工单已创建。',
   ticket_closed: '纠错工单已关闭。',
   pro_revoked: 'Pro 期限已撤销。',
+  api_revoked: 'Data API 权益已撤销。',
   apikey_revoked: '机器密钥已吊销。',
   ad_moderated: '广告状态已更新。',
   ad_report_closed: '广告举报已处理。',
@@ -432,6 +435,36 @@ export async function handleAdmin(request: Request, env: AdminAccessEnv & AdminL
         return errorPage('吊销未执行', '密钥不存在，或它属于另一个站点。', '/admin/commercial');
       }
       return back('/admin/commercial', result.result === 'replayed' ? 'replayed' : 'apikey_revoked');
+    }
+
+    if (url.pathname === '/admin/commercial/api-key/issue') {
+      const result = await issueApiKeyForDomain(db, {
+        requestId,
+        subject: actor.subject,
+        domain: (form.get('domain') ?? '').trim(),
+      });
+      if (result.result === 'conflict') {
+        return errorPage('发放未执行', '域名不合法，或该请求编号已用过。', '/admin/commercial');
+      }
+      if (result.result === 'replayed') return back('/admin/commercial', 'replayed');
+      // The plaintext exists exactly once — on this page. The database only
+      // holds its SHA-256, so this answer is the operator's one copy.
+      return page('机器密钥已发放', h`${adminNav('/admin/commercial')}
+        ${adminAlert('warn', '明文只显示这一次：AFR 只保存哈希，关掉此页后无法再取回。请立即复制并转交站点负责人。')}
+        <p class="mono" style="word-break:break-all">${result.key ?? ''}</p>
+        <p><a href="/admin/commercial">返回商业化面板</a></p>`);
+    }
+
+    if (url.pathname === '/admin/commercial/api/revoke') {
+      const result = await revokeApiPlanForDomain(db, {
+        requestId,
+        subject: actor.subject,
+        domain: (form.get('domain') ?? '').trim(),
+      });
+      if (result.result === 'conflict') {
+        return errorPage('撤销未执行', '域名不合法，或该站点没有 Data API 权益。', '/admin/commercial');
+      }
+      return back('/admin/commercial', result.result === 'replayed' ? 'replayed' : 'api_revoked');
     }
 
     if (url.pathname === ADS_ADMIN_PATH) {

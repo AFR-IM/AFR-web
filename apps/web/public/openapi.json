@@ -4186,6 +4186,533 @@
           }
         }
       }
+    },
+    "/api/v1/billing/api/orders": {
+      "post": {
+        "summary": "Open a data-API plan order (management token required)",
+        "description": "Body { \"domain\": \"example.com\" }. The L3 data-API plan: 29 USDC on the Base chain buys 30 days of the paid machine-API budget (10,000 requests a day, 300,000 a month) for this site’s key. Creates a non-custodial on-chain order and returns the checkout URL; the link is valid for 15 minutes. One open plan order per domain — a second checkout for the same plan is refused with 409 order_pending. The plan is granted only by a webhook-confirmed payment (the local ledger is the source of truth) and buys quota only: no Pro perk ever comes with it, and payment never changes a score, a grade or a ranking position. Read the state with GET /api/v1/billing/api/orders/{reference} and drop an unpaid one with POST /api/v1/billing/api/orders/{reference}/cancel. Rate-limited to 5 plan order attempts per site per UTC day (authenticated attempts only — a request that fails the site-owner token check is not counted; 429 rate_limited with a Retry-After header).",
+        "parameters": [
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Management token of the target domain's confirmed mailbox, e.g. 'Bearer manage-0123456789abcdef0123456789abcdef'"
+          }
+        ],
+        "security": [
+          {
+            "ownerMailboxToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "domain"
+                ],
+                "properties": {
+                  "domain": {
+                    "type": "string",
+                    "example": "example.com"
+                  }
+                }
+              },
+              "example": {
+                "domain": "example.com"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The order and its payment link",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "orderId",
+                    "reference",
+                    "checkoutUrl"
+                  ],
+                  "properties": {
+                    "orderId": {
+                      "type": "string"
+                    },
+                    "reference": {
+                      "type": "string"
+                    },
+                    "checkoutUrl": {
+                      "type": "string"
+                    },
+                    "amount": {
+                      "type": "string"
+                    },
+                    "asset": {
+                      "type": "string"
+                    },
+                    "chainKey": {
+                      "type": "string"
+                    },
+                    "expiresAt": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "orderId": "api-example.com-…",
+                  "reference": "aipay-ref-…",
+                  "checkoutUrl": "https://pay.aipay.im/…",
+                  "amount": "29",
+                  "asset": "USDC",
+                  "chainKey": "base",
+                  "expiresAt": "2026-12-26T17:30:00.000Z"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_domain or invalid_json",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "invalid_domain"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized — missing, invalid or wrong-domain management token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "unauthorized"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "unknown_domain — the domain is not in the directory",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "unknown_domain"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "order_pending — this domain already has an open plan order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "order_pending"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate-limited to 5 plan order attempts per site per UTC day (registrable domain); only authenticated attempts count — a request that fails the site-owner token check is not counted. Answered 429 { \"error\": \"rate_limited\", \"scope\": \"domain\", \"retryAfter\", \"nextAllowedAt\" } with a Retry-After header.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "billing_unavailable — the payment provider could not be reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "billing_unavailable"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "billing_not_configured — the payment channel is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "billing_not_configured"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/billing/api/orders/{reference}": {
+      "get": {
+        "summary": "State of one data-API plan order (management token required)",
+        "description": ":reference is the payment-provider reference of the order; the merchant order id is accepted as well. The entitlement field is api (the plan), never pro.",
+        "parameters": [
+          {
+            "name": "reference",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Payment-provider reference or merchant order id of the order"
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Management token of the target domain's confirmed mailbox, e.g. 'Bearer manage-0123456789abcdef0123456789abcdef'"
+          }
+        ],
+        "security": [
+          {
+            "ownerMailboxToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The order state — status, whether it is paid, the amount and the plan state it grants",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "reference": {
+                      "type": "string"
+                    },
+                    "orderId": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    },
+                    "paid": {
+                      "type": "boolean"
+                    },
+                    "amount": {
+                      "type": "string"
+                    },
+                    "asset": {
+                      "type": "string"
+                    },
+                    "chainKey": {
+                      "type": "string"
+                    },
+                    "expiresAt": {
+                      "type": "string"
+                    },
+                    "checkoutUrl": {
+                      "type": "string"
+                    },
+                    "api": {
+                      "type": "object",
+                      "properties": {
+                        "active": {
+                          "type": "boolean"
+                        },
+                        "expiresAt": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                },
+                "example": {
+                  "reference": "aipay-ref-…",
+                  "orderId": "api-example.com-…",
+                  "status": "confirmed",
+                  "paid": true,
+                  "amount": "29",
+                  "asset": "USDC",
+                  "chainKey": "base",
+                  "expiresAt": "2026-12-26T09:00:00.000Z",
+                  "api": {
+                    "active": true,
+                    "expiresAt": "2026-12-26T09:00:00.000Z"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized — missing, invalid or wrong-domain management token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "unauthorized"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "not_found"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/billing/api/orders/{reference}/cancel": {
+      "post": {
+        "summary": "Cancel an unpaid data-API plan order (management token required)",
+        "description": "Drops an open order. A paid order cannot be cancelled ({ \"cancelled\": false }); an already cancelled order answers { \"cancelled\": true }. No body.",
+        "parameters": [
+          {
+            "name": "reference",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Payment-provider reference or merchant order id of the order"
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Management token of the target domain's confirmed mailbox, e.g. 'Bearer manage-0123456789abcdef0123456789abcdef'"
+          }
+        ],
+        "security": [
+          {
+            "ownerMailboxToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Whether the order was cancelled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "cancelled": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                "example": {
+                  "cancelled": true
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized — missing, invalid or wrong-domain management token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "unauthorized"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "not_found"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/api/status": {
+      "get": {
+        "summary": "Data-API plan and API budget of a site (management token required)",
+        "description": "The L3 plan of the owner’s domain (active flag, expiry, term length, source order) plus the budget a key of this site is entitled to right now: tier, daily and monthly limits and the recorded UTC counters. The tier is paid (\"pro\") while either the plan or a Pro term is live — both buy the same API budget; without either it is free (100/day, 3,000/month). The machine key itself is never part of the answer.",
+        "parameters": [
+          {
+            "name": "domain",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The site to read, e.g. example.com"
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Management token of the target domain's confirmed mailbox, e.g. 'Bearer manage-0123456789abcdef0123456789abcdef'"
+          }
+        ],
+        "security": [
+          {
+            "ownerMailboxToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The plan and the budget of the domain",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "domain": {
+                      "type": "string"
+                    },
+                    "api": {
+                      "type": "object",
+                      "properties": {
+                        "active": {
+                          "type": "boolean"
+                        },
+                        "expiresAt": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "termDays": {
+                          "type": "integer"
+                        },
+                        "source": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      }
+                    },
+                    "quota": {
+                      "type": "object",
+                      "properties": {
+                        "tier": {
+                          "type": "string",
+                          "enum": [
+                            "free",
+                            "pro"
+                          ]
+                        },
+                        "limit": {
+                          "type": "integer"
+                        },
+                        "monthLimit": {
+                          "type": "integer"
+                        },
+                        "day": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "month": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                },
+                "example": {
+                  "domain": "example.com",
+                  "api": {
+                    "active": true,
+                    "expiresAt": "2026-12-26T09:00:00.000Z",
+                    "termDays": 30,
+                    "source": "api-example.com-…"
+                  },
+                  "quota": {
+                    "tier": "pro",
+                    "limit": 10000,
+                    "monthLimit": 300000,
+                    "day": 0,
+                    "month": 0
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_domain",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "invalid_domain"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized — missing, invalid or wrong-domain management token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "unauthorized"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
