@@ -3181,6 +3181,208 @@ const RULES = [
   ['wyze.com', 'ecommerce'], // same brand as wyzecam.com — hardware shop
   ['yononewgamess.com', 'entertainment'], // gambling-games affiliate (allnewyonoapps.com precedent)
 
+  // ── manual review batch 2026-12-02 (Tranco segment 14,001-15,000) ────────
+  // government
+  ['12371.cn', 'government'], // party/state membership portal (org dept)
+  ['baden-wuerttemberg.de', 'government'], // official state portal (bayern/hessen precedent)
+  // entertainment
+  ['1in8b.life', 'entertainment'], // life simulation game (title self-declares it)
+  ['americansongwriter.com', 'entertainment'], // music publication — music-first (sports-media precedent)
+  // dev-tools
+  ['720yun.com', 'dev-tools'], // VR panorama creation software platform (business marketing tool)
+  ['9hits.com', 'dev-tools'], // traffic-exchange / auto-surf tooling (ad-tech family)
+  ['abr.ge', 'dev-tools'], // Airbridge app-attribution (airbridge.io already dev-tools)
+  ['adtonos.com', 'dev-tools'], // digital audio advertising platform (tritondigital precedent)
+  ['antagus.de', 'dev-tools'], // domain reseller + V-Server/cloud hosting
+  ['appinfocenter.com', 'dev-tools'], // APK download directory (apkpure precedent)
+  ['automox.com', 'dev-tools'], // endpoint patch governance (IT security tooling)
+  ['bluebillywig.com', 'dev-tools'], // online video platform for business (B2B SaaS)
+  ['bravenet.com', 'dev-tools'], // free web tools + hosting + site builder
+  ['360monitoring.io', 'dev-tools'], // website uptime monitoring SaaS
+  // ai-tools
+  ['bimg.ai', 'ai-tools'], // AI image generation platform
+  // ecommerce
+  ['alidropship.com', 'ecommerce'], // dropshipping platform
+  ['appleiphonecell.com', 'ecommerce'], // Apple reseller — shop copy in meta
+  ['ashleyfurniture.com', 'ecommerce'], // furniture shop ("Shop Ashley furniture")
+  ['audi.com', 'ecommerce'], // car brand corporate site (mercedes-benz/toyota precedent)
+  ['autotrader', 'ecommerce', true], // label — used-car marketplaces (.com/.ca/.co.uk/.co.za)
+  ['avigilon.com', 'ecommerce'], // commercial video security hardware (rhombus/ring precedent)
+  // finance
+  ['a16z.com', 'finance'], // venture capital firm
+  // education
+  ['aaas.org', 'education'], // scientific association (aps.org precedent)
+  ['biharboardonline.com', 'education'], // school examination board
+  // health
+  ['aligntech.com', 'health'], // Align Technology — Invisalign maker (invisalign.com precedent)
+  ['asha.org', 'health'], // speech-language-hearing association
+  ['bhf.org.uk', 'health'], // British Heart Foundation
+  // reference
+  ['basketball-reference.com', 'reference'], // stats database (baseball-reference.com precedent)
+  ['business.com', 'reference'], // SMB software review directory (g2.com precedent)
+  // social
+  ['bakecaincontrii.com', 'social'], // adult personal ads (escorts marker precedent)
+
+  // ── manual review batch 2026-12-02 (segment 14,001-15,000, part 2) ────
+  ['caib.es', 'government'], // regional government portal (GOIB)
+  ['canlidoviz.com', 'finance'], // live exchange-rate and gold quotes
+  ['canny.io', 'dev-tools'], // customer feedback management SaaS
+  ['carbonbrief.org', 'news'], // climate science newsroom
+  ['care.com', 'health'], // care-services marketplace (child/senior care)
+  ['cartier.com', 'ecommerce'], // jewelry and watch shop
+  ['case-battle.tax', 'entertainment'], // CS:GO skin gambling (gambling precedent)
+  ['cdn.ir', 'dev-tools'], // cloud solutions provider
+  ['ceros.com', 'dev-tools'], // interactive content creation SaaS
+  ['cervantes.es', 'education'], // Spanish language and culture institute
+  ['charlestyrwhitt.com', 'ecommerce'], // menswear shop
+  ['chatra.io', 'dev-tools'], // live chat and chatbot SaaS
+  ['chevrolet.com', 'ecommerce'], // car brand site (mercedes/toyota precedent)
+  ['chime.com', 'finance'], // consumer banking
+  ['chittorgarh.com', 'finance'], // IPO and stock broker information
+  ['chs.net', 'health'], // community health systems
+  ['civitatis.com', 'travel'], // guided tours and experiences booking
+  ['ckeditor.com', 'dev-tools'], // rich text editor library
+  ['cloudbees.io', 'dev-tools'], // CI/CD SaaS
+  ['cnolnic.net', 'dev-tools'], // domain registration and hosting services
+  ['cognizant.com', 'dev-tools'], // IT services consultancy
+  ['compuserve.com', 'dev-tools'], // legacy online service provider
+  ['computerhistory.org', 'reference'], // computer history museum
+  ['cpbl.com.tw', 'entertainment'], // professional baseball league (sports precedent)
+  ['cyberhaven.io', 'dev-tools'], // data security SaaS
+  ['datazoom.io', 'dev-tools'], // data streaming infrastructure SaaS
+  ['datev.de', 'finance'], // accounting and tax software
+  ['dazeddigital.com', 'entertainment'], // fashion and culture magazine
+  ['dealeron.com', 'dev-tools'], // car dealer websites and automotive SEO
+  ['deepai.org', 'ai-tools'], // AI image and text services
+  ['defensacentral.com', 'entertainment'], // football club supporter media (sports precedent)
+  ['dejure.org', 'reference'], // German law and case-law database
+  ['digiday.com', 'news'], // media and marketing trade news
+  ['dns.com.cn', 'dev-tools'], // domain, cloud hosting and enterprise email services
+  ['downdetector.com', 'dev-tools'], // service outage tracking
+  ['easeus.com', 'dev-tools'], // data recovery and partition software
+  ['ecmwf.int', 'reference'], // weather forecasting research institution
+  ['edwardjones.com', 'finance'], // financial advisory
+  ['eleman.net', 'dev-tools'], // job listings board (indeed precedent)
+  ['elifesciences.org', 'education'], // life sciences research publisher (aaas precedent)
+  ['engagelab.com', 'dev-tools'], // customer engagement platform SaaS
+  ['english-heritage.org.uk', 'reference'], // historic places heritage charity
+  ['ens.fr', 'education'], // higher education institution
+  ['err.ee', 'news'], // public broadcaster
+  ['estrepublicain.fr', 'news'], // regional newspaper
+  ['evite.com', 'social'], // online invitations and event pages
+  ['extreme-ip-lookup.com', 'dev-tools'], // IP geolocation API
+  ['ezgif.com', 'dev-tools'], // online GIF editor
+  ['fcbarcelona.com', 'entertainment'], // football club (sports precedent)
+  ['feedtofap.com', 'entertainment'], // adult video site (adult content precedent)
+  ['feroot.com', 'dev-tools'], // web security and compliance scanning
+  ['fextralife.com', 'entertainment'], // gaming wiki and media
+  ['fgv.br', 'education'], // university and research foundation
+  ['fing.com', 'dev-tools'], // network scanner and monitoring
+  ['followupboss.com', 'dev-tools'], // real estate CRM SaaS
+  ['frankerfacez.com', 'entertainment'], // Twitch extension and emote platform
+  ['freifunk-stuttgart.de', 'dev-tools'], // community wireless network
+  ['funko.com', 'ecommerce'], // collectible figures shop
+  ['futureskillsprime.in', 'education'], // digital skills training program
+  ['gamessofun.com', 'entertainment'], // browser games
+  ['gdpr.eu', 'reference'], // data protection regulation guidance
+  ['geniussports.com', 'dev-tools'], // sports data and analytics provider
+  ['globalprivacycontrol.org', 'reference'], // privacy standard documentation
+  ['gorgias.help', 'ai-tools'], // conversational AI support platform for ecommerce
+  ['gotostage.com', 'dev-tools'], // event streaming platform SaaS
+  ['grammy.com', 'entertainment'], // music awards academy
+  ['granify.com', 'dev-tools'], // commerce optimization SaaS
+  ['guardora.pro', 'dev-tools'], // CDN service
+  ['haaretz.co.il', 'news'], // national newspaper
+  ['habitaclia.com', 'ecommerce'], // real estate listings marketplace
+  ['halfords.com', 'ecommerce'], // cycling and car parts retailer
+  ['harley-davidson.com', 'ecommerce'], // motorcycle brand shop
+  ['harrypotter.com', 'entertainment'], // franchise official site
+  ['hasbro.com', 'ecommerce'], // toy brand shop
+  ['heatmap.com', 'dev-tools'], // ecommerce analytics SaaS
+  ['hhkungfu.ee', 'entertainment'], // cartoon streaming
+  ['hktdc.com', 'ecommerce'], // B2B trade promotion marketplace
+  ['hornetsecurity.com', 'dev-tools'], // Microsoft 365 security SaaS
+  ['huaban.com', 'social'], // image sharing pinboard (pinterest precedent)
+  ['huami.com', 'health'], // wearable health devices (Zepp Health)
+  ['hupo.com', 'dev-tools'], // domain registration platform
+  ['iarc.fr', 'health'], // cancer research agency
+  ['iberlibro.com', 'ecommerce'], // rare and used books marketplace
+  ['iccku.com', 'dev-tools'], // advertising technology solutions
+  ['imweb.me', 'dev-tools'], // website builder platform (wix precedent)
+  ['incontact.com', 'dev-tools'], // contact center CX SaaS
+  ['indiankanoon.org', 'reference'], // Indian law search engine
+  ['indrive.com', 'travel'], // ride hailing app
+  ['influxdata.com', 'dev-tools'], // time series database platform
+  ['instaread.co', 'education'], // book summaries learning service
+  ['internethealthtest.org', 'dev-tools'], // connection stability testing
+  ['iqvia.com', 'health'], // life sciences data and analytics
+  ['istruzione.it', 'government'], // national education ministry
+  ['jadwalnonton.com', 'entertainment'], // movie listings and showtimes
+  ['jamf.com', 'dev-tools'], // Apple device management MDM
+  ['jappy.com', 'social'], // online community network
+  ['jito.wtf', 'dev-tools'], // Solana infrastructure and MEV
+  ['jobkorea.co.kr', 'dev-tools'], // job listings platform (indeed precedent)
+  ['journaldunet.com', 'news'], // technology news outlet
+  ['jupyter.org', 'dev-tools'], // computational notebook platform
+  ['kali.org', 'dev-tools'], // penetration testing Linux distribution
+  ['kathimerini.gr', 'news'], // national newspaper
+  ['kmv.ru', 'dev-tools'], // regional internet service provider
+  ['la-croix.com', 'news'], // national daily newspaper
+  ['lacnic.net', 'dev-tools'], // regional IP address registry
+  ['lafeltrinelli.it', 'ecommerce'], // bookstore chain
+  ['leafly.com', 'ecommerce'], // cannabis dispensary ordering and guides
+  ['libera.chat', 'social'], // IRC network for open source projects (discord precedent)
+  ['liepin.com', 'dev-tools'], // recruitment platform (indeed precedent)
+  ['limelight.pk', 'ecommerce'], // clothing brand shop
+  ['linux.com', 'news'], // open source news site
+  ['livelib.ru', 'social'], // readers social network (goodreads precedent)
+  ['llvm.org', 'dev-tools'], // compiler infrastructure project
+  ['loreal.com', 'ecommerce'], // cosmetics brand shop
+  ['luckyorange.com', 'dev-tools'], // heatmap and session recording SaaS
+  ['magerta.ir', 'news'], // technology and business media
+  ['makeshop.co.kr', 'dev-tools'], // shopping mall builder (wix precedent)
+  ['makezine.com', 'reference'], // DIY and maker project magazine
+  // ── manual review batch 2026-12-02 (segment 14,001-15,000, part 3) ────
+  ['trackjs.com', 'dev-tools'], // JavaScript error monitoring SaaS
+  ['trekbikes.com', 'ecommerce'], // bicycle shop
+  ['trustburn.com', 'reference'], // company reviews platform (g2 precedent)
+  ['truthout.org', 'news'], // independent journalism outlet
+  ['tugraz.at', 'education'], // technical university
+  ['uam.es', 'education'], // university
+  ['uclouvain.be', 'education'], // university
+  ['ufpr.br', 'education'], // federal university
+  ['ukri.org', 'education'], // research and innovation funding agency
+  ['ul.pt', 'education'], // university
+  ['ulikecam.com', 'ai-tools'], // beauty camera app (photo editor precedent)
+  ['uncenz.com', 'entertainment'], // adult video site (adult content precedent)
+  ['uned.es', 'education'], // distance education university
+  ['uniflowonline.com', 'dev-tools'], // cloud print and scan management SaaS
+  ['uoa.gr', 'education'], // university
+  ['upshow.tv', 'entertainment'], // live sports TV streaming
+  ['useamp.com', 'dev-tools'], // ecommerce analytics app
+  ['usolie.info', 'news'], // city portal with local news
+  ['vinted.cz', 'ecommerce'], // second-hand clothes marketplace
+  ['vinted.hu', 'ecommerce'], // second-hand clothes marketplace
+  ['vintedapp.com', 'ecommerce'], // second-hand clothes marketplace
+  ['vluki.ru', 'news'], // regional city news
+  ['wallstreet-online.de', 'finance'], // stock market quotes and news
+  ['waz.de', 'news'], // regional newspaper
+  ['wbd.ms', 'dev-tools'], // Microsoft Whiteboard product link
+  ['webfx.com', 'dev-tools'], // digital marketing agency and SEO services
+  ['webinar.ru', 'dev-tools'], // business communications platform (MTS Link)
+  ['wejoysg.com', 'social'], // party games and voice chat social app
+  ['westpac.com.au', 'finance'], // banking
+  ['wjx.cn', 'dev-tools'], // survey and online exam platform
+  ['woot.com', 'ecommerce'], // deals shopping site
+  ['worldofbooks.com', 'ecommerce'], // used books shop
+  ['xcadr.online', 'entertainment'], // adult video site (adult content precedent)
+  ['xueqiu.com', 'finance'], // investment community and quotes
+  ['xuexi.cn', 'government'], // state run study platform
+  ['yaml.org', 'dev-tools'], // data serialization language project
+  ['yanhh3d.ee', 'entertainment'], // cartoon streaming
+  ['yasexu.pro', 'entertainment'], // adult video site (adult content precedent)
+  ['youth.cn', 'news'], // youth league news portal
+  ['yagong98.com', 'entertainment'], // adult video site (adult content precedent)
 ];
 
 const TITLE_RULES = RULES.filter((r) => r[2] === true && !r[0].includes('.'));
@@ -4379,6 +4581,10 @@ export const META_MARKERS = [
   ['dev-tools', 3, 'облачные сервисы'], // RU cloud: sbercloud/mango-office/beget (3 corpus title hits; хостинг sibling)
   ['entertainment', 3, 'rummy'], // yono family gambling apps (2 corpus title hits)
   ['entertainment', 3, 'nude'], // adult content (5 corpus title + 5 desc hits, all adult sites)
+
+  // ── manual review batch 2026-12-02 (Tranco segment 15,001-16,000) ────────
+  ['government', 3, 'landesregierung'], // German state governments (2 title hits: hessen.de + brandenburg.de, both gov)
+  ['government', 3, 'bundesministerium'], // German federal ministries (2 name/title hits: finance + health, both gov)
 ];
 
 /**
