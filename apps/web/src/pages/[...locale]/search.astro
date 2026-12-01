@@ -1217,7 +1217,7 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
           if (narrowed) {
             var filtered = state.grade !== '';
             var tpl = (filtered && countEl.getAttribute('data-count-filtered')) || countTpl;
-            var txt = tpl.replace('{n}', String(visible)).replace('{m}', String(queryMatches.length));
+            var txt = tpl.replace('{n}', visible.toLocaleString('en-US')).replace('{m}', queryMatches.length.toLocaleString('en-US'));
             if (!filtered && visible === 1) txt = txt.replace(/\bsites\b/, 'site'); /* EN singular */
             countEl.textContent = txt;
             /* Zero hits: also announce the empty-state copy and its next step

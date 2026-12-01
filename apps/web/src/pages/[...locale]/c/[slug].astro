@@ -295,7 +295,7 @@ const categoryIndex = JSON.stringify(sites.map(({ domain, title, score, grade, s
           var txt = '';
           if (narrowed) {
             var ftpl = countEl.getAttribute('data-count-filtered') || countTpl;
-            txt = ftpl.replace('{n}', String(matched.length)).replace('{m}', String(index.length));
+            txt = ftpl.replace('{n}', matched.length.toLocaleString('en-US')).replace('{m}', index.length.toLocaleString('en-US'));
             if (index.length === 1) txt = txt.replace(/\bsites\b/, 'site');
           }
           if (countEl.textContent !== txt) countEl.textContent = txt;
@@ -443,9 +443,9 @@ const categoryIndex = JSON.stringify(sites.map(({ domain, title, score, grade, s
           for (var i = start; i < end; i++) fragment.appendChild(buildCard(matched[i], i));
           grid.appendChild(fragment);
           if (moreStatus) moreStatus.textContent = moreWrap.getAttribute('data-tpl-progress')
-            .replace('{n}', String(end)).replace('{t}', String(matched.length));
+            .replace('{n}', end.toLocaleString('en-US')).replace('{t}', matched.length.toLocaleString('en-US'));
           if (end >= matched.length && !moreBtn.disabled) {
-            moreBtn.textContent = moreWrap.getAttribute('data-tpl-done').replace('{n}', String(end));
+            moreBtn.textContent = moreWrap.getAttribute('data-tpl-done').replace('{n}', end.toLocaleString('en-US'));
             moreBtn.disabled = true;
           }
         });

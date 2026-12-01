@@ -132,7 +132,7 @@ const COPY = {
             <span class="g-dot" aria-hidden="true"></span>
             <span class="mono">{g}</span>
             <span class="g-slogan">{L.grades[g]?.slogan ?? ''}</span>
-            <span class="g-count mono">{home.distribution[g] ?? 0}</span>
+            <span class="g-count mono">{(home.distribution[g] ?? 0).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en-US')}</span>
           </a>
         ))}
       </div>

@@ -126,7 +126,7 @@ const PROSE = {
     license: 'AFR is published under CC BY 4.0 — reuse it with attribution.',
   },
   'zh-CN': {
-    title: 'AFR 标准全文',
+    title: 'AFR 标准',
     description:
       'AFR 评分规则、证据检查、等级阈值与使用完整历史输入复算的方法。',
     intro:
@@ -230,6 +230,16 @@ console.log(result.score, result.grade, result.engineVersion);`;
 
 const strategyOrder: StrategyTagType[] = ['AI-Open', 'Middle-Path', 'Training-Open', 'AI-Closed', 'Unconfigured'];
 
+/* Threshold-ruler segments, low→high (F … A): the source list is A-first,
+   the ruler reads 0 on the left like every other scale. */
+const gradeSegments = AFR_METHOD.grades
+  .map((g, i) => ({
+    grade: g.grade,
+    label: rangeOf(g.min, i > 0 ? AFR_METHOD.grades[i - 1]!.min : undefined),
+    width: (i > 0 ? AFR_METHOD.grades[i - 1]!.min : 100) - g.min,
+  }))
+  .reverse();
+
 const sectionIds = ['layers', 'checks', 'grades', 'engine', 'limits', 'recompute', 'neutrality', 'data', 'schema'];
 
 /* ── FAQPage structured data (product FAQ; mirrors the page's own prose) ── */
@@ -322,6 +332,8 @@ const faqJsonLd = JSON.stringify({
     </nav>
     <script>
       // sticky TOC: collapse/expand below 768px (desktop keeps the chips up)
+      // + scrollspy: the chip of the section in view is highlighted (review
+      // batch 4 — the contents bar must say where you are, not just exist).
       const toc = document.querySelector('[data-toc]');
       if (toc) {
         const btn = toc.querySelector('[data-toc-toggle]');
@@ -333,6 +345,18 @@ const faqJsonLd = JSON.stringify({
         toc.querySelectorAll('[data-toc-body] a').forEach((a) =>
           a.addEventListener('click', () => setOpen(false)),
         );
+        const chips = () => toc.querySelectorAll('[data-toc-body] a');
+        const spy = new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              if (!entry.isIntersecting) continue;
+              const id = '#' + entry.target.id;
+              chips().forEach((a) => a.classList.toggle('current', a.getAttribute('href') === id));
+            }
+          },
+          { rootMargin: '-30% 0px -60% 0px' },
+        );
+        document.querySelectorAll('section.sec[id]').forEach((s) => spy.observe(s));
       }
     </script>
 
@@ -340,6 +364,7 @@ const faqJsonLd = JSON.stringify({
          operator has published one; stays hidden otherwise (no build-time fetch). -->
     <section class="sec release" id="method-release" hidden
       data-locale={locale}
+      data-toc-label={L.ui.methodRelease}
       data-notes-fallback={isZh
         ? '此版本的发布说明目前没有中文版本——完整记录见 /api/v1/method。'
         : 'These release notes are not published in English yet — the full record is at /api/v1/method.'}>
@@ -387,6 +412,17 @@ const faqJsonLd = JSON.stringify({
               notes.textContent = '';
             }
             box.hidden = false;
+            // The release section only exists once the API publishes one —
+            // give it a contents chip at that moment so the TOC never points
+            // at a hidden anchor (review batch 4, method TOC P2).
+            const tocBody = document.querySelector('[data-toc-body]');
+            if (tocBody && !tocBody.querySelector('a[href="#method-release"]')) {
+              const chip = document.createElement('a');
+              chip.className = 'chip';
+              chip.href = '#method-release';
+              chip.textContent = box.getAttribute('data-toc-label') || 'Release notes';
+              tocBody.appendChild(chip);
+            }
           })
           .catch(() => {});
       })();
@@ -395,7 +431,33 @@ const faqJsonLd = JSON.stringify({
     <!-- (a) three-layer model -->
     <section class="sec" id="layers">
       <h2>{P.layerHeading}</h2>
-      <p>{P.layerIntro}</p>
+      <p class="layer-intro">{P.layerIntro}</p>
+      {/* Weight visualisation: one proportional bar for 35/40/25 — the table
+          below stays the source of truth, the bar makes the proportions
+          readable at a glance (review batch 4, method VX P2). */}
+      <div
+        class="wbar"
+        role="img"
+        aria-label={isZh
+          ? '三层权重：可达层 35 分、可懂层 40 分、可交互层 25 分，合计 100 分。'
+          : 'Layer weights: Reachability 35, Legibility 40, Actionability 25 — 100 points in total.'}
+      >
+        {
+          AFR_METHOD.layers.map((layer) => (
+            <span class="wseg" style={`flex-grow:${layer.weight}`}>
+              <span class="wseg-id mono">{layer.id}</span>
+              <span class="wseg-w mono">{layer.weight}</span>
+            </span>
+          ))
+        }
+      </div>
+      <p class="wbar-cap mono">
+        {
+          AFR_METHOD.layers.map((layer) =>
+            `${layer.id} ${layer.name[lang as 'en' | 'zh'] ?? L.layers[layer.id]} ${layer.weight}`,
+          ).join(' · ')
+        }
+      </p>
       <table class="tbl">
         <thead>
           <tr>
@@ -463,7 +525,36 @@ const faqJsonLd = JSON.stringify({
     <section class="sec" id="grades">
       <h2>{P.gradesHeading}</h2>
       <p>{P.gradesIntro}</p>
-      <table class="tbl">
+      {/* Threshold ruler: one 0–100 bar segmented by the real cutoffs — the
+          numbers in the table below get a position on the scale (review
+          batch 4, method VX P2). Segments render low→high (F on the left),
+          the source list itself is A-first. */}
+      <div
+        class="ruler"
+        role="img"
+        aria-label={isZh
+          ? '等级阈值刻度：F 0–24、D 25–41、C 42–59、B 60–74、A 75–100。'
+          : 'Grade thresholds: F 0–24, D 25–41, C 42–59, B 60–74, A 75–100.'}
+      >
+        {
+          gradeSegments.map((seg) => (
+            <span
+              class="rseg"
+              style={`flex-grow:${seg.width};background:var(--grade-${seg.grade.toLowerCase()})`}
+            >
+              <span class="rseg-g mono">{seg.grade}</span>
+            </span>
+          ))
+        }
+      </div>
+      <div class="ruler-ticks mono" aria-hidden="true">
+        {
+          gradeSegments.map((seg) => (
+            <span style={`flex-grow:${seg.width}`}>{seg.label}</span>
+          ))
+        }
+      </div>
+      <table class="tbl grades-tbl">
         <thead>
           <tr>
             <th>{P.colGrade}</th>
@@ -661,6 +752,12 @@ const faqJsonLd = JSON.stringify({
     border-color: var(--brand);
     color: var(--brand-link);
   }
+  /* scrollspy: the section in view marks its chip */
+  .toc .chip.current {
+    border-color: var(--brand);
+    color: var(--brand-link);
+    background: color-mix(in srgb, var(--brand) 12%, transparent);
+  }
 
   .sec {
     background: var(--bg-surface);
@@ -765,10 +862,75 @@ const faqJsonLd = JSON.stringify({
     font-size: 12px;
     color: var(--text-3);
   }
-  .layer-intro {
+  .sec > p.layer-intro {
     margin: 0 0 18px;
     color: var(--text-2);
     max-width: 82ch;
+  }
+
+  /* layer-weight stacked bar (35/40/25) + grade threshold ruler (0–100) */
+  .wbar {
+    display: flex;
+    gap: 3px;
+    height: 30px;
+    margin: 0 0 6px;
+    max-width: 720px;
+  }
+  .wseg {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+    padding: 0 10px;
+    border-radius: var(--r-1);
+    background: var(--bg-elevated);
+    border: 1px solid var(--line);
+    color: var(--text-2);
+    font-size: 11.5px;
+    overflow: hidden;
+  }
+  .wseg-id {
+    color: var(--brand-link);
+  }
+  .wbar-cap {
+    margin: 0 0 18px;
+    font-size: 11px;
+    color: var(--text-3);
+  }
+  .ruler {
+    display: flex;
+    gap: 3px;
+    height: 26px;
+    margin: 4px 0 0;
+    max-width: 720px;
+  }
+  .rseg {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 0;
+    border-radius: var(--r-1);
+    opacity: 0.85;
+  }
+  .rseg-g {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #101726; /* dark ink on every AQI band, both themes */
+  }
+  .ruler-ticks {
+    display: flex;
+    gap: 3px;
+    margin: 4px 0 18px;
+    max-width: 720px;
+    font-size: 10.5px;
+    color: var(--text-3);
+  }
+  .ruler-ticks span {
+    text-align: center;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
   }
   .group {
     margin-bottom: 22px;
@@ -954,6 +1116,31 @@ const faqJsonLd = JSON.stringify({
     }
     .sec {
       padding: 20px 16px;
+    }
+    /* Grades table: 4 columns cannot share 390px without breaking words
+       mid-token — reflow each row into a two-line grid (review batch 4,
+       method UI P2). The layers/engine tables keep their horizontal scroll. */
+    .grades-tbl,
+    .grades-tbl tbody,
+    .grades-tbl tr,
+    .grades-tbl td {
+      display: block;
+      width: 100%;
+    }
+    .grades-tbl thead {
+      display: none;
+    }
+    .grades-tbl tr {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      column-gap: 10px;
+      row-gap: 2px;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--line);
+    }
+    .grades-tbl td {
+      border: none;
+      padding: 0;
     }
     .tbl {
       display: block;

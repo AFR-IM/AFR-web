@@ -195,4 +195,19 @@ const statusLabel = statusText[check.status] ?? check.status;
     color: var(--text-3);
     font-size: 11.5px;
   }
+
+  @media (max-width: 767px) {
+    /* Compact rows may wrap to two lines on phones instead of ellipsizing
+       mid-label ("robots.txt AI 爬虫政策 (14 个 U…") — the full name stays
+       readable; the title attribute remains as the desktop fallback
+       (review batch 4, detail-zh UI P2). */
+    summary .name {
+      white-space: normal;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      overflow-wrap: anywhere;
+    }
+  }
 </style>

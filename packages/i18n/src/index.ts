@@ -621,7 +621,7 @@ const zhCN: Catalog = {
     heroSlogan: '看看每个网站，对 AI 有多友好。',
     heroSub: 'AFR 只测人人可复现的公开信号——讲证据，不讲观点。',
     distributionTitle: '全网 AI 开放度分布',
-    leaderboardTitle: 'Top 榜',
+    leaderboardTitle: 'Top 榜单',
     latestTitle: '最新收录',
     viewAll: '查看全部',
     categoriesTitle: '按分类浏览',
@@ -966,7 +966,7 @@ const zhCN: Catalog = {
     ownerApiError: '无法连接服务器——请重试。',
 
     // P5 method page
-    methodTitle: 'AFR 标准全文',
+    methodTitle: 'AFR 标准',
     methodIntro: 'AFR 按三层给每个网站 0–100 分：可达、可懂、可交互。',
     engineVersion: '引擎版本',
     recomputeTitle: '自己复算任何评分',

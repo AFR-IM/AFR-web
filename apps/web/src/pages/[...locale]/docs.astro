@@ -684,6 +684,23 @@ const EP_GROUPS = [
   { key: 'ads', label: T('Advertising', '广告') },
   { key: 'misc', label: T('Standard & misc', '标准与其他') },
 ];
+
+/** Endpoints grouped for rendering: the flat list gets section headers so a
+ *  40+ endpoint wall reads as chapters instead of one stream (review batch 4,
+ *  docs VX P2). Order follows EP_GROUPS; deep-link ids stay unchanged. */
+const groupedEndpoints = EP_GROUPS.map((g) => ({
+  ...g,
+  items: endpoints.filter((ep) => groupOf(ep.path) === g.key),
+})).filter((g) => g.items.length > 0);
+
+/** Method distribution badge row — GET/POST/PUT/DELETE counts at a glance. */
+const methodCounts = endpoints.reduce<Record<string, number>>((acc, ep) => {
+  acc[ep.method] = (acc[ep.method] ?? 0) + 1;
+  return acc;
+}, {});
+const methodSummary = Object.entries(methodCounts)
+  .map(([m, n]) => `${m} ×${n}`)
+  .join(' · ');
 ---
 
 <Base title={P.title} description={P.description}>
@@ -774,25 +791,37 @@ const EP_GROUPS = [
     </section>
 
     <section class="sec" id="endpoints">
-      <h2>{P.endpointsTitle}</h2>
-      {endpoints.map((ep) => (
-        <div class="ep" id={epId(ep)}>
-          <div class="ep-head">
-            <span class={`m m-${ep.method.toLowerCase()}`}>{ep.method}</span>
-            <code class="mono">{ep.path}</code>
-            <a
-              class="ep-anchor mono"
-              href={`#${epId(ep)}`}
-              aria-label={`${ep.method} ${ep.path}`}
-              title={isZh ? '此端点的深链' : 'Deep link to this endpoint'}
-            >#
-            </a>
-          </div>
-          <p class="ep-desc">{ep.desc}</p>
-          {ep.params && <p class="ep-params mono">{ep.params}</p>}
-          {ep.example && (
-            <pre class="mono" tabindex="0"><code>{ep.example}</code></pre>
-          )}
+      <div class="ep-head-row">
+        <h2>{P.endpointsTitle}</h2>
+        <span class="ep-summary mono" title={isZh ? '各方法端点数量' : 'Endpoints per method'}>
+          {methodSummary}
+        </span>
+      </div>
+      {groupedEndpoints.map((group) => (
+        <div class="ep-group">
+          <h3 class="ep-group-h mono">
+            {group.label} <span class="ep-group-n">{group.items.length}</span>
+          </h3>
+          {group.items.map((ep) => (
+            <div class="ep" id={epId(ep)}>
+              <div class="ep-head">
+                <span class={`m m-${ep.method.toLowerCase()}`}>{ep.method}</span>
+                <code class="mono">{ep.path}</code>
+                <a
+                  class="ep-anchor mono"
+                  href={`#${epId(ep)}`}
+                  aria-label={`${ep.method} ${ep.path}`}
+                  title={isZh ? '此端点的深链' : 'Deep link to this endpoint'}
+                >#
+                </a>
+              </div>
+              <p class="ep-desc">{ep.desc}</p>
+              {ep.params && <p class="ep-params mono">{ep.params}</p>}
+              {ep.example && (
+                <pre class="mono" tabindex="0"><code>{ep.example}</code></pre>
+              )}
+            </div>
+          ))}
         </div>
       ))}
     </section>
@@ -1031,6 +1060,69 @@ const EP_GROUPS = [
     font-size: 12.5px;
     line-height: 1.65;
     color: var(--text-1);
+    /* Horizontal overflow must announce itself: a thin always-visible bar
+       plus edge shadows that only show while the content can scroll — the
+       covers travel with the text, the shadows stay pinned to the box
+       (review batch 4, docs UI P2). */
+    scrollbar-width: thin;
+    scrollbar-color: var(--text-3) transparent;
+    background-image:
+      linear-gradient(to left, var(--bg-ink) 40%, rgba(0, 0, 0, 0)) right / 44px 100% no-repeat local,
+      linear-gradient(to right, var(--bg-ink) 40%, rgba(0, 0, 0, 0)) left / 44px 100% no-repeat local,
+      linear-gradient(to left, rgba(0, 0, 0, 0.3), rgba(0, 0, 0, 0)) right / 44px 100% no-repeat scroll,
+      linear-gradient(to right, rgba(0, 0, 0, 0.3), rgba(0, 0, 0, 0)) left / 44px 100% no-repeat scroll;
+  }
+  pre::-webkit-scrollbar {
+    height: 8px;
+  }
+  pre::-webkit-scrollbar-thumb {
+    background: var(--text-3);
+    border-radius: 999px;
+  }
+  pre::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .ep-head-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 4px;
+  }
+  .ep-summary {
+    font-size: 11.5px;
+    color: var(--text-3);
+    letter-spacing: 0.03em;
+  }
+  .ep-group {
+    margin-top: 18px;
+  }
+  .ep-head-row + .ep-group {
+    margin-top: 6px;
+  }
+  .ep-group-h {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-3);
+    margin: 0 0 4px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--line);
+  }
+  .ep-group-n {
+    display: inline-block;
+    min-width: 20px;
+    padding: 1px 6px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    font-size: 10.5px;
+    text-align: center;
+    color: var(--text-3);
   }
   .ep {
     padding: 14px 0;

@@ -33,6 +33,9 @@ const COPY = {
   howTitleZh: '火把助力如何变成捐赠',
   howSteps: [
     T('You boost a site — the payment lands in the charity pool, never in the AFR score.', '你助力一个站点——款项进入公益池，绝不进入 AFR 评分。'),
+    // Build-time default mirrors TORCH_TARGET (apps/worker/src/torch.ts);
+    // the client script below backfills the live target from /api/v1/charity
+    // so the two sources cannot drift (review batch 4, charity VI P2).
     T('When the pool reaches $1,000, a donation is triggered automatically.', '资金池累计达到 $1,000 时，自动触发一笔捐赠。'),
     T('The beneficiary list is published for 7 days before execution — you can verify it here.', '捐赠执行前，受益人名单公示 7 天——可在此核验。'),
     T('The executed transfer is registered on-chain and listed in the ledger below.', '执行后的转账登记上链，并列入下方台账。'),
@@ -94,7 +97,7 @@ const COPY = {
     <section class="section" aria-labelledby="ch-how">
       <div class="sec-head"><h2 id="ch-how">{isZh ? COPY.howTitleZh : COPY.howTitle}</h2></div>
       <ol class="ch-steps">
-        {COPY.howSteps.map((step) => <li>{step}</li>)}
+        {COPY.howSteps.map((step, i) => <li data-charity-step={i}>{step}</li>)}
       </ol>
       <p class="ch-note">{COPY.howNote}</p>
     </section>
@@ -239,6 +242,12 @@ const COPY = {
   }
   .ch-empty[hidden] {
     display: none;
+  }
+  .ch-placeholder {
+    padding: 14px 10px;
+    text-align: center;
+    font-size: 13px;
+    color: var(--text-3);
   }
 
   .ch-pool {
@@ -470,18 +479,28 @@ const COPY = {
 
       if (charity) {
         const { raised, target, publishedUntil } = charity.torch;
-        if (raised > 0) {
-          const pct = Math.min(100, Math.round((raised / target) * 100));
-          const fill = root.querySelector<HTMLElement>('[data-charity-fill]');
-          if (fill) fill.style.width = `${pct}%`;
-          text(
-            '[data-charity-pool-num]',
-            `${formatUsd(raised)} / ${formatUsd(target)} · ${pct}%`,
+        // A loaded payload always renders the bar: raised=0 shows
+        // "$0 / $1,000 · 0%" instead of hiding the block, so a known zero
+        // reads as structure while a failed fetch still keeps the neutral
+        // empty state (review batch 4, charity UX P2).
+        const pct = target > 0 ? Math.min(100, Math.round((raised / target) * 100)) : 0;
+        const fill = root.querySelector<HTMLElement>('[data-charity-fill]');
+        if (fill) fill.style.width = `${pct}%`;
+        text(
+          '[data-charity-pool-num]',
+          `${formatUsd(raised)} / ${formatUsd(target)} · ${pct}%`,
+        );
+        const bar = root.querySelector<HTMLElement>('[data-charity-bar]');
+        if (bar) bar.setAttribute('aria-label', `${formatUsd(raised)} / ${formatUsd(target)}`);
+        show('[data-charity-pool]');
+        hide('[data-charity-pool-empty]');
+        // Backfill the how-step's build-time $1,000 with the live target.
+        const targetStep = root.querySelector<HTMLElement>('[data-charity-step="1"]');
+        if (targetStep) {
+          targetStep.textContent = targetStep.textContent.replace(
+            /\$[\d,]+/,
+            '$' + target.toLocaleString('en-US'),
           );
-          const bar = root.querySelector<HTMLElement>('[data-charity-bar]');
-          if (bar) bar.setAttribute('aria-label', `${formatUsd(raised)} / ${formatUsd(target)}`);
-          show('[data-charity-pool]');
-          hide('[data-charity-pool-empty]');
         }
         if (publishedUntil) {
           const remainingMs = Date.parse(publishedUntil) - Date.now();
@@ -599,6 +618,19 @@ const COPY = {
                 );
               })
               .join('');
+          }
+          show('[data-charity-ledger-wrap]');
+          hide('[data-charity-ledger-empty]');
+        } else {
+          // Loaded with zero entries: render the table with one placeholder
+          // row — a known zero shows structure, only a failed fetch keeps
+          // the neutral empty line (review batch 4, charity UX P2).
+          const body = root.querySelector<HTMLElement>('[data-charity-ledger]');
+          if (body) {
+            body.innerHTML =
+              '<tr><td colspan="5" class="ch-placeholder">' +
+              (isZh ? '尚无流水——首笔助力入账后在此列出。' : 'No transfers yet — the first boost will be listed here.') +
+              '</td></tr>';
           }
           show('[data-charity-ledger-wrap]');
           hide('[data-charity-ledger-empty]');

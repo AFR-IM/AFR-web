@@ -245,14 +245,16 @@ export function uiText(ui: Record<string, string>, key: CopyKey, locale: Locale)
   return locale === 'zh-CN' ? fb.zh : fb.en;
 }
 
-/** Replace the `{n}` placeholder used by the `siteCount` catalog string. */
-export function countLabel(template: string, n: number): string {
-  return template.replace('{n}', String(n));
+/** Replace the `{n}` placeholder used by the `siteCount` catalog string.
+ *  Numbers are locale-grouped (6,591 / 6,591) so a zh page never shows an
+ *  ungrouped 6591 next to a grouped 3,259 (review batch 4, home-zh VI P2). */
+export function countLabel(template: string, n: number, locale: Locale = 'en-US'): string {
+  return template.replace('{n}', n.toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en-US'));
 }
 
 /** Convenience: catalog siteCount + `{n}` substitution in one call.
  *  English singular for 1 (the catalog template is always plural). */
 export function sitesLabel(ui: Record<string, string>, locale: Locale, n: number): string {
-  const s = countLabel(uiText(ui, 'siteCount', locale), n);
+  const s = countLabel(uiText(ui, 'siteCount', locale), n, locale);
   return locale !== 'zh-CN' && n === 1 ? s.replace(/\bsites\b/, 'site') : s;
 }

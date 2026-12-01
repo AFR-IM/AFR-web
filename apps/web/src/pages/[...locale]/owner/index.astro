@@ -53,10 +53,6 @@ const P = {
     '本机保存的令牌已失效——请在任一站点重新确认站主邮箱。',
   ),
   emptyText: T('No management token on this device yet.', '本机还没有管理令牌。'),
-  emptyHint: T(
-    'A management token comes from your site’s owner workspace: report page → “Site owner” → confirm the mailbox — the token is stored in this browser only.',
-    '管理令牌来自站点的站主工作区：报告页 →「站主管理」→ 确认站主邮箱——令牌只保存在这台浏览器里。',
-  ),
   emptyFind: T('Find my site →', '查找我的站点 →'),
   emptySubmit: T('Submit a site for scanning →', '提交扫描 →'),
   emptyInput: T('Paste a manage-… token first.', '请先粘贴 manage- 开头的令牌。'),
@@ -132,7 +128,9 @@ const P = {
       </div>
       <p class="empty" data-panel-empty>
         {P.emptyText}
-        <span class="empty-hint">{P.emptyHint}</span>
+        {/* Operational instructions live in "How it works" only — this card
+            carries the conclusion and the two ways forward (review batch 4,
+            owner VI P2). */}
         <span class="empty-actions">
           <a href={href('/search')}>{P.emptyFind}</a>
           <a href={href('/submit')}>{P.emptySubmit}</a>
@@ -297,11 +295,6 @@ const P = {
     font-size: 13px;
     color: var(--text-3);
     line-height: 1.7;
-  }
-  .empty-hint {
-    display: block;
-    margin-top: 6px;
-    max-width: 64ch;
   }
   .empty-actions {
     display: flex;

@@ -35,6 +35,8 @@ const PROSE = {
     embedIntro: 'Copy the HTML or Markdown snippet. Both point at the official badge URL and back to your report.',
     showCase:
       'Example for github.com (grade A) — swap <domain> for your own domain (e.g. your-site.com) to embed your badge.',
+    genLabel: 'Your domain',
+    genHint: 'Type it live — the snippets below update as you type.',
     fraudTitle: 'How to verify a badge',
     fraudIntro: 'Official badges are only ever served from AFR.IM. Anything else is decoration, not a rating.',
     fraudItems: [
@@ -60,6 +62,8 @@ const PROSE = {
     embedTitle: '嵌入代码',
     embedIntro: '复制 HTML 或 Markdown 片段，两者都指向官方徽章地址并链回你的报告页。',
     showCase: '以 github.com 为例（A 级）——把 <domain> 换成你自己的域名（如 your-site.com）即可嵌入你的徽章。',
+    genLabel: '你的域名',
+    genHint: '输入即生成——下方片段随输入实时更新。',
     fraudTitle: '如何校验徽章真伪',
     fraudIntro: '官方徽章一律从 AFR.IM 提供——任何其他来源都只是装饰，不是评级。',
     fraudItems: [
@@ -122,7 +126,24 @@ const showcase = 'github.com';
       <h2>{P.embedTitle}</h2>
       <p class="sec-intro">{P.embedIntro}</p>
       <p class="showcase mono">{P.showCase}</p>
-      {/* This page IS the badge gallery — never link the embed card back to
+      {/* Live generator: type your own domain and both snippets rewrite
+          themselves — the flow no longer dead-ends on the github.com
+          example (review batch 4, badges UX P1). */}
+      <div class="domain-gen">
+        <label class="mono" for="badge-domain">{P.genLabel}</label>
+        <input
+          id="badge-domain"
+          class="mono"
+          type="text"
+          inputmode="url"
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck="false"
+          placeholder="your-site.com"
+          data-domain-input
+        />
+        <p class="gen-hint mono">{P.genHint}</p>
+      </div>      {/* This page IS the badge gallery — never link the embed card back to
           itself; the flow starts at the snippet above (review batch 3, P1). */}
       <BadgeEmbed domain={showcase} grade="A" locale={locale} showGalleryLink={false} />
     </section>
@@ -234,6 +255,38 @@ const showcase = 'github.com';
     max-width: 560px;
   }
 
+  .domain-gen {
+    display: grid;
+    gap: 6px;
+    max-width: 560px;
+    margin: 0 0 14px;
+  }
+  .domain-gen label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-3);
+  }
+  .domain-gen input {
+    width: 100%;
+    padding: 9px 12px;
+    background: var(--bg-ink);
+    border: 1px solid var(--line);
+    border-radius: var(--r-1);
+    color: var(--text-1);
+    font-size: 13.5px;
+  }
+  .domain-gen input:focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: 1px;
+    border-color: var(--brand);
+  }
+  .gen-hint {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--text-3);
+  }
+
   .fraud {
     margin: 0;
     padding-left: 18px;
@@ -249,3 +302,29 @@ const showcase = 'github.com';
     }
   }
 </style>
+
+<script>
+  // Live badge-snippet generator: rewrite both embed snippets from the
+  // {domain} templates BadgeEmbed ships as data-tpl. Input is normalized
+  // (scheme/path stripped, lowercased); an empty field restores the
+  // github.com example the page renders with.
+  const input = document.querySelector<HTMLInputElement>('[data-domain-input]');
+  const snippets = document.querySelectorAll<HTMLElement>('[data-snippet][data-tpl]');
+  const showcase = 'github.com';
+  if (input && snippets.length > 0) {
+    const normalize = (raw: string) =>
+      raw
+        .trim()
+        .toLowerCase()
+        .replace(/^https?:\/\//, '')
+        .replace(/\/.*$/, '');
+    const render = () => {
+      const domain = normalize(input.value) || showcase;
+      if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) return;
+      for (const el of snippets) {
+        el.textContent = (el.dataset.tpl ?? '').split('{domain}').join(domain);
+      }
+    };
+    input.addEventListener('input', render);
+  }
+</script>

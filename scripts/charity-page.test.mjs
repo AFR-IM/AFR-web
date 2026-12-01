@@ -127,7 +127,7 @@ const EMPTY_CHARITY = {
   torch: { raised: 0, target: 1000, crossedAt: null, publishedUntil: null },
 };
 
-test('the production-shaped empty payload never throws and keeps the empty states visible', async () => {
+test('the production-shaped empty payload renders the structural zero state and never throws', async () => {
   const page = loadPage({
     serveCharity: () => ok(EMPTY_CHARITY),
     serveLedger: () => ok({ generatedAt: '', entries: [] }),
@@ -135,10 +135,13 @@ test('the production-shaped empty payload never throws and keeps the empty state
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
 
-  assert.equal(page.els.get('[data-charity-pool-empty]').hidden, false);
-  assert.equal(page.els.get('[data-charity-pool]').hidden, true);
+  // A loaded-but-zero payload shows structure (0% bar, ledger placeholder
+  // row) instead of the italic empty lines — only a failed fetch keeps them.
+  assert.equal(page.els.get('[data-charity-pool-empty]').hidden, true);
+  assert.equal(page.els.get('[data-charity-pool]').hidden, false);
   assert.equal(page.els.get('[data-charity-beneficiaries-empty]').hidden, false);
-  assert.equal(page.els.get('[data-charity-ledger-empty]').hidden, false);
+  assert.equal(page.els.get('[data-charity-ledger-empty]').hidden, true);
+  assert.equal(page.els.get('[data-charity-ledger-wrap]').hidden, false);
   assert.equal(page.els.get('[data-charity-load-error]').hidden, true);
 });
 

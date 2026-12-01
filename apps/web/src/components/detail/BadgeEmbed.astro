@@ -25,6 +25,15 @@ const siteUrl = `https://afr.im/site/${domain}`;
 const badgeUrl = `https://afr.im/badge/${domain}.svg`;
 const htmlSnippet = `<a href="${siteUrl}"><img src="${badgeUrl}" alt="AI-Friendly Rating ${grade}"></a>`;
 const mdSnippet = `[![AI-Friendly Rating](${badgeUrl})](${siteUrl})`;
+// Templates with a {domain} hole: the badge page's live generator rewrites
+// both snippets from these without re-deriving the URL shape itself. The
+// generated alt drops the example's grade letter — an unknown domain must
+// not claim "A"; the badge image carries the real grade anyway.
+const htmlTpl = htmlSnippet
+  .split(domain)
+  .join('{domain}')
+  .replace(`Rating ${grade}"`, 'Rating"');
+const mdTpl = mdSnippet.split(domain).join('{domain}');
 const copyLabel = L.ui.copy ?? 'Copy';
 const copiedLabel = `${L.ui.copied ?? 'Copied'} ✓`;
 const title = L.ui.badgeEmbed ?? T('Embed badge', '嵌入徽章');
@@ -47,7 +56,7 @@ const note = L.ui.badgeEmbedNote ?? T(
         {copyLabel}
       </button>
     </div>
-    <pre class="code mono" data-snippet aria-label="HTML embed code">{htmlSnippet}</pre>
+    <pre class="code mono" data-snippet data-tpl={htmlTpl} aria-label="HTML embed code">{htmlSnippet}</pre>
   </div>
 
   <div class="snippet">
@@ -57,7 +66,7 @@ const note = L.ui.badgeEmbedNote ?? T(
         {copyLabel}
       </button>
     </div>
-    <pre class="code mono" data-snippet aria-label="Markdown embed code">{mdSnippet}</pre>
+    <pre class="code mono" data-snippet data-tpl={mdTpl} aria-label="Markdown embed code">{mdSnippet}</pre>
   </div>
 
   <p class="note">{note}</p>
@@ -127,8 +136,10 @@ const note = L.ui.badgeEmbedNote ?? T(
     color: var(--grade-a-text);
   }
 
-  /* full snippet visible: never clipped, never ellipsized — the badge URL
-     https://afr.im/badge/<domain>.svg must be readable end-to-end */
+  /* Snippet lines keep their tokens on one line: the badge URL must be
+     readable end-to-end, so long lines scroll sideways instead of breaking
+     the URL mid-token (review batch 4, badges UI P2). The Copy button always
+     copies the unbroken source. */
   .code {
     margin: 0;
     padding: 8px 10px;
@@ -137,9 +148,10 @@ const note = L.ui.badgeEmbedNote ?? T(
     font-family: var(--font-mono);
     font-size: 11.5px;
     line-height: 1.6;
-    white-space: pre-wrap;
-    word-break: break-all;
-    overflow-wrap: anywhere;
+    white-space: pre;
+    overflow-x: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--text-3) transparent;
     tab-size: 2;
   }
   .code:focus-visible {
