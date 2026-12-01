@@ -8,9 +8,13 @@
 // The root anchor carries the data-* attributes pages filter/sort on
 // (data-site-grade / data-score / data-rank / data-scanned / data-tags /
 // data-lang / data-search), so pages never have to style child markup.
+// data-lang carries the NORMALIZED code (utils/lang.ts) — the same value
+// the category filter chips and the serialized category index use, so a
+// card built at build time and one appended by a page script agree.
 
 import GradeRing from '../grade/GradeRing.astro';
 import { getCatalog, pathFor, strategyDisplayLabel, type Locale } from '../../i18n/loader.ts';
+import { normalizeLang } from '../../utils/lang.ts';
 import type { SiteCard } from '../../data/types.ts';
 import { gradeVar } from '../../utils/grade.ts';
 
@@ -58,7 +62,7 @@ const searchBlob = [site.domain, site.title ?? '', ...(site.tags ?? [])]
     data-scanned={site.scannedAt}
     data-cat={site.category ?? ''}
     data-tags={(site.tags ?? []).join(' ')}
-    data-lang={site.lang ?? ''}
+    data-lang={normalizeLang(site.lang)}
     data-search={searchBlob}
   >
     <GradeRing score={site.score} grade={site.grade} size={48} class="card-ring" />
@@ -67,7 +71,10 @@ const searchBlob = [site.domain, site.title ?? '', ...(site.tags ?? [])]
       <span class="card-title">{site.title}</span>
       <span class="card-chips">
         {showCat && <span class="chip" data-chip="cat">{catName}</span>}
-        <span class="chip" data-chip="strat" title={strategyDesc || undefined}>{strategy}</span>
+        {/* the chip exists only when the label does — the JS renderers
+            (category buildCard / search buildCard) drop a falsy label too,
+            so all three surfaces show the same chips */}
+        {strategy && <span class="chip" data-chip="strat" title={strategyDesc || undefined}>{strategy}</span>}
       </span>
     </span>
   </a>

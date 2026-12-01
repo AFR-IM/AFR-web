@@ -16,7 +16,7 @@ import Base from '../../../layouts/Base.astro';
 import DomainCard from '../../../components/home/DomainCard.astro';
 import Sorter from '../../../components/home/Sorter.astro';
 import SponsoredCard from '../../../components/home/SponsoredCard.astro';
-import { getCatalog, pathFor, toLocale } from '../../../i18n/loader.ts';
+import { getCatalog, pathFor, strategyDisplayLabel, toLocale } from '../../../i18n/loader.ts';
 import { listCategories, loadCategory } from '../../../data/loader.ts';
 import { normalizeLang } from '../../../utils/lang.ts';
 import { GRADES, GRADE_VAR, gradeVar } from '../../../utils/grade.ts';
@@ -69,8 +69,16 @@ const sortOptions = [
   { value: 'rank', label: L.ui.sortRank ?? 'Rank' },
   { value: 'new', label: L.ui.sortNew ?? 'Newest' },
 ];
+// Serialized chips must match DomainCard byte for byte: the component
+// renders strategyDisplayLabel (label · gloss — the gloss is zh-only), and
+// runtime cards must not read as a different chip than their server twin.
 const strategyLabels = JSON.stringify(
-  Object.fromEntries(Object.entries(L.strategies).map(([k, v]) => [k, v.label])),
+  Object.fromEntries(Object.keys(L.strategies).map((k) => [k, strategyDisplayLabel(L, k)])),
+);
+// …and the tooltip copy: DomainCard passes the localized desc as the chip's
+// `title`; a cloned template would otherwise keep the placeholder site's tooltip.
+const strategyDescs = JSON.stringify(
+  Object.fromEntries(Object.entries(L.strategies).map(([k, v]) => [k, v.desc])),
 );
 // "Show more" copy — catalog-first with inline EN/ZH fallbacks
 const loadMoreLabel = L.ui.loadMore ?? 'Load more';
@@ -166,6 +174,7 @@ const categoryIndex = JSON.stringify(sites.map(({ domain, title, score, grade, s
           data-cat-name={name}
           data-grade-vars={JSON.stringify(GRADE_VAR)}
           data-strategies={strategyLabels}
+          data-strategy-descs={strategyDescs}
         >
           {firstPage.map((s, i) => <DomainCard site={s} locale={locale} index={i} />)}
         </div>
@@ -348,8 +357,10 @@ const categoryIndex = JSON.stringify(sites.map(({ domain, title, score, grade, s
       var catName = grid.getAttribute('data-cat-name') || '';
       var gradeVars = {};
       var stratLabels = {};
+      var stratDescs = {};
       try { gradeVars = JSON.parse(grid.getAttribute('data-grade-vars') || '{}'); } catch (e) {}
       try { stratLabels = JSON.parse(grid.getAttribute('data-strategies') || '{}'); } catch (e) {}
+      try { stratDescs = JSON.parse(grid.getAttribute('data-strategy-descs') || '{}'); } catch (e) {}
       var tpl = document.querySelector('[data-card-tpl]');
       var moreWrap = document.querySelector('[data-more-wrap]');
       var moreBtn = moreWrap && moreWrap.querySelector('[data-more]');
@@ -410,8 +421,15 @@ const categoryIndex = JSON.stringify(sites.map(({ domain, title, score, grade, s
         var strat = stratLabels[s.strategyTag] || s.strategyTag;
         var stratChip = el.querySelector('[data-chip="strat"]');
         if (stratChip) {
-          if (strat) stratChip.textContent = strat;
-          else stratChip.remove();
+          if (strat) {
+            stratChip.textContent = strat;
+            /* the tooltip is part of the server chip contract (DomainCard
+               passes the localized desc) — the clone carries the template
+               site's tooltip, so re-point it at this site's strategy */
+            var stratDesc = stratDescs[s.strategyTag] || '';
+            if (stratDesc) stratChip.setAttribute('title', stratDesc);
+            else stratChip.removeAttribute('title');
+          } else stratChip.remove();
         }
         return el;
       }
