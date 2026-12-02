@@ -25,8 +25,8 @@ export interface AdminNavItem {
 }
 
 /** The console sections, in the order of the SSOT domains A → F, with the
- * standalone audit trail (coverage audit P1-5) appended as its own item so
- * none of the six domain names is displaced. */
+ * two trails appended as their own items (the operator audit from P1-5, the
+ * owner actions from P2-25) so none of the six domain names is displaced. */
 export const ADMIN_NAV: AdminNavItem[] = [
   { href: '/admin/', label: 'A 扫描队列' },
   { href: '/admin/content', label: 'B 内容与社区' },
@@ -35,6 +35,7 @@ export const ADMIN_NAV: AdminNavItem[] = [
   { href: '/admin/scoring', label: 'E 评分版本' },
   { href: '/admin/settings', label: 'F 设置' },
   { href: '/admin/audit', label: '审计日志' },
+  { href: '/admin/owner-ops', label: '站主操作' },
 ];
 
 /** The sub-pages of domain A (scan & data). Rendered under the section nav on

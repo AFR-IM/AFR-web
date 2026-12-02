@@ -248,6 +248,15 @@ const endpoints: Endpoint[] = [
   },
   {
     method: 'GET',
+    path: '/api/v1/title-overrides',
+    desc: T(
+      'Manual site titles as a flat map of domain → title: only the domains an editor titled explicitly. The site build reads this map so the pages, the badge and the API show one title.',
+      '人工标题覆盖的扁平映射：域名 → 标题，仅列出被编辑明确定过标题的域名。站点构建读取该映射，使页面、徽章与 API 显示同一标题。',
+    ),
+    example: `{ "example.com": "Example — Home", "other.example": "Other News" }`,
+  },
+  {
+    method: 'GET',
     path: '/api/v1/charity',
     desc: T(
       'Public charity settings: the beneficiary list, the two receiving addresses and the Torch Boost pool state, with the sha256 fingerprint of the charity pool address so a reader can verify it against the audit trail. Backs the public /charity page.',

@@ -24,8 +24,8 @@
 //   written (see src/data/detail.ts — the one builder both use).
 
 import type { SiteDetail } from './types.ts';
-import { SITE_PATHS_URL, buildDetail, sanitizeCategoryOverrides, sanitizeClaims, CLAIMS_URL } from './detail.ts';
-import type { CategoryOverrideMap, ClaimMap } from './detail.ts';
+import { SITE_PATHS_URL, TITLE_OVERRIDES_URL, buildDetail, sanitizeCategoryOverrides, sanitizeClaims, sanitizeTitleOverrides, CLAIMS_URL } from './detail.ts';
+import type { CategoryOverrideMap, ClaimMap, TitleOverrideMap } from './detail.ts';
 import DELISTED from './delisted.json';
 
 /** The data repo's raw endpoint (the SSOT layout). */
@@ -56,7 +56,13 @@ let pathMapPromise: Promise<Record<string, string>> | null = null;
 /** The snapshot cache: the same URL for a day, fetched once. */
 const snapshotCache = new Map<
   string,
-  { at: number; detail?: SiteDetail; overrides?: CategoryOverrideMap; claims?: ClaimMap }
+  {
+    at: number;
+    detail?: SiteDetail;
+    overrides?: CategoryOverrideMap;
+    claims?: ClaimMap;
+    titleOverrides?: TitleOverrideMap;
+  }
 >();
 const SNAPSHOT_TTL_MS = 10 * 60 * 1000;
 
@@ -81,6 +87,12 @@ const claimsCache = new Map<string, { at: number; map: ClaimMap }>();
 
 /** origin → the read that is running right now (one read per origin). */
 const claimsInFlight = new Map<string, Promise<ClaimMap>>();
+
+/** origin → {at, map}: the manual site titles of that deployment. */
+const titleOverridesCache = new Map<string, { at: number; map: TitleOverrideMap }>();
+
+/** origin → the read that is running right now (one read per origin). */
+const titleOverridesInFlight = new Map<string, Promise<TitleOverrideMap>>();
 
 /** Fetch a JSON payload, tolerating a missing binding (dev, fixtures). */
 async function fetchJson(url: string, init?: RequestInit): Promise<unknown> {
@@ -248,6 +260,61 @@ async function readClaims(
   }
 }
 
+/**
+ * The manual site titles of this deployment: domain → title.
+ *
+ * Same shape and same failure rule as the statements and the category
+ * labels: the asset first (no network hop), the network second, and any
+ * failure ends as an empty map — the page then renders the snapshot title,
+ * which is what it showed before manual titles existed.
+ */
+export async function loadTitleOverrides(
+  runtime: RuntimeLike | undefined,
+  origin = 'https://afr.im',
+): Promise<TitleOverrideMap> {
+  const cached = titleOverridesCache.get(origin);
+  if (cached && Date.now() - cached.at < CATEGORY_OVERRIDES_TTL_MS) return cached.map;
+
+  let pending = titleOverridesInFlight.get(origin);
+  if (!pending) {
+    pending = readTitleOverrides(runtime, origin).finally(() => {
+      titleOverridesInFlight.delete(origin);
+    });
+    titleOverridesInFlight.set(origin, pending);
+  }
+  const map = await pending.catch(() => ({} as TitleOverrideMap));
+  titleOverridesCache.set(origin, { at: Date.now(), map });
+  if (titleOverridesCache.size > 16) {
+    const oldest = [...titleOverridesCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+    if (oldest) titleOverridesCache.delete(oldest[0]);
+  }
+  return map;
+}
+
+/** Read the manual titles once: the asset first, the network second. */
+async function readTitleOverrides(
+  runtime: RuntimeLike | undefined,
+  origin: string,
+): Promise<TitleOverrideMap> {
+  const assets = runtime?.env?.ASSETS as
+    | { fetch?: (req: Request) => Promise<Response> }
+    | undefined;
+  if (assets?.fetch) {
+    try {
+      const res = await assets.fetch(new Request(new URL(TITLE_OVERRIDES_URL, origin)));
+      if (res.ok) return sanitizeTitleOverrides(await res.json());
+    } catch {
+      /* fall through to the network */
+    }
+  }
+  try {
+    const raw = await fetchJson(new URL(TITLE_OVERRIDES_URL, origin).toString());
+    return sanitizeTitleOverrides(raw);
+  } catch {
+    return {};
+  }
+}
+
 /** The snapshot of one domain, from the data repo. */
 async function loadSnapshot(
   domain: string,
@@ -255,13 +322,18 @@ async function loadSnapshot(
   runtime: RuntimeLike | undefined,
   overrides: CategoryOverrideMap,
   claims: ClaimMap,
+  titleOverrides: TitleOverrideMap,
 ): Promise<SiteDetail | undefined> {
   const url = `${DATA_REPO_RAW}/scans/${date}/${domain}.json`;
   const hit = snapshotCache.get(url);
   // A cached detail is only good for the labels it was built with: when the
-  // labels or the statements changed, the detail is rebuilt (they are the
-  // only things that can change between two reads of the same snapshot).
-  if (hit && Date.now() - hit.at < SNAPSHOT_TTL_MS && hit.overrides === overrides && hit.claims === claims) {
+  // labels, the statements or the manual titles changed, the detail is
+  // rebuilt (they are the only things that can change between two reads of
+  // the same snapshot).
+  if (
+    hit && Date.now() - hit.at < SNAPSHOT_TTL_MS &&
+    hit.overrides === overrides && hit.claims === claims && hit.titleOverrides === titleOverrides
+  ) {
     return hit.detail;
   }
 
@@ -274,7 +346,7 @@ async function loadSnapshot(
       const cached = await edge.match(url);
       if (cached) {
         const raw = (await cached.json()) as Parameters<typeof buildDetail>[0];
-        detail = buildDetail(raw, domain, DELISTED as Record<string, { noteEn: string; noteZh: string }>, overrides, claims);
+        detail = buildDetail(raw, domain, DELISTED as Record<string, { noteEn: string; noteZh: string }>, overrides, claims, undefined, titleOverrides);
       }
     } catch {
       detail = undefined;
@@ -283,7 +355,7 @@ async function loadSnapshot(
   if (!detail) {
     try {
       const raw = (await fetchJson(url)) as Parameters<typeof buildDetail>[0];
-      detail = buildDetail(raw, domain, DELISTED as Record<string, { noteEn: string; noteZh: string }>, overrides, claims);
+      detail = buildDetail(raw, domain, DELISTED as Record<string, { noteEn: string; noteZh: string }>, overrides, claims, undefined, titleOverrides);
       if (edge && detail) {
         try {
           await edge.put(url, new Response(JSON.stringify(raw), { headers: { 'content-type': 'application/json' } }));
@@ -295,7 +367,7 @@ async function loadSnapshot(
       detail = undefined;
     }
   }
-  snapshotCache.set(url, { at: Date.now(), detail, overrides, claims });
+  snapshotCache.set(url, { at: Date.now(), detail, overrides, claims, titleOverrides });
   // Keep the map small — the catalog is large and the entries expire anyway.
   if (snapshotCache.size > 500) {
     const oldest = [...snapshotCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
@@ -317,12 +389,13 @@ export async function loadRuntimeDetail(
   origin = 'https://afr.im',
 ): Promise<SiteDetail | undefined> {
   if (!domain) return undefined;
-  const [map, overrides, claims] = await Promise.all([
+  const [map, overrides, claims, titleOverrides] = await Promise.all([
     loadPathMap(runtime, origin),
     loadCategoryOverrides(runtime, origin),
     loadClaims(runtime, origin),
+    loadTitleOverrides(runtime, origin),
   ]);
   const date = map[domain];
   if (!date) return undefined;
-  return loadSnapshot(domain, date, runtime, overrides, claims);
+  return loadSnapshot(domain, date, runtime, overrides, claims, titleOverrides);
 }

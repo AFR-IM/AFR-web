@@ -31,8 +31,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { brotliCompressSync, constants } from 'node:zlib';
 import { CATEGORY_SLUGS, categorize } from '../src/data/categorize.mjs';
-import { CATEGORY_OVERRIDES_FILE, CLAIMS_FILE, SITE_PATHS_FILE, buildDetail, resolveCategorySlug } from '../src/data/detail.ts';
+import { CATEGORY_OVERRIDES_FILE, CLAIMS_FILE, SITE_PATHS_FILE, TITLE_OVERRIDES_FILE, buildDetail, resolveCategorySlug } from '../src/data/detail.ts';
 import { fetchCategoryOverrides } from './fetch-category-overrides.mjs';
+import { fetchTitleOverrides } from './fetch-title-overrides.mjs';
 import { fetchPublishedClaims } from './fetch-claims.mjs';
 import { attachRank, loadTrancoRanks, rankOf } from './tranco-rank.mjs';
 import { CHARITY_LEDGER_FILE, fetchCharityLedger } from './fetch-charity-ledger.mjs';
@@ -74,6 +75,10 @@ const LATEST_SIZE = 24;
 // + sitemap sharding make the client index a leaderboard/search slice only).
 // The payload rules themselves live in scripts/search-index-contract.mjs.
 const STATS_API_URL = process.env.AFR_STATS_API_URL ?? 'https://afr.im/api/v1/stats';
+// The API base the four auxiliary reads (category/title overrides, claims,
+// charity ledger) resolve against — same env-override convention as
+// STATS_API_URL, so a staging build can point at another deployment.
+const API_BASE = process.env.AFR_API_BASE;
 
 /** Brotli-compressed size of a payload — what the browser actually downloads. */
 function brotliBytes(text) {
@@ -338,25 +343,43 @@ async function main() {
   // A human label from the console beats the keyword table. The API publishes
   // only the sites that were labelled by hand; an unreachable endpoint yields
   // an empty map, so the build falls back to exactly what it shipped before.
-  const overrides = await fetchCategoryOverrides();
-  const claims = await fetchPublishedClaims();
+  const overrides = await fetchCategoryOverrides(API_BASE ? { apiBase: API_BASE } : undefined);
+  const claims = await fetchPublishedClaims(API_BASE ? { apiBase: API_BASE } : undefined);
+  // The manual titles from the console (sites.title_override): same rule as
+  // the categories — the API publishes only the labelled sites, and an
+  // unreachable endpoint yields an empty map, so the build keeps the
+  // snapshot titles it shipped before.
+  const titleOverrides = await fetchTitleOverrides(API_BASE ? { apiBase: API_BASE } : undefined);
   // The append-only ledger is an asset as well: the repo carries a mirror so
   // the trail stays verifiable even when the live endpoint is unreachable.
-  const ledger = await fetchCharityLedger();
+  const ledger = await fetchCharityLedger(API_BASE ? { apiBase: API_BASE } : undefined);
   // The Tranco rank for every SiteCard-shaped payload (category pages sort
   // by it, the leaderboard and the detail payload carry it). Auxiliary
   // data: a failed download ships cards without the key instead of dying.
   const ranks = await loadTrancoRanks();
   let overridden = 0;
+  let retitled = 0;
   for (const s of sites) {
     const resolved = resolveCategorySlug(domainOf(s), s.category, overrides);
     if (resolved !== s.category) {
       s.category = resolved;
       overridden += 1;
     }
+    // The console's title wins over the snapshot's — the same
+    // COALESCE(title_override, title) the API and the badge answer with, so
+    // the card, the search index and the detail page all say the same thing.
+    const domain = domainOf(s);
+    const manualTitle = titleOverrides[domain] ?? titleOverrides[domain.toLowerCase()];
+    if (typeof manualTitle === 'string' && manualTitle && manualTitle !== s.title) {
+      s.title = manualTitle;
+      retitled += 1;
+    }
   }
   if (overridden > 0) {
     console.log(`categories : ${overridden} site(s) use a manual label from the console`);
+  }
+  if (retitled > 0) {
+    console.log(`titles     : ${retitled} site(s) use a manual title from the console`);
   }
 
   const scored = sites.filter((s) => !isPendingSite(s) && !DELISTED[domainOf(s)]);
@@ -388,6 +411,7 @@ async function main() {
       overrides,
       claims,
       rankOf(ranks, domainOf(s)),
+      titleOverrides,
     );
 
   // ── home payload (scored only) ────────────────────────────────────────────
@@ -553,6 +577,15 @@ async function main() {
   await writeFile(
     path.join(PUBLIC_DATA_DIR, CLAIMS_FILE),
     `${JSON.stringify(claims)}\n`,
+    'utf8',
+  );
+
+  // The manual titles, same rule: the on-demand detail page reads exactly
+  // this file, so a title an operator typed shows up on both the built
+  // report and the rendered one.
+  await writeFile(
+    path.join(PUBLIC_DATA_DIR, TITLE_OVERRIDES_FILE),
+    `${JSON.stringify(titleOverrides)}\n`,
     'utf8',
   );
 

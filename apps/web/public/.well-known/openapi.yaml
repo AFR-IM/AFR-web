@@ -1106,6 +1106,22 @@ paths:
                 type: object
                 additionalProperties:
                   type: string
+  /api/v1/title-overrides:
+    get:
+      summary: Manual site titles (domain to title)
+      description: Only the sites whose title a human set in the administrator
+        console. The public site build reads this map so the pages, the badge
+        and the API show one title; sites without a manual title are absent
+        (the snapshot title is used).
+      responses:
+        '200':
+          description: An object of domain to title
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: string
   /api/v1/submissions:
     post:
       summary: Request a scan of a site

@@ -254,10 +254,27 @@ test('#15: the MCP trace reads the limiter counters and degrades without KV', as
   assert.equal(broken.requests, 0, 'and never throws');
 
   // The board renders the block either way.
-  const { db } = openSeededDb();
+  const { db, raw } = openSeededDb();
+  const today = new Date().toISOString().slice(0, 10);
+  raw.prepare('INSERT INTO ops_mcp_days (day, tool, calls, errors) VALUES (?, ?, ?, ?)')
+    .run(today, 'site_rating', 7, 1);
+  raw.prepare('INSERT INTO ops_mcp_days (day, tool, calls, errors) VALUES (?, ?, ?, ?)')
+    .run(today, 'tool_other', 2, 0);
   const board = await readMonitorBoard(db, new Date(), kv);
   const page = renderMonitorBoard(board).toString();
   assert.match(page, /MCP 调用/);
   assert.match(page, /近 1–2 分钟请求/);
-  assert.match(page, /不是历史统计/);
+  // The daily counters replaced the "no history yet" note (audit P2-15).
+  assert.match(page, /今日调用/);
+  assert.match(page, /近 14 日调用/);
+  assert.match(page, /ops_mcp_days/);
+  assert.doesNotMatch(page, /留待下批/);
+  const todayRow = board.mcpDays[0];
+  assert.equal(board.mcpDays.length, 14, 'the window is zero-filled, newest first');
+  assert.equal(todayRow?.day, today);
+  assert.equal(todayRow?.calls, 9, 'summed over tools');
+  assert.equal(todayRow?.errors, 1);
+  assert.equal(board.mcpToolsToday.length, 2);
+  assert.equal(board.mcpToolsToday[0]?.tool, 'site_rating');
+  assert.equal(board.mcpToolsToday[0]?.calls, 7);
 });

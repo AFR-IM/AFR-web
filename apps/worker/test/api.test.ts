@@ -177,6 +177,25 @@ describe('GET /api/v1/categories', () => {
   });
 });
 
+describe('GET /api/v1/title-overrides', () => {
+  it('publishes only the manually titled sites, as a flat map', async () => {
+    const seeded = openSeededDb();
+    seeded.raw
+      .prepare("UPDATE sites SET title_override = 'Manual Example' WHERE domain = 'example.com'")
+      .run();
+    const res = await createApp({ db: seeded.db }).request('/api/v1/title-overrides');
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await res.json(), { 'example.com': 'Manual Example' });
+  });
+
+  it('is an empty map when nothing was labelled by hand', async () => {
+    const res = await app().request('/api/v1/title-overrides');
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), {});
+  });
+});
+
 describe('GET /api/v1/leaderboard', () => {
   it('ranks top sites by pure score desc, excluding unscored sites', async () => {
     const res = await app().request('/api/v1/leaderboard');

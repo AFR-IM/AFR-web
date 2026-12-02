@@ -31,7 +31,9 @@ import { createD1Db, type Db, type Row, type SqlParam } from './db.ts';
 import { normalizeDomain, registrableDomain } from './domain.ts';
 import { computeProEntitlement } from './entitlements.ts';
 import { handleMcpRequest, MCP_RATE_LIMIT, MCP_RATE_WINDOW_MS } from './mcp.ts';
+import { mcpDayIsError, mcpDayLabel, recordMcpDay } from './mcp-days.ts';
 import { listOwnerDomains, readComparison } from './owner-panel.ts';
+import { ownerOpsStatement, recordOwnerOps } from './owner-ops-audit.ts';
 import { DAY_MS, HOUR_MS, RateLimiter, kvStore, memoryStore } from './rate-limit.ts';
 import {
   createVerifyToken,
@@ -1674,6 +1676,20 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     return c.json(Object.fromEntries(rows.map((row) => [row.domain, row.slug] as const)));
   });
 
+  // GET /api/v1/title-overrides — the manual site titles, without operator
+  // data. Same contract as /api/v1/category-overrides: a flat map of the
+  // sites an operator labelled by hand, so the site build can publish the
+  // same title the API, the badge and the MCP answer with (the static pages
+  // are built from the data repo's snapshots and cannot read D1).
+  app.get('/api/v1/title-overrides', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const rows = await dbOf(c, overrides)
+      .prepare(`SELECT s.domain AS domain, s.title_override AS title FROM sites s
+        WHERE s.title_override IS NOT NULL AND trim(s.title_override) <> '' ORDER BY s.domain`)
+      .all<{ domain: string; title: string }>();
+    return c.json(Object.fromEntries(rows.map((row) => [row.domain, row.title] as const)));
+  });
+
   // GET /api/v1/charity — the public charity settings (SSOT item 18, domain F).
   // The operator-editable beneficiary list and the two receiving addresses are
   // public by nature: the M10 charity page renders exactly this payload, and
@@ -1762,21 +1778,32 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
   // POST /mcp — one JSON-RPC 2.0 message per request. No SSE streams and no
   // session state; the transport is documented in the initialize instructions.
   app.post('/mcp', async (c) => {
+    const db = dbOf(c, overrides);
     // 60 requests per IP per minute (KV-backed when bound, in-memory otherwise)
     const limiter = mcpLimiterOf(c, overrides);
     const decision = await limiter.consume(clientIp(c));
     if (!decision.allowed) {
       const retryAfter = limiter.retryAfter();
+      // A refusal is traffic too: it is counted under its own label so the
+      // daily counters show abuse attempts, never silently dropped.
+      await recordMcpDay(db, { label: 'rate_limited', error: true });
       return c.json(
         { error: 'rate_limited', retryAfter },
         429,
         { 'Retry-After': String(retryAfter), 'Cache-Control': 'no-store' },
       );
     }
-    const outcome = await handleMcpRequest({
-      db: dbOf(c, overrides),
-      rawBody: await c.req.text(),
-    });
+    const rawBody = await c.req.text();
+    const outcome = await handleMcpRequest({ db, rawBody });
+    // Label from the raw body (the parser inside handleMcpRequest does not
+    // expose it); the sanitizer folds anything unrecognised into `*_other`.
+    let label = 'invalid';
+    try {
+      label = mcpDayLabel(JSON.parse(rawBody));
+    } catch {
+      label = 'invalid';
+    }
+    await recordMcpDay(db, { label, error: mcpDayIsError(outcome) });
     if (outcome.status === 202) {
       return new Response(null, { status: 202, headers: { 'cache-control': 'no-store' } });
     }
@@ -2338,6 +2365,24 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
       input, manageToken: bearerToken(c),
       env: c.env, fetchImpl: overrides.fetchImpl ?? fetch,
     });
+    if (result.ok) {
+      // Owner trail (P2-25), best effort: the order is committed inside the
+      // domain module. The slot is echoed from the validated request (the
+      // AdOrder projection does not carry it).
+      const requestedSlot = input && typeof input === 'object' && !Array.isArray(input)
+        ? (input as { slot?: unknown }).slot : undefined;
+      await recordOwnerOps(dbOf(c, overrides), {
+        action: 'order.ads',
+        subject: result.order.domain,
+        target: `site:${result.order.domain}`,
+        payload: {
+          domain: result.order.domain,
+          ...(typeof requestedSlot === 'string' ? { slot: requestedSlot } : {}),
+          amount: result.order.amount,
+          orderId: result.order.orderId,
+        },
+      });
+    }
     return result.ok ? c.json({ order: result.order }, result.status) : c.json({ error: result.error }, result.status);
   });
   app.get('/api/v1/ads/orders/:orderId', async (c) => {
@@ -2380,11 +2425,29 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
   app.use('/api/v1/charity/ledger', liveJsonHeaders);
 
   app.post('/api/v1/torch/order', smallBody, async (c) => {
+    const input = await c.req.json<unknown>().catch(() => null);
     const result = await createTorchOrder(dbOf(c, overrides), {
-      input: await c.req.json<unknown>().catch(() => null),
+      input,
       env: c.env,
       fetchImpl: overrides.fetchImpl ?? fetch,
     });
+    if (result.ok) {
+      // Owner trail (P2-25), best effort: the order row is already committed
+      // inside the domain module, so a trail failure must never fail a paid
+      // order. The torch order carries no domain field — it comes from the
+      // validated input, which is the same value the order was written with.
+      const rawDomain = input && typeof input === 'object' && !Array.isArray(input)
+        ? (input as { domain?: unknown }).domain : undefined;
+      const domain = typeof rawDomain === 'string' ? normalizeDomain(rawDomain) : null;
+      if (domain) {
+        await recordOwnerOps(dbOf(c, overrides), {
+          action: 'order.torch',
+          subject: domain,
+          target: `site:${domain}`,
+          payload: { domain, amount: result.order.amount, orderId: result.order.orderId },
+        });
+      }
+    }
     return result.ok ? c.json({ ...result.order }, result.status) : c.json({ error: result.error }, result.status);
   });
   app.get('/api/v1/torch/status', async (c) => {
@@ -2426,6 +2489,21 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
       env: c.env,
       fetchImpl: overrides.fetchImpl ?? fetch,
     });
+    if (result.ok) {
+      // Owner trail (P2-25), best effort — same reasoning as torch/ads: the
+      // order is committed inside the domain module before this runs.
+      await recordOwnerOps(dbOf(c, overrides), {
+        action: 'order.promo',
+        subject: result.order.domain,
+        target: `site:${result.order.domain}`,
+        payload: {
+          domain: result.order.domain,
+          tier: result.order.tier,
+          amount: result.order.amount,
+          orderId: result.order.orderId,
+        },
+      });
+    }
     return result.ok ? c.json(result.order, result.status) : c.json({ error: result.error }, result.status);
   });
   app.get('/api/v1/promo/orders/:orderId', async (c) => {
@@ -2473,6 +2551,7 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     // budget below still bounds the caller. priority 1 makes the entry drain
     // first (GET /api/v1/queue orders by it).
     let priority = 0;
+    let ownerVerified = false;
     const manageToken = bearerToken(c);
     if (manageToken?.trim()) {
       const tokenHash = await hashToken(manageToken.trim());
@@ -2481,7 +2560,10 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
           'SELECT domain FROM owner_emails WHERE domain = ? AND manage_token_hash = ? AND verified_at IS NOT NULL',
         )
         .get<{ domain: string }>(domain, tokenHash);
-      if (mailbox && (await computeProEntitlement(db, domain)).active) priority = 1;
+      if (mailbox) {
+        ownerVerified = true;
+        if ((await computeProEntitlement(db, domain)).active) priority = 1;
+      }
     }
 
     const limits = scanLimitsOf(c, overrides);
@@ -2520,12 +2602,22 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     }
     for (const [key, limiter] of tiers) await limiter.consume(key);
 
-    await db
-      .prepare(
-        `INSERT INTO submissions (domain, submitter_note, source, status, created_at, priority)
-         VALUES (?, NULL, 'rescan', 'queued', ?, ?)`,
-      )
-      .run(domain, new Date().toISOString(), priority);
+    // Owner trail (P2-25): only a verified mailbox is an owner action — an
+    // anonymous request already has its queue row and no owner to attribute.
+    // Queue insert and trail row ride one batch: both land or neither.
+    const queueWrite = {
+      sql: `INSERT INTO submissions (domain, submitter_note, source, status, created_at, priority)
+            VALUES (?, NULL, 'rescan', 'queued', ?, ?)`,
+      params: [domain, new Date().toISOString(), priority] as SqlParam[],
+    };
+    const writes: { sql: string; params: SqlParam[] }[] = [queueWrite];
+    if (ownerVerified) {
+      writes.push(await ownerOpsStatement(
+        { action: 'owner.rescan', subject: domain, target: `site:${domain}`, payload: { domain, priority } },
+        { afterChange: true },
+      ));
+    }
+    await db.batch(writes);
 
     // Soft dispatch (same helper as search-scan): a missing or failed token
     // never fails the request — the daily cron drains the queue anyway.
@@ -2753,12 +2845,30 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     }
     // Recheck the mailbox at insertion so a rotated token cannot write a claim
     // after the authorization read. A rejected request never spends quota.
-    const result = await db
-      .prepare(`INSERT INTO claims (domain, statement, status, created_at)
+    //
+    // Owner trail (P2-25) rides the same batch, guarded by the insert's own
+    // changes(): the authorisation lives inside the statement, so an attempt
+    // it refuses (0 rows) must leave no trail row either.
+    const claimWrite = {
+      sql: `INSERT INTO claims (domain, statement, status, created_at)
         SELECT domain, ?, 'pending', ? FROM owner_emails
-        WHERE domain = ? AND manage_token_hash = ? AND verified_at IS NOT NULL`)
-      .run(statement, new Date().toISOString(), domain, tokenHash);
-    if (result.changes !== 1) return c.json({ error: 'unauthorized' }, 401);
+        WHERE domain = ? AND manage_token_hash = ? AND verified_at IS NOT NULL`,
+      params: [statement, new Date().toISOString(), domain, tokenHash] as SqlParam[],
+    };
+    const changes = await db.batch([
+      claimWrite,
+      await ownerOpsStatement(
+        {
+          action: 'owner.claim.submit',
+          subject: domain,
+          target: `site:${domain}`,
+          // The statement text itself is never stored — only its size and tier.
+          payload: { domain, length: statement.length, pro: pro.active },
+        },
+        { afterChange: true },
+      ),
+    ]);
+    if (changes[0] !== 1) return c.json({ error: 'unauthorized' }, 401);
     await limits.domain.consume(domain);
     return c.json({ status: 'pending' }, 201);
   });
@@ -2898,13 +3008,21 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     const { cipher, hash } = await encryptEmail(email, secret);
     const now = new Date();
     const expiresAt = new Date(now.getTime() + EMAIL_CHALLENGE_TTL_MS).toISOString();
-    await db
-      .prepare(
-        `INSERT INTO email_challenges
+    // Owner trail (P2-25) in the same batch as the challenge row: the trail
+    // records that a challenge was issued, never its value (the red line —
+    // no challenge, no token, no mailbox address in the payload).
+    await db.batch([
+      {
+        sql: `INSERT INTO email_challenges
            (domain, challenge_hash, email_cipher, email_hash, expires_at, used_at, created_at)
          VALUES (?, ?, ?, ?, ?, NULL, ?)`,
-      )
-      .run(domain, await hashToken(challenge), cipher, hash, expiresAt, now.toISOString());
+        params: [domain, await hashToken(challenge), cipher, hash, expiresAt, now.toISOString()],
+      },
+      await ownerOpsStatement(
+        { action: 'owner.email.start', subject: maskEmail(email), target: `site:${domain}`, payload: { domain } },
+        { afterChange: true },
+      ),
+    ]);
 
     // The quota is spent only by a stored challenge: a rejected request (or a
     // failed insert) must not burn the budget of the domain or the IP.
@@ -3079,9 +3197,13 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     const stamp = new Date().toISOString();
     const verifyHash = await mailboxConfirmationHash(token);
     const bearer = bearerToken(c);
-    // D1 executes both writes in one transaction. The upsert checks the live
+    // D1 executes all writes in one transaction. The upsert checks the live
     // challenge and authorization again after the provider round trip.
-    const [written] = await db.batch([
+    //
+    // Owner trail (P2-25) sits directly after the statement it describes: its
+    // guard reads that statement's changes(), so a registration the upsert
+    // refuses (0 rows) records nothing. The challenge value never rides along.
+    const changes = await db.batch([
       {
         sql: `INSERT INTO owner_emails
            (domain, email_cipher, email_hash, verify_token_hash, verify_expires_at, notify, created_at, updated_at)
@@ -3098,13 +3220,17 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
          WHERE owner_emails.verified_at IS NULL OR owner_emails.manage_token_hash = ?`,
         params: [canonical, cipher, hash, verifyHash, expiresAt, stamp, stamp, pending.id, stamp, bearer ? await hashToken(bearer) : null],
       },
+      await ownerOpsStatement(
+        { action: 'owner.email.register', subject: maskEmail(email), target: `site:${canonical}`, payload: { domain: canonical } },
+        { afterChange: true },
+      ),
       {
         sql: `UPDATE email_challenges SET used_at = ? WHERE id = ? AND used_at IS NULL
               AND EXISTS (SELECT 1 FROM owner_emails WHERE domain = ? AND verify_token_hash = ?)`,
         params: [stamp, pending.id, canonical, verifyHash],
       },
     ]);
-    if (!written) return c.json({ error: 'registration_state_changed' }, 409);
+    if (!changes[0]) return c.json({ error: 'registration_state_changed' }, 409);
     return c.json({ status: 'sent', emailed: true });
   });
 
@@ -3217,12 +3343,22 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     }, overrides.fetchImpl ?? fetch);
     if (!sent.ok) return c.json({ error: 'email_delivery_failed', retryable: true }, 502);
 
-    const result = await db.prepare(
-      `UPDATE owner_emails SET pending_email_cipher = ?, pending_email_hash = ?,
+    // Owner trail (P2-25) rides the same batch, guarded by the UPDATE's own
+    // changes(): the token check lives inside the statement, so an attempt it
+    // refuses (0 rows) records nothing.
+    const changes = await db.batch([
+      {
+        sql: `UPDATE owner_emails SET pending_email_cipher = ?, pending_email_hash = ?,
           verify_token_hash = ?, verify_expires_at = ?
         WHERE domain = ? AND verified_at IS NOT NULL AND manage_token_hash = ?`,
-    ).run(cipher, hash, await mailboxConfirmationHash(token), expiresAt, canonical, await hashToken(bearerToken(c)!));
-    if (!result.changes) return c.json({ error: 'unauthorized' }, 401);
+        params: [cipher, hash, await mailboxConfirmationHash(token), expiresAt, canonical, await hashToken(bearerToken(c)!)],
+      },
+      await ownerOpsStatement(
+        { action: 'owner.email.change', subject: maskEmail(email), target: `site:${canonical}`, payload: { domain: canonical } },
+        { afterChange: true },
+      ),
+    ]);
+    if (!changes[0]) return c.json({ error: 'unauthorized' }, 401);
     return c.json({ status: 'sent', emailed: true });
   });
 
@@ -3264,6 +3400,17 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
         RETURNING domain`,
     ).get<{ domain: string }>(stamp, await hashToken(manageToken), stamp, await mailboxConfirmationHash(token), stamp);
     if (!row) return c.json({ error: 'invalid_or_expired_token' }, 400);
+    // Owner trail (P2-25), best effort: this UPDATE decides success through
+    // RETURNING, and the Db batch contract reports only changes — the row
+    // cannot be read out of a batched statement, so the trail is written
+    // after the committed write instead of beside it. No mailbox address is
+    // in scope here, so the domain is the subject.
+    await recordOwnerOps(db, {
+      action: 'owner.email.verify',
+      subject: row.domain,
+      target: `site:${row.domain}`,
+      payload: { domain: row.domain },
+    });
     return c.json({ verified: true, domain: row.domain, manageToken });
   });
 
@@ -3481,6 +3628,17 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
       return c.json({ error: 'recovery_unavailable', retryable: true }, 503);
     }
 
+    // Owner trail (P2-25), best effort: the reset mail has already been
+    // handed to the provider and the row lives inside the recovery-table
+    // helper's own transaction — a trail failure must not turn a sent mail
+    // into an error the owner would retry (and pay quota for).
+    await recordOwnerOps(db, {
+      action: 'owner.email.recover',
+      subject: maskEmail(email),
+      target: `site:${canonical}`,
+      payload: { domain: canonical },
+    });
+
     return c.json({ status: 'sent', emailed: true });
   });
 
@@ -3560,6 +3718,15 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
       return c.json({ error: 'recovery_unavailable', retryable: true }, 503);
     }
     if (!rotated || !domain) return c.json({ error: 'invalid_or_expired_token' }, 400);
+    // Owner trail (P2-25), best effort: the rotation batch already decides
+    // success by its own changes[0] — appending the trail there would record
+    // a refused (0-row) rotation as an action.
+    await recordOwnerOps(db, {
+      action: 'owner.email.recover_verify',
+      subject: domain,
+      target: `site:${domain}`,
+      payload: { domain },
+    });
     return c.json({ verified: true, domain, manageToken });
   });
 
@@ -3579,13 +3746,21 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     if (!token) return c.json({ error: 'unauthorized' }, 401);
     // The mailbox is keyed by the registered domain.
     const canonical = directoryDomain(domain);
-    const result = await db
-      .prepare(
-        `DELETE FROM owner_emails
+    // Owner trail (P2-25) rides the same batch, guarded by the DELETE's own
+    // changes(): a foreign or rotated token deletes nothing and records
+    // nothing.
+    const changes = await db.batch([
+      {
+        sql: `DELETE FROM owner_emails
          WHERE domain = ? AND manage_token_hash = ? AND verified_at IS NOT NULL`,
-      )
-      .run(canonical, await hashToken(token));
-    if (result.changes !== 1) return c.json({ error: 'unauthorized' }, 401);
+        params: [canonical, await hashToken(token)],
+      },
+      await ownerOpsStatement(
+        { action: 'owner.email.delete', subject: canonical, target: `site:${canonical}`, payload: { domain: canonical } },
+        { afterChange: true },
+      ),
+    ]);
+    if (changes[0] !== 1) return c.json({ error: 'unauthorized' }, 401);
     return c.json({ deleted: true });
   });
 
@@ -3617,9 +3792,19 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     const row = await managedMailbox(db, domain, bearerToken(c));
     if (!row) return c.json({ error: 'unauthorized' }, 401);
 
-    await db
-      .prepare('UPDATE owner_emails SET notify = ?, updated_at = ? WHERE domain = ?')
-      .run(payload.notify ? 1 : 0, new Date().toISOString(), domain);
+    // Owner trail (P2-25) in the same batch as the toggle; the guard keeps a
+    // toggle that hit no row from recording one. The mailbox address stays
+    // out of the payload — only the domain and the new flag.
+    await db.batch([
+      {
+        sql: 'UPDATE owner_emails SET notify = ?, updated_at = ? WHERE domain = ?',
+        params: [payload.notify ? 1 : 0, new Date().toISOString(), domain],
+      },
+      await ownerOpsStatement(
+        { action: 'owner.notify', subject: domain, target: `site:${domain}`, payload: { domain, notify: payload.notify } },
+        { afterChange: true },
+      ),
+    ]);
     return c.json({ domain, notify: payload.notify });
   });
 

@@ -33,6 +33,20 @@ export const CLAIMS_FILE = 'claims.json';
 /** The public path of that map (the Worker reads it here). */
 export const CLAIMS_URL = '/data/claims.json';
 
+/** The map the build writes: the manual site titles (domain → title). */
+export const TITLE_OVERRIDES_FILE = 'title-overrides.json';
+
+/** The public path of that map (the on-demand page reads it here). */
+export const TITLE_OVERRIDES_URL = '/data/title-overrides.json';
+
+/** The manual site titles: domain → title. */
+export type TitleOverrideMap = Record<string, string>;
+
+/** The ceiling a manual title may carry — the console's own limit
+ * (`admin_site_title` refuses longer values), so a payload the API would
+ * never store cannot enter the pages either. */
+export const TITLE_OVERRIDE_MAX = 200;
+
 /**
  * What a category slug must look like to be used as a category key.
  *
@@ -117,6 +131,48 @@ export function sanitizeCategoryOverrides(raw: unknown): CategoryOverrideMap {
 export const KNOWN_CATEGORY_SLUGS: ReadonlySet<string> = new Set(CATEGORY_SLUGS);
 
 /**
+ * Keep the usable entries of a raw manual-title payload.
+ *
+ * The payload comes from an HTTP endpoint, so it is treated as data: only
+ * safe domain keys with a bounded, non-empty title survive. An over-long
+ * title is dropped rather than truncated — a cut-off title is not the title
+ * an operator typed.
+ */
+export function sanitizeTitleOverrides(raw: unknown): TitleOverrideMap {
+  const out: TitleOverrideMap = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof key !== 'string' || typeof value !== 'string') continue;
+    const domain = key.trim().toLowerCase();
+    const title = value.trim();
+    if (!domain || !CLAIM_DOMAIN_PATTERN.test(domain)) continue;
+    if (title.length < 1 || title.length > TITLE_OVERRIDE_MAX) continue;
+    out[domain] = title;
+  }
+  return out;
+}
+
+/**
+ * The title of one site: the manual label when there is one, the snapshot's
+ * own title otherwise — the same COALESCE(title_override, title) the API,
+ * the badge and the MCP answer with.
+ *
+ * A payload entry that is empty or over-long is ignored, so a bad map can
+ * never blank a page's title.
+ */
+export function resolveTitleOverride(
+  domain: string,
+  snapshotTitle: string | undefined,
+  overrides?: TitleOverrideMap,
+): string | undefined {
+  const raw = overrides?.[domain] ?? (domain ? overrides?.[domain.toLowerCase()] : undefined);
+  if (typeof raw !== 'string') return snapshotTitle;
+  const title = raw.trim();
+  if (title.length < 1 || title.length > TITLE_OVERRIDE_MAX) return snapshotTitle;
+  return title;
+}
+
+/**
  * The category of one site: the manual label when there is one, the
  * heuristic result otherwise.
  *
@@ -150,6 +206,11 @@ export function resolveCategorySlug(
  * build passes it (apps/web/scripts/tranco-rank.mjs), the on-demand page
  * has no list to join and passes nothing, so its payload carries no rank
  * — the detail page renders none either way.
+ *
+ * `titleOverrides` is the manual title map (domain → title): the console's
+ * label wins over the snapshot title, exactly as COALESCE(title_override,
+ * title) does in the API. The heuristic category still reads the *snapshot*
+ * title — a human label is a display decision, not a re-classification.
  */
 export function buildDetail(
   snapshot: SnapshotLike,
@@ -158,17 +219,19 @@ export function buildDetail(
   overrides?: CategoryOverrideMap,
   claims?: ClaimMap,
   rankSource?: number,
+  titleOverrides?: TitleOverrideMap,
 ): SiteDetail | undefined {
   const afr = snapshot?.afr;
   if (!afr || typeof afr.score !== 'number' || !Array.isArray(afr.layers)) return undefined;
   const domain = afr.domain ?? snapshot?.signals?.domain ?? fallbackDomain;
   if (!domain) return undefined;
   const probe = snapshot?.signals?.homepage;
-  const title = resolvePageTitle(probe);
+  const snapshotTitle = resolvePageTitle(probe);
+  const title = resolveTitleOverride(domain, snapshotTitle, titleOverrides);
   const lang = resolvePageLang(probe);
   const category = resolveCategorySlug(
     domain,
-    categorize(domain, title, resolvePageMeta(probe)),
+    categorize(domain, snapshotTitle, resolvePageMeta(probe)),
     overrides,
   );
 

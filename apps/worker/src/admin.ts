@@ -10,6 +10,14 @@ import {
   renderAuditPage,
 } from './admin-audit.ts';
 import { csvHeaders, toCsv } from './admin-csv.ts';
+import {
+  OWNER_OPS_CSV_HEADERS,
+  ownerOpsCsvRow,
+  ownerOpsFilters,
+  readOwnerOpsBoard,
+  readOwnerOpsExport,
+  renderOwnerOpsPage,
+} from './admin-owner-ops.ts';
 import { readPageParams } from './admin-paging.ts';
 import { describeAipaySlots, renderAipayVerificationPage, verifyAipaySlots } from './admin-aipay.ts';
 import type { AipayEnv } from './aipay.ts';
@@ -534,6 +542,21 @@ export async function handleAdmin(
           page: Number.isFinite(rawPage) ? rawPage : 1,
         });
         return page('审计日志', renderAuditPage(board));
+      }
+      if (url.pathname === '/admin/owner-ops' && url.searchParams.get('format') === 'csv') {
+        // Export the whole filtered trail, not just the visible page; capped so
+        // one request can never read an unbounded table. Pure read — no audit
+        // row, no request-id claim (coverage audit P2-25).
+        const entries = await readOwnerOpsExport(db, ownerOpsFilters(url.searchParams));
+        return csvDownload('afr-owner-ops.csv', OWNER_OPS_CSV_HEADERS, entries.map(ownerOpsCsvRow));
+      }
+      if (url.pathname === '/admin/owner-ops') {
+        const board = await readOwnerOpsBoard(
+          db,
+          readPageParams(url.searchParams),
+          ownerOpsFilters(url.searchParams),
+        );
+        return page('站主操作', renderOwnerOpsPage(board));
       }
       return Response.json({ error: 'not_found' }, { status: 404, headers });
     }

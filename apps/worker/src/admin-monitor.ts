@@ -57,6 +57,9 @@ const DONE_SERIES_DAYS = 7;
 /** Top domains shown in the PV block (audit P2-17). */
 const PV_TOP_LIMIT = 10;
 
+/** The MCP daily counter series covers this many UTC days (audit P2-15). */
+const MCP_DAY_SERIES_DAYS = 14;
+
 const DAY_MS = 86400000;
 const HOUR_MS = 3600000;
 
@@ -103,6 +106,11 @@ export interface MonitorBoard {
   alerts: { job: string; level: 'error' | 'warn'; reason: string }[];
   /** Live MCP activity (audit P2-15), read from the KV rate-limit counters. */
   mcp: McpObservation;
+  /** The durable per-day MCP counters (`ops_mcp_days`), aggregated over
+   * tools, newest first, zero-filled across the window (audit P2-15). */
+  mcpDays: { day: string; calls: number; errors: number }[];
+  /** Today's MCP counters per tool label, busiest first. */
+  mcpToolsToday: { tool: string; calls: number; errors: number }[];
   /** The published data-plane snapshot (audit P2-16 / P2-26), or `null` when
    * the deployment has no URL configured or the fetch failed. */
   buildFacts: BuildFacts | null;
@@ -254,6 +262,8 @@ type StatusRow = { status: string | null; n: number };
 type DayRow = { day: string; done: number };
 type CreatedRow = { created_at: string | null };
 type ReferrerRow = { day: string; host: string; hits: number };
+/** One row of `ops_mcp_days` (day, tool) — aggregated by the caller. */
+type McpDayRow = { day: string; tool: string; calls: number; errors: number };
 type CronRow = {
   job: string;
   status: string;
@@ -281,6 +291,7 @@ export async function readMonitorBoard(
   const window30 = { start: shiftDay(today, -(30 - 1)), end: shiftDay(today, 1) };
   const series = dayWindow(today, DONE_SERIES_DAYS);
   const referrerSince = shiftDay(today, -(REFERRER_DAYS - 1));
+  const mcpSince = shiftDay(today, -(MCP_DAY_SERIES_DAYS - 1));
 
   const [
     totalRow,
@@ -299,6 +310,8 @@ export async function readMonitorBoard(
     pvTopRows,
     cronRows,
     cronSuccessRows,
+    mcpDayRows,
+    mcpToolRows,
   ] = await Promise.all([
     db.prepare('SELECT COUNT(*) AS n FROM sites').get<CountRow>(),
     db.prepare('SELECT status, COUNT(*) AS n FROM sites GROUP BY status').all<StatusRow>(),
@@ -342,6 +355,15 @@ export async function readMonitorBoard(
     db.prepare(`SELECT job, MAX(finished_at) AS finished_at FROM ops_cron_runs
                 WHERE status = 'ok' GROUP BY job`)
       .all<{ job: string; finished_at: string }>(),
+    // MCP daily counters (audit P2-15): one aggregation over the window and
+    // one per-tool slice of today. `ops_mcp_days` only grows by console-free
+    // writes from the endpoint, so these are cheap sums over ≤14×12 rows.
+    db.prepare(`SELECT day, SUM(calls) AS calls, SUM(errors) AS errors FROM ops_mcp_days
+                WHERE day >= ? GROUP BY day`)
+      .all<{ day: string; calls: number; errors: number }>(mcpSince),
+    db.prepare(`SELECT tool, calls, errors FROM ops_mcp_days WHERE day = ?
+                ORDER BY calls DESC, tool ASC`)
+      .all<{ tool: string; calls: number; errors: number }>(today),
   ]);
 
   const total = Number(totalRow?.n ?? 0);
@@ -421,6 +443,19 @@ export async function readMonitorBoard(
     cron,
     alerts: buildAlerts(cron, at, new Map(cronSuccessRows.map(row => [row.job, row.finished_at]))),
     mcp: await readMcpObservation(kv, at),
+    // Zero-fill the window so a day without traffic reads as 0, not as a
+    // gap — the operator must be able to tell "no calls" from "no data".
+    mcpDays: dayWindow(today, MCP_DAY_SERIES_DAYS)
+      .map((day) => {
+        const row = mcpDayRows.find((entry) => entry.day === day);
+        return { day, calls: Number(row?.calls ?? 0), errors: Number(row?.errors ?? 0) };
+      })
+      .reverse(),
+    mcpToolsToday: mcpToolRows.map((row) => ({
+      tool: row.tool,
+      calls: Number(row.calls),
+      errors: Number(row.errors),
+    })),
     buildFacts: await readBuildFacts(facts, at),
   };
 }
@@ -588,14 +623,29 @@ export function renderMonitorBoard(board: MonitorBoard): HtmlEscapedString {
     <td>${entry.domain}</td><td>${entry.views}</td><td>${entry.today}</td></tr>`);
 
   const mcp = board.mcp;
+  // `mcpDays` is newest first: index 0 is today's UTC row.
+  const mcpToday = board.mcpDays[0];
+  const mcpTodayCalls = mcpToday?.calls ?? 0;
+  const mcpTodayErrors = mcpToday?.errors ?? 0;
   const mcpStats = h`<div class="stats">
+    ${adminStat('今日调用', String(mcpTodayCalls), `今日错误 ${mcpTodayErrors} · UTC 日`)}
+    ${adminStat('近 14 日调用', String(board.mcpDays.reduce((sum, row) => sum + row.calls, 0)),
+      `错误 ${board.mcpDays.reduce((sum, row) => sum + row.errors, 0)}`)}
     ${adminStat('近 1–2 分钟请求', String(mcp.requests), mcp.bound ? `窗口起点 ${mcp.windowStart ?? '—'}` : '未绑定 KV')}
     ${adminStat('活跃 IP', String(mcp.activeIps))}
     ${adminStat('限流配置', `${mcp.rateLimit} 次/分/IP`, `窗口 ${mcp.windowMs / 1000}s`)}
     ${adminStat('工具数', String(mcp.toolCount))}
   </div>`;
+  const mcpDayRowsHtml = board.mcpDays.map(row => h`<tr>
+    <td>${row.day}</td><td>${row.calls}</td><td>${row.errors}</td></tr>`);
+  const mcpToolRowsHtml = board.mcpToolsToday.map(row => h`<tr>
+    <td>${row.tool}</td><td>${row.calls}</td><td>${row.errors}</td></tr>`);
   const mcpPanel = adminPanel('MCP 调用', h`${mcpStats}
-    <p class="muted">口径：MCP 端点是只读 JSON-RPC、不写 D1；此处读的是它限流器在 KV 里的计数键（每 IP 每分钟一键、随窗口过期），只能反映最近 1–2 分钟的调用强度，不是历史统计${mcp.bound ? '' : '；当前未绑定 KV（内存限流回退），无痕迹可读'}。若要按日调用/错误计数，需新建计数表（属迁移，留待下批）。</p>`);
+    ${adminTable(['日期', '调用', '错误'], mcpDayRowsHtml,
+      '口径：ops_mcp_days 按 UTC 日聚合（含被限流的请求，label = rate_limited）；错误 = 传输层 JSON-RPC 错误、限流拒绝或带 error 成员的应答，工具级 isError 结果不算错误。')}
+    ${adminTable(['今日工具', '调用', '错误'], mcpToolRowsHtml,
+      '口径：今日按工具/方法标签分解；未知工具归入 tool_other、未知方法归入 method_other（标签白名单，客户端无法撑大表）。')}
+    <p class="muted">口径：日计数在端点进程内聚合、每分钟最多落库一次（写预算：公开端点的请求量不能转化为 D1 行写），因此是下限——进程在自己的分钟窗口内被回收时该窗口不计入；稀疏流量下首条请求立即落库，计数精确。上方「近 1–2 分钟」读的是限流器在 KV 里的计数键，反映实时强度，随窗口过期${mcp.bound ? '' : '；当前未绑定 KV（内存限流回退），无实时痕迹可读'}。</p>`);
 
   const facts = board.buildFacts;
   const factsPanel = adminPanel('公开数据面', facts ? h`<div class="stats">
