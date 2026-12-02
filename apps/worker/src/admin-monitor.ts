@@ -101,16 +101,20 @@ export interface MonitorBoard {
     top: { domain: string; views: number; today: number }[];
   };
   /** Page-level traffic (`page_stats`): the three placement surfaces. `views`
-   * counts every page load (the raw impression basis an ad quote uses),
+   * counts every load of the slot's page — a page-level inventory signal (how
+   * often the page carrying a placement was opened), NOT a visibility-verified
+   * ad impression: the ads system counts those itself via /api/v1/ads/event.
    * `visitors` counts browsers after the page-side per-UTC-day dedup. Both are
-   * best-effort beacon numbers with a per-slot daily write cap, so they are
-   * lower bounds — and they never feed a score or a rank. */
+   * best-effort beacon numbers with a per-slot cap and a global daily budget,
+   * so they are lower bounds — and they never feed a score or a rank. */
   pageTraffic: {
     windowDays: number;
     views: number;
     visitors: number;
     todayViews: number;
     todayVisitors: number;
+    /** Distinct (page, key) slots with traffic inside the window. */
+    slotCount: number;
     byPage: { page: string; views: number; visitors: number }[];
     slots: { page: string; key: string; views: number; visitors: number }[];
     days: { day: string; views: number; visitors: number }[];
@@ -344,6 +348,7 @@ export async function readMonitorBoard(
     pageSlotRows,
     pageDayRows,
     pageTodayRow,
+    pageSlotCountRow,
   ] = await Promise.all([
     db.prepare('SELECT COUNT(*) AS n FROM sites').get<CountRow>(),
     db.prepare('SELECT status, COUNT(*) AS n FROM sites GROUP BY status').all<StatusRow>(),
@@ -412,6 +417,8 @@ export async function readMonitorBoard(
       .all<PageDayRow>(pageSince),
     db.prepare('SELECT COALESCE(SUM(views), 0) AS views, COALESCE(SUM(visitors), 0) AS visitors FROM page_stats WHERE day = ?')
       .get<PageTotalRow>(today),
+    db.prepare('SELECT COUNT(*) AS n FROM (SELECT 1 FROM page_stats WHERE day >= ? GROUP BY page, key)')
+      .get<CountRow>(pageSince),
   ]);
 
   const total = Number(totalRow?.n ?? 0);
@@ -494,6 +501,7 @@ export async function readMonitorBoard(
       visitors: pageByPageRows.reduce((sum, row) => sum + Number(row.visitors), 0),
       todayViews: Number(pageTodayRow?.views ?? 0),
       todayVisitors: Number(pageTodayRow?.visitors ?? 0),
+      slotCount: Number(pageSlotCountRow?.n ?? 0),
       byPage: pageByPageRows.map(row => ({
         page: row.page,
         views: Number(row.views),
@@ -764,17 +772,17 @@ export function renderMonitorBoard(board: MonitorBoard): HtmlEscapedString {
       ${adminTable(['域名', '累计 PV', '今日 PV'], pvRows,
         '口径：1×1 像素 / sendBeacon，只统计已收录（sites）域名；单域单日写入上限 20,000（PV_DAILY_WRITE_CAP），超出不计，故今日 PV 为下限。')}`)}
     ${adminPanel('页面与广告位流量', h`<div class="stats">
-      ${adminStat('近 14 日浏览', String(pageTraffic.views), 'views＝每次页面加载都计（广告曝光口径）')}
+      ${adminStat('近 14 日浏览', String(pageTraffic.views), 'views＝版位所在页的每次加载（页面级信号）')}
       ${adminStat('近 14 日访客', String(pageTraffic.visitors), 'visitors＝每浏览器每 UTC 日去重一次')}
       ${adminStat('今日浏览', String(pageTraffic.todayViews), `今日访客 ${pageTraffic.todayVisitors}`)}
-      ${adminStat('活跃版位', String(pageTraffic.slots.length), `窗口 ${pageTraffic.windowDays} 日 · 上限展示 ${pageTraffic.slots.length}`)}
+      ${adminStat('活跃版位', String(pageTraffic.slotCount), `窗口 ${pageTraffic.windowDays} 日内有浏览的版位`)}
     </div>
       ${adminTable(['页面', '浏览', '访客'], pageByPageRows,
-        '口径：page ∈ home / category / search；浏览＝原始页面加载数（报价用），访客＝浏览器按 UTC 日去重后的数量。')}
+        '口径：page ∈ home / category / search；浏览＝页面加载次数（版位所在页的到访量，供报价估量），访客＝浏览器按 UTC 日去重后的数量。实际广告曝光由广告系统单独计数（ad_event_days，经 /api/v1/ads/event，只在广告真的展示时计）。')}
       ${adminTable(['页面', '版位 key', '浏览', '访客'], pageSlotRows,
         '口径：版位 = 页面 × 分类 key（home/search 的 key 为 —）；仅列近 14 日浏览量前 20 的版位。')}
       ${adminTable(['日期（UTC）', '浏览', '访客'], pageDayRows,
-        '口径：按 UTC 日零填充分；计数来自页面 beacon，每槽位每日写入上限 5,000（PAGE_STATS_DAILY_CAP），超出不计，故均为下限；数据保留 90 天。')}`)}
+        '口径：按 UTC 日零填充分；计数来自页面 beacon，单槽位每日上限 5,000、全站每日预算 10,000（超出不计，故均为下限）；全量保留不清理（每日约 16 行），便于事后重建报价依据。')}`)}
     ${mcpPanel}
     ${factsPanel}
     ${adminPanel('积压每日完成量', adminTable(['日期', '完成数'], doneRows))}

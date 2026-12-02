@@ -25,10 +25,11 @@ const catalog = read('packages/i18n/src/index.ts');
 const fetchdata = read('apps/web/scripts/fetch-data.mjs');
 
 /** Run the component's inline script against a controllable browser stub. */
-function runBeacon({ storageThrows = false, alreadySeen = false } = {}) {
+function runBeacon({ storageThrows = false, alreadySeen = false, beaconRefuses = false } = {}) {
   const script = beacon.match(/<script is:inline>\s*([\s\S]*?)<\/script>/)?.[1];
   assert.ok(script, 'the beacon keeps its inline script');
-  const sent = [];
+  const beacons = [];
+  const fetches = [];
   const store = new Map();
   if (alreadySeen) store.set('afr-pv:category:news:2026-11-25', '1');
   const context = {
@@ -45,8 +46,19 @@ function runBeacon({ storageThrows = false, alreadySeen = false } = {}) {
         store.set(k, v);
       },
     },
-    navigator: { sendBeacon: (url) => sent.push(url) },
-    fetch: (url) => sent.push(url),
+    navigator: {
+      // A real sendBeacon answers a boolean; `false` means the queue refused.
+      sendBeacon: (url) => {
+        beacons.push(url);
+        return !beaconRefuses;
+      },
+    },
+    // Thenable that resolves synchronously, so `mark()` is observable without
+    // waiting on a microtask queue the VM does not share with the test.
+    fetch: (url) => {
+      fetches.push(url);
+      return { then(onOk) { if (onOk) onOk(); return this; } };
+    },
     Date: class extends Date {
       constructor() {
         super('2026-11-25T04:05:06.000Z');
@@ -59,25 +71,34 @@ function runBeacon({ storageThrows = false, alreadySeen = false } = {}) {
     console,
   };
   runInNewContext(script, context);
-  return { sent, store };
+  return { beacons, fetches, store };
 }
 
 test('the beacon counts every view and only a first-visit-per-day as a visitor', () => {
   const first = runBeacon();
-  assert.deepEqual(first.sent, [
+  assert.deepEqual(first.beacons, [
     '/api/v1/pv/page?page=category&key=news&fresh=1',
   ], 'first visit of the day: view + visitor');
-  assert.equal(first.store.get('afr-pv:category:news:2026-11-25'), '1', 'the day is deduplicated client-side');
+  assert.deepEqual(first.fetches, [], 'sendBeacon succeeded, no fallback');
+  assert.equal(first.store.get('afr-pv:category:news:2026-11-25'), '1', 'the day is marked once queued');
 
   const again = runBeacon({ alreadySeen: true });
-  assert.deepEqual(again.sent, [
+  assert.deepEqual(again.beacons, [
     '/api/v1/pv/page?page=category&key=news&fresh=0',
   ], 'same day: the view still counts, the visitor does not');
 });
 
+test('a refused or failed ping falls back to fetch and only then marks the day', () => {
+  const refused = runBeacon({ beaconRefuses: true });
+  assert.deepEqual(refused.beacons, ['/api/v1/pv/page?page=category&key=news&fresh=1']);
+  assert.deepEqual(refused.fetches, refused.beacons, 'the keepalive POST carries the same URL');
+  assert.equal(refused.store.get('afr-pv:category:news:2026-11-25'), '1',
+    'the day is marked after the fallback was accepted');
+});
+
 test('a storage failure still pings, counting every view as a fresh visitor', () => {
   const blocked = runBeacon({ storageThrows: true });
-  assert.deepEqual(blocked.sent, ['/api/v1/pv/page?page=category&key=news&fresh=1']);
+  assert.deepEqual(blocked.beacons, ['/api/v1/pv/page?page=category&key=news&fresh=1']);
 });
 
 test('the component must never declare a `slot` prop (Astro would drop it)', () => {

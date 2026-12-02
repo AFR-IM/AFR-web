@@ -288,6 +288,14 @@ export const PV_DAILY_WRITE_CAP = 20_000; // leave headroom for scans + sync ins
 // while the number of slots is bounded by the categories whitelist — a
 // capped view matches no row and therefore costs zero D1 writes.
 export const PAGE_STATS_DAILY_CAP = 5_000;
+/** Global write budget: every slot of one UTC day combined.
+ * The per-slot cap alone would still allow `cap × slots` row writes in a day
+ * (16 slots today → 80,000), which is most of the free tier's 100k/day D1
+ * write quota and is reachable without breaking any per-IP limit. This ceiling
+ * is what actually protects scans, sync and the detail-page counter; it is
+ * checked with one cheap SUM over ≤16 rows before every write, so it costs a
+ * read, never an extra write. Real traffic is a few hundred page views a day. */
+export const PAGE_STATS_DAILY_BUDGET = 10_000;
 /** The only values `page` may take; anything else is never written. */
 export const PAGE_STATS_PAGES = ['home', 'category', 'search'] as const;
 /** Category slugs are `[a-z0-9-]`, ≤63 chars — the first gate before the
@@ -512,6 +520,25 @@ const pageStatsLimiter = new RateLimiter(
   PAGE_STATS_RATE_WINDOW_MS,
   'page-stats',
 );
+
+/** The platform counters reported by GET /api/v1/stats. */
+export interface PlatformStats {
+  scans: number;
+  evidence: number;
+  submissions: number;
+  badge_hosts_7d: number;
+}
+
+/** How long the platform aggregate is served from memory. It only changes
+ * when a scan or a sync lands, while counting it costs one D1 row read per
+ * evidence row (~214k today) — see the call site for the budget arithmetic. */
+const PLATFORM_STATS_TTL_MS = 60_000;
+let platformStatsCache: { at: number; value: PlatformStats } | null = null;
+
+/** Drop the platform counter cache (tests, and a manual refresh). */
+export function clearPlatformStatsCache(): void {
+  platformStatsCache = null;
+}
 
 /** The three on-demand scan request tiers */
 export interface ScanRateLimits {
@@ -1660,29 +1687,47 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     // `since` is the first UTC day page_stats holds — page-level beacons start
     // when the table ships, so it dates the browse series, not the detail PV.
     let browse: { browse_views: number; browse_visits: number; since: string | null } | undefined;
-    let platform: { scans: number; evidence: number; submissions: number; badge_hosts_7d: number } | undefined;
     try {
-      [browse, platform] = await Promise.all([
-        db
-          .prepare(
-            'SELECT COALESCE(SUM(views), 0) AS browse_views, COALESCE(SUM(visitors), 0) AS browse_visits, MIN(day) AS since FROM page_stats',
-          )
-          .get<{ browse_views: number; browse_visits: number; since: string | null }>(),
-        db
-          .prepare(
-            `SELECT (SELECT COUNT(*) FROM scans) AS scans,
-                    (SELECT COUNT(*) FROM evidence) AS evidence,
-                    (SELECT COUNT(*) FROM submissions) AS submissions,
-                    (SELECT COUNT(DISTINCT host) FROM badge_referrers WHERE day >= ?) AS badge_hosts_7d`,
-          )
-          .get<{ scans: number; evidence: number; submissions: number; badge_hosts_7d: number }>(
-            new Date(Date.now() - 6 * DAY_MS).toISOString().slice(0, 10),
-          ),
-      ]);
+      browse = await db
+        .prepare(
+          'SELECT COALESCE(SUM(views), 0) AS browse_views, COALESCE(SUM(visitors), 0) AS browse_visits, MIN(day) AS since FROM page_stats',
+        )
+        .get<{ browse_views: number; browse_visits: number; since: string | null }>();
     } catch (err) {
+      // One group failing must not zero the other: `traffic` degrades to an
+      // empty series while the platform counters still report real numbers.
       console.warn(
-        `stats: traffic/platform unavailable (${err instanceof Error ? err.message : String(err)})`,
+        `stats: traffic unavailable (${err instanceof Error ? err.message : String(err)})`,
       );
+    }
+    // The platform aggregate is memoised for PLATFORM_STATS_TTL_MS: counting
+    // ~214k evidence rows costs that many D1 row reads, and at the free tier's
+    // 5M reads/day an uncached COUNT on every origin hit would dominate the
+    // budget (the response is also edge-cached for 60s where the platform
+    // honours it — this is the layer that holds even when that cache misses).
+    let platform: PlatformStats | undefined;
+    const nowMs = Date.now();
+    if (platformStatsCache && nowMs - platformStatsCache.at < PLATFORM_STATS_TTL_MS) {
+      platform = platformStatsCache.value;
+    } else {
+      try {
+        platform =
+          (await db
+            .prepare(
+              `SELECT (SELECT COUNT(*) FROM scans) AS scans,
+                      (SELECT COUNT(*) FROM evidence) AS evidence,
+                      (SELECT COUNT(*) FROM submissions) AS submissions,
+                      (SELECT COUNT(DISTINCT host) FROM badge_referrers WHERE day >= ?) AS badge_hosts_7d`,
+            )
+            .get<PlatformStats>(
+              new Date(nowMs - 6 * DAY_MS).toISOString().slice(0, 10),
+            )) ?? undefined;
+        if (platform) platformStatsCache = { at: nowMs, value: platform };
+      } catch (err) {
+        console.warn(
+          `stats: platform unavailable (${err instanceof Error ? err.message : String(err)})`,
+        );
+      }
     }
 
     // Grade distribution covers the five real grades only; Pending is reported
@@ -4180,7 +4225,9 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
   //      (pattern first, then a categories lookup) — a client can only ever
   //      write rows for slots that exist, which is what bounds the table;
   //   2. `fresh=1` is decided by the browser's own localStorage dedup and only
-  //      moves `visitors`; `views` counts every load (the raw impression basis);
+  //      moves `visitors`; `views` counts every load of the slot's page — a
+  //      page-level inventory signal, NOT a visibility-verified ad impression
+  //      (the ads system counts its own impressions via /api/v1/ads/event);
   //   3. PAGE_STATS_SQL refuses to write past the per-slot daily cap, so a
   //      flood costs zero rows once capped;
   //   4. a per-IP memory limiter blunts a single noisy client without spending
@@ -4204,7 +4251,16 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
               && !!(await db.prepare('SELECT slug FROM categories WHERE slug = ?').get<{ slug: string }>(requested)));
           if (known) {
             const day = new Date().toISOString().slice(0, 10);
-            await db.prepare(PAGE_STATS_SQL).run(day, page, requested, fresh, PAGE_STATS_DAILY_CAP);
+            // Global daily budget first: the per-slot cap alone still allows
+            // `cap × slots` writes per day, which is most of the shared D1
+            // write quota. One SUM over the day's ≤16 rows decides — a read,
+            // never an extra write — and a refused beacon still answers 204.
+            const used = await db
+              .prepare('SELECT COALESCE(SUM(views), 0) AS views FROM page_stats WHERE day = ?')
+              .get<{ views: number }>(day);
+            if ((used?.views ?? 0) < PAGE_STATS_DAILY_BUDGET) {
+              await db.prepare(PAGE_STATS_SQL).run(day, page, requested, fresh, PAGE_STATS_DAILY_CAP);
+            }
           }
         }
       }
@@ -4351,17 +4407,14 @@ export default {
           const referrers = await db
             .prepare('DELETE FROM badge_referrers WHERE day < ?')
             .run(new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString().slice(0, 10));
-          // Page-level traffic (home/category/search): the board reads 14 days
-          // and advertisers quote on a quarter — 90 days is the retention, so
-          // the (day, page, key) rows cannot accumulate forever.
-          const pageStats = await db
-            .prepare('DELETE FROM page_stats WHERE day < ?')
-            .run(new Date(Date.now() - 90 * 24 * 3600 * 1000).toISOString().slice(0, 10));
-          if (recoveries.changes > 0 || referrers.changes > 0 || pageStats.changes > 0) {
+          // page_stats is deliberately NOT pruned: it is bounded by the page
+          // whitelist (~16 slots × 1 row/day ≈ 6k rows/year) and the full
+          // history is what an ad quote is reconstructed from. Pruning it would
+          // also make the homepage's lifetime visits figure shrink one day.
+          if (recoveries.changes > 0 || referrers.changes > 0) {
             console.log(
               `housekeeping: ${recoveries.changes} expired recoveries, ` +
-                `${referrers.changes} old badge referrer rows, ` +
-                `${pageStats.changes} old page_stats rows`,
+                `${referrers.changes} old badge referrer rows`,
             );
           }
         } catch (error) {

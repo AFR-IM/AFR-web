@@ -4,13 +4,18 @@
 // slot identity, then pings POST /api/v1/pv/page once per page load.
 //
 // Two numbers come out of one ping, and the split is decided HERE:
-//   * `views`   — counted on every load (the raw impression an ad quote uses);
+//   * `views`   — counted on every load of this slot's page: the page-level
+//                 inventory signal a placement quote is sized from. It is NOT
+//                 a visibility-verified ad impression — the ads system counts
+//                 those itself, per placement, via POST /api/v1/ads/event;
 //   * `visitors`— counted only when this browser had not been seen on this
 //                 slot today (localStorage `afr-pv:{page}:{key}:{day}`), which
 //                 is what makes visitors a deduplicated "people" number.
+// The day is marked only once the ping is actually queued: a failed send must
+// retry as fresh on the next load instead of silently losing a visitor.
 // Storage failures (private mode, quota) degrade to `fresh=1` every time —
-// the server-side per-slot daily cap bounds the damage. The endpoint is
-// best-effort: it always answers 204 and never throws into the page.
+// the server-side per-slot cap and global daily budget bound the damage. The
+// endpoint is best-effort: it always answers 204 and never throws into the page.
 //
 // This is display telemetry only. Page views never feed a score or a rank.
 interface Props {
@@ -32,18 +37,41 @@ const { page, slug = '' } = Astro.props;
     var key = el.getAttribute('data-key') || '';
     var day = new Date().toISOString().slice(0, 10); // UTC — matches `day`
     var storeKey = 'afr-pv:' + page + ':' + key + ':' + day;
-    var fresh = 1;
+    var seen = false;
     try {
-      if (localStorage.getItem(storeKey)) fresh = 0;
-      else localStorage.setItem(storeKey, '1');
+      seen = !!localStorage.getItem(storeKey);
     } catch (err) {
-      /* storage unavailable → every view counts as fresh (capped server-side) */
+      /* storage unavailable → count every view as fresh (bounded server-side) */
     }
+    var fresh = seen ? 0 : 1;
+    var mark = function () {
+      try {
+        localStorage.setItem(storeKey, '1');
+      } catch (err) {
+        /* still unmarked: the next load simply counts as fresh again */
+      }
+    };
     var url =
       '/api/v1/pv/page?page=' + encodeURIComponent(page) +
       '&key=' + encodeURIComponent(key) +
       '&fresh=' + fresh;
-    if (navigator.sendBeacon) navigator.sendBeacon(url);
-    else fetch(url, { method: 'POST', keepalive: true }).catch(function () {});
+    var queued = false;
+    try {
+      queued = navigator.sendBeacon ? navigator.sendBeacon(url) !== false : false;
+    } catch (err) {
+      queued = false;
+    }
+    if (queued) {
+      if (fresh) mark();
+    } else {
+      // sendBeacon refused (queue full, no support) or threw: fall back to a
+      // keepalive POST, and only mark the day once that request is accepted.
+      fetch(url, { method: 'POST', keepalive: true }).then(
+        function () {
+          if (fresh) mark();
+        },
+        function () {},
+      );
+    }
   })();
 </script>

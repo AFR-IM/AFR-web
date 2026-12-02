@@ -5069,7 +5069,7 @@
           },
           "traffic": {
             "type": "object",
-            "description": "Page-visit counters. detail_* are detail-page visits; browse_* cover the home, category and search pages that carry placements — browse_views counts every page load (the ad-impression basis), browse_visits counts browsers once per UTC day. Traffic is display telemetry only: it never feeds a score or a rank.",
+            "description": "Page-visit counters. detail_* are detail-page visits; browse_* cover the home, category and search pages that carry placements — browse_views counts every load of the slot's page (a page-level inventory signal, NOT a visibility-verified ad impression: the ads system counts those itself via /api/v1/ads/event), browse_visits counts browsers once per UTC day. Writes are bounded by a per-slot daily cap and a global daily budget, so both figures are lower bounds. Traffic is display telemetry only: it never feeds a score or a rank.",
             "properties": {
               "detail_visits": {
                 "type": "integer"

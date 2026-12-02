@@ -13,11 +13,22 @@ export interface CounterStore {
 /** In-memory fallback (per-isolate only — degraded but serviceable when KV is unavailable) */
 export function memoryStore(now: () => number = Date.now): CounterStore {
   const buckets = new Map<string, { count: number; expiresAt: number }>();
+  /** Above this many keys the next write drops the already-expired ones. Keys
+   * are `<scope>:<caller>:<minute-bucket>`, so a long-lived isolate would
+   * otherwise keep one dead key per bucket forever — the page beacon creates a
+   * new bucket every minute for every caller it sees. Evicting an expired entry
+   * is behaviour-preserving: `incr`/`peek` already treat it as absent. */
+  const SWEEP_AT_KEYS = 500;
+  const sweepExpired = (t: number): void => {
+    if (buckets.size <= SWEEP_AT_KEYS) return;
+    for (const [key, entry] of buckets) if (entry.expiresAt <= t) buckets.delete(key);
+  };
   return {
     async incr(key: string, windowMs: number): Promise<number> {
       const t = now();
       const entry = buckets.get(key);
       if (!entry || entry.expiresAt <= t) {
+        sweepExpired(t);
         buckets.set(key, { count: 1, expiresAt: t + windowMs });
         return 1;
       }

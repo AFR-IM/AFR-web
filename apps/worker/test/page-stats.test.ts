@@ -16,7 +16,9 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import {
+  clearPlatformStatsCache,
   createApp,
+  PAGE_STATS_DAILY_BUDGET,
   PAGE_STATS_DAILY_CAP,
   PAGE_STATS_RATE_LIMIT,
 } from '../src/index.ts';
@@ -186,6 +188,37 @@ describe('POST /api/v1/pv/page', () => {
       'yesterday at cap must not freeze today — the day is part of the primary key');
   });
 
+  it('refuses every slot once the global daily budget is spent', async () => {
+    const { app, raw } = freshApp();
+    // Spread the budget over four slots, each well under its own per-slot cap:
+    // only the GLOBAL guard can be what stops the write here.
+    const perSlot = Math.ceil(PAGE_STATS_DAILY_BUDGET / 4);
+    assert.ok(perSlot < PAGE_STATS_DAILY_CAP, 'the fixture stays under the per-slot cap');
+    for (const [page, key] of [
+      ['home', ''],
+      ['search', ''],
+      ['category', 'news'],
+      ['category', 'dev-tools'],
+    ]) {
+      raw
+        .prepare('INSERT INTO page_stats (day, page, key, views, visitors) VALUES (?, ?, ?, ?, ?)')
+        .run(today(), page, key, perSlot, 0);
+    }
+
+    const refused = await beacon(app, 'page=home&fresh=1');
+    assert.equal(refused.status, 204, 'a refused beacon still answers 204');
+    assert.equal(
+      readSlot(raw, 'home', '')!.views,
+      perSlot,
+      'the global budget stops the write — no row is touched',
+    );
+    assert.equal(
+      rowCount(raw),
+      4,
+      'no new slot row appears either',
+    );
+  });
+
   it('blunts one loud client with the per-IP limiter, still answering 204', async () => {
     const { app, raw } = freshApp();
     const ip = '172.16.0.99';
@@ -204,6 +237,7 @@ describe('POST /api/v1/pv/page', () => {
 
 describe('GET /api/v1/stats — traffic and platform fields', () => {
   it('adds traffic and platform without changing the published fields', async () => {
+    clearPlatformStatsCache();
     const { db, raw } = openSeededDb();
     raw
       .prepare("INSERT INTO page_views (domain, views, today_views, counted_on) VALUES ('example.com', 12, 3, '2026-11-18')")
@@ -244,6 +278,7 @@ describe('GET /api/v1/stats — traffic and platform fields', () => {
   });
 
   it('reports zeros and a null since before any page beacon has run', async () => {
+    clearPlatformStatsCache();
     const { db } = openSeededDb();
     const res = await createApp({ db }).request('/api/v1/stats');
     const body = await res.json();
@@ -255,6 +290,27 @@ describe('GET /api/v1/stats — traffic and platform fields', () => {
       since: null,
     });
     assert.deepEqual(body.platform, { scans: 2, evidence: 2, badge_hosts_7d: 0, submissions: 0 });
+  });
+
+  it('serves the platform aggregate from memory for the TTL (one COUNT, not one per request)', async () => {
+    clearPlatformStatsCache();
+    const first = openSeededDb();
+    const a = await (await createApp({ db: first.db }).request('/api/v1/stats')).json();
+    assert.equal(a.platform.evidence, 2);
+
+    // A different database with one more evidence row: within the TTL the
+    // memoised aggregate is served, so the new row is NOT counted yet. This is
+    // the trade-off that keeps a ~214k-row COUNT off every origin hit.
+    const second = openSeededDb();
+    second.raw
+      .prepare('INSERT INTO evidence (scan_id, check_id, status, points, max_points, evidence_type, evidence_ref) VALUES (1, ?, ?, 1, 1, ?, ?)')
+      .run('l1.test', 'pass', 'http-head', '/');
+    const b = await (await createApp({ db: second.db }).request('/api/v1/stats')).json();
+    assert.equal(b.platform.evidence, 2, 'within the TTL the cache answers');
+
+    clearPlatformStatsCache();
+    const c = await (await createApp({ db: second.db }).request('/api/v1/stats')).json();
+    assert.equal(c.platform.evidence, 3, 'after the cache is dropped the fresh count is read');
   });
 });
 
@@ -288,6 +344,7 @@ describe('/admin/monitor — page traffic block', () => {
       { page: 'home', key: '', views: 50, visitors: 38 },
       { page: 'category', key: 'news', views: 7, visitors: 5 },
     ]);
+    assert.equal(page.slotCount, 2, 'the distinct slot count is measured, not taken from the top-20 page');
     assert.equal(page.days.length, 14, 'the window is zero-filled, never gapped');
     assert.equal(page.days[0]!.day, '2026-11-25', 'newest first');
     assert.deepEqual(page.days[0], { day: '2026-11-25', views: 17, visitors: 13 });
@@ -297,6 +354,7 @@ describe('/admin/monitor — page traffic block', () => {
 
     const html = String(renderMonitorBoard(board));
     assert.ok(html.includes('页面与广告位流量'), 'the block is on the board');
-    assert.ok(html.includes('PAGE_STATS_DAILY_CAP'), 'the cap口径 is documented');
+    assert.ok(html.includes('全站每日预算'), 'the write-budget口径 is documented');
+    assert.ok(html.includes('ad_event_days'), 'page loads are told apart from real ad impressions');
   });
 });
