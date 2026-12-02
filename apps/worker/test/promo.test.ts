@@ -12,10 +12,12 @@ import {
   readPromoOrder,
 } from '../src/promo.ts';
 import { syncBoardLedgers } from '../src/torch.ts';
+import { readCommercialBoard, renderCommercialBoard } from '../src/admin-commercial.ts';
 import { hashToken } from '../src/email.ts';
 import { openSeededDb } from './helpers.ts';
 
 const migration = readFileSync(new URL('../migrations/paid-boards.sql', import.meta.url), 'utf8');
+const pauseMigration = readFileSync(new URL('../migrations/admin-promo-pause.sql', import.meta.url), 'utf8');
 const now = new Date('2026-11-26T12:00:00.000Z');
 const WALLET = '0x3333333333333333333333333333333333333333';
 const env = { PAID_SALES_OPEN: 'true', AIPAY_API_KEY: 'main-key', AIPAY_PROMO_API_KEY: 'promo-key' };
@@ -33,6 +35,8 @@ async function fixture(options: { wallet?: string | null; recipient?: string } =
   const { raw, db } = openSeededDb();
   raw.exec(migration);
   raw.exec(migration); // additive and safe to re-apply
+  raw.exec(pauseMigration);
+  raw.exec(pauseMigration); // additive and safe to re-apply
   const wallet = options.wallet === null ? null : (options.wallet ?? WALLET);
   const recipient = options.recipient ?? wallet ?? WALLET;
   if (wallet !== null) {
@@ -250,4 +254,187 @@ it('closes expired terms on the daily sweep', async () => {
   assert.equal(expired, 1);
   assert.equal(raw.prepare('SELECT status FROM detail_promos').get<{ status: string }>()?.status, 'expired');
   assert.equal(await expirePromos(db, now), 0);
+});
+
+// ---------------------------------------------------------------------------
+// Pause / resume (coverage audit P2-21)
+// ---------------------------------------------------------------------------
+
+it('ships the pause/resume migration inside schema.sql (parity)', () => {
+  const schema = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
+  assert.ok(schema.includes(pauseMigration), 'fresh schema must contain migrations/admin-promo-pause.sql');
+});
+
+/** Approve a paid promo and return its row id. */
+async function approvedFixture() {
+  const f = await fixture();
+  const order = await f.buy();
+  f.settle(order.orderId, 'confirmed');
+  await syncBoardLedgers(f.db, 'webhook', now);
+  const id = orderId(f.raw, order.orderId);
+  const decided = await moderatePromo(f.db, {
+    requestId: crypto.randomUUID(), subject: 'local:ops', id, decision: 'approve', note: 'ok', now,
+  });
+  assert.equal(decided.result, 'applied');
+  return { ...f, id, order };
+}
+
+it('pauses and resumes a live promo: state machine, audit, claim and public read', async () => {
+  const { raw, db, id, order, create } = await approvedFixture();
+  assert.ok(await readActivePromo(db, 'example.com', now));
+
+  // The typed confirmation is checked before the request id is claimed.
+  const wrongConfirm = await moderatePromo(db, {
+    requestId: crypto.randomUUID(), subject: 'local:ops', id, decision: 'pause', confirm: 'other.test', now,
+  });
+  assert.equal(wrongConfirm.result, 'conflict');
+  assert.equal(
+    raw.prepare('SELECT count(*) AS n FROM admin_requests').get<{ n: number }>()?.n, 1,
+    'a mistyped confirmation burns no request id',
+  );
+
+  const pauseId = crypto.randomUUID();
+  const paused = await moderatePromo(db, {
+    requestId: pauseId, subject: 'local:ops', id, decision: 'pause', confirm: 'example.com', note: 'hold', now,
+  });
+  assert.equal(paused.result, 'applied');
+  assert.equal(
+    raw.prepare('SELECT status FROM detail_promos WHERE id = ?').get<{ status: string }>(id)?.status, 'paused',
+  );
+  // Public read: the card is gone the moment the row leaves `active`.
+  assert.equal(await readActivePromo(db, 'example.com', now), null);
+  // Audit + claim in the same transaction.
+  const audit = raw
+    .prepare('SELECT action, target, after_json FROM admin_audit WHERE request_id = ?')
+    .get<{ action: string; target: string; after_json: string }>(pauseId);
+  assert.equal(audit?.action, 'promo.pause');
+  assert.equal(audit?.target, `promo:${id}`);
+  assert.match(audit?.after_json ?? '', /"status":"paused"/);
+  const claim = raw
+    .prepare('SELECT action FROM admin_requests WHERE request_id = ?')
+    .get<{ action: string }>(pauseId);
+  assert.equal(claim?.action, 'promo.pause');
+  // Replay: same request id, nothing changes.
+  const replayed = await moderatePromo(db, {
+    requestId: pauseId, subject: 'local:ops', id, decision: 'pause', confirm: 'example.com', now,
+  });
+  assert.equal(replayed.result, 'replayed');
+
+  // A paused promo refuses a new order for the same domain (fail-closed).
+  const blocked = await create({ requestId: crypto.randomUUID() });
+  assert.deepEqual(blocked, { ok: false, status: 409, error: 'order_pending' });
+  // The owner still sees the order, now labelled paused.
+  const ownerView = await readPromoOrder(db, order.orderId, token);
+  assert.ok(ownerView.ok);
+  assert.equal(ownerView.order.status, 'paused');
+
+  // Resume needs the confirmation too, then everything is back.
+  const noConfirm = await moderatePromo(db, {
+    requestId: crypto.randomUUID(), subject: 'local:ops', id, decision: 'resume', now,
+  });
+  assert.equal(noConfirm.result, 'conflict');
+  const resumeId = crypto.randomUUID();
+  const resumed = await moderatePromo(db, {
+    requestId: resumeId, subject: 'local:ops', id, decision: 'resume', confirm: 'EXAMPLE.com', now,
+  });
+  assert.equal(resumed.result, 'applied');
+  assert.equal(
+    raw.prepare('SELECT status FROM detail_promos WHERE id = ?').get<{ status: string }>(id)?.status, 'active',
+  );
+  assert.equal(
+    raw.prepare('SELECT action FROM admin_requests WHERE request_id = ?').get<{ action: string }>(resumeId)?.action,
+    'promo.resume',
+  );
+  assert.ok(await readActivePromo(db, 'example.com', now));
+  // The term never moved: pausing is not an extension.
+  const ends = raw.prepare('SELECT ends_at FROM detail_promos WHERE id = ?').get<{ ends_at: string }>(id);
+  assert.equal(ends?.ends_at, '2026-12-26T12:00:00.000Z');
+});
+
+it('refuses illegal promo transitions and an unclaimed write', async () => {
+  const { raw, db, id } = await approvedFixture();
+
+  // Resuming a row that is still active conflicts: only paused → active moves.
+  const resume = await moderatePromo(db, {
+    requestId: crypto.randomUUID(), subject: 'local:ops', id, decision: 'resume', confirm: 'example.com', now,
+  });
+  assert.equal(resume.result, 'conflict');
+  // Pausing works once, then conflicts: the second read no longer matches.
+  const first = await moderatePromo(db, {
+    requestId: crypto.randomUUID(), subject: 'local:ops', id, decision: 'pause', confirm: 'example.com', now,
+  });
+  assert.equal(first.result, 'applied');
+  const twice = await moderatePromo(db, {
+    requestId: crypto.randomUUID(), subject: 'local:ops', id, decision: 'pause', confirm: 'example.com', now,
+  });
+  assert.equal(twice.result, 'conflict');
+
+  // Unknown decisions are rejected before anything is written.
+  const bogus = await moderatePromo(db, {
+    requestId: crypto.randomUUID(), subject: 'local:ops', id, decision: 'delete', now,
+  });
+  assert.equal(bogus.result, 'conflict');
+
+  // The view itself refuses a write without the admin_requests claim.
+  assert.throws(
+    () => raw.prepare(
+      `INSERT INTO admin_promo_pause (request_id, subject, promo_id, note, now)
+       VALUES (?, ?, ?, '', ?)`,
+    ).run(crypto.randomUUID(), 'local:ops', id, now.toISOString()),
+    /promo_admin_request_required/,
+  );
+
+  // A promo that never got approved cannot be paused (paid → active only).
+  const fresh = await fixture();
+  const order = await fresh.buy();
+  fresh.settle(order.orderId, 'confirmed');
+  await syncBoardLedgers(fresh.db, 'webhook', now);
+  const paidId = orderId(fresh.raw, order.orderId);
+  const early = await moderatePromo(fresh.db, {
+    requestId: crypto.randomUUID(), subject: 'local:ops', id: paidId, decision: 'pause',
+    confirm: 'example.com', now,
+  });
+  assert.equal(early.result, 'conflict');
+  assert.equal(
+    fresh.raw.prepare('SELECT status FROM detail_promos WHERE id = ?').get<{ status: string }>(paidId)?.status,
+    'paid',
+  );
+  // …and no audit row was written for a refused transition.
+  assert.equal(
+    fresh.raw.prepare('SELECT count(*) AS n FROM admin_audit WHERE action = ?').get<{ n: number }>('promo.pause')?.n,
+    0,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// The console controls (coverage audit P2-21, C domain)
+// ---------------------------------------------------------------------------
+
+it('offers pause on a live promo and resume on a paused one, both with a typed domain confirmation', async () => {
+  const { db, raw, id } = await approvedFixture();
+  const live = await readCommercialBoard(db);
+  const liveHtml = renderCommercialBoard(live).toString();
+  const liveRow = liveHtml.slice(liveHtml.indexOf(`#${id} example.com`));
+  assert.match(liveRow, /name="decision" value="pause"/);
+  assert.match(liveRow, /暂停推广/);
+  assert.match(liveRow, /输入 example\.com 确认/, 'the operator types the promoting domain');
+  assert.match(liveRow, /name="confirm"/);
+  // No approve/reject form on a row that is already approved.
+  assert.doesNotMatch(liveRow.slice(0, liveRow.indexOf('</tr>')), /value="approve"/);
+
+  await moderatePromo(db, {
+    requestId: crypto.randomUUID(), subject: 'local:ops', id, decision: 'pause', confirm: 'example.com', now,
+  });
+  const paused = await renderCommercialBoard(await readCommercialBoard(db)).toString();
+  const pausedRow = paused.slice(paused.indexOf(`#${id} example.com`));
+  assert.match(pausedRow, /name="decision" value="resume"/);
+  assert.match(pausedRow, /恢复推广/);
+  assert.match(pausedRow, /name="confirm"/);
+  assert.doesNotMatch(pausedRow.slice(0, pausedRow.indexOf('</tr>')), /value="pause"/);
+  // The Chinese state label is on the page too.
+  assert.match(pausedRow, /已暂停/);
+  assert.equal(
+    raw.prepare('SELECT count(*) AS n FROM admin_audit WHERE action LIKE ?').get<{ n: number }>('promo.%')?.n, 2,
+    'one approve row and one pause row, nothing else',
+  );
 });

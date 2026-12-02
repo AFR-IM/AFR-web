@@ -11,6 +11,7 @@
 import { html } from 'hono/html';
 import type { HtmlEscapedString } from 'hono/utils/html';
 import { adminNav, adminPanel, adminTable } from './admin-ui.ts';
+import { ADMIN_EXPORT_CAP } from './admin-paging.ts';
 import type { Db, SqlParam } from './db.ts';
 
 /** hono's `h` is typed as possibly async; this module never nests async
@@ -215,6 +216,46 @@ export async function readAdminAuditPage(db: Db, query: AdminAuditQuery = {}): P
   };
 }
 
+/** The CSV columns of the audit trail — the page's columns, in page order. */
+export const AUDIT_CSV_HEADERS = ['编号', '时间', '操作人', '动作', '对象', '请求号', '变更前', '变更后'];
+
+/**
+ * The whole filtered trail for a CSV export (coverage audit P2-24): a pure
+ * read, no audit row, no request-id claim, bounded by `cap`. The operator is
+ * masked with the same helper the page uses, so an export never widens what
+ * the HTML already shows.
+ */
+export async function readAdminAuditExport(
+  db: Db,
+  query: AdminAuditQuery = {},
+  cap = ADMIN_EXPORT_CAP,
+): Promise<AdminAuditEntryView[]> {
+  const where = whereClause(query);
+  const rows = await db
+    .prepare(`SELECT id, request_id, action, subject, target, before_json, after_json, created_at
+              FROM admin_audit ${where.sql} ORDER BY id DESC LIMIT ?`)
+    .all<AdminAuditRow>(...where.params, cap);
+  return rows.map(({ before_json, after_json, ...row }) => ({
+    ...row,
+    before: before_json === null ? null : JSON.parse(before_json),
+    after: after_json === null ? null : JSON.parse(after_json),
+  }));
+}
+
+/** One audit row as CSV cells, masked exactly like the table. */
+export function auditCsvRow(entry: AdminAuditEntryView): unknown[] {
+  return [
+    entry.id,
+    entry.created_at,
+    operatorLabel(entry.subject),
+    entry.action,
+    entry.target,
+    entry.request_id,
+    JSON.stringify(entry.before ?? null),
+    JSON.stringify(entry.after ?? null),
+  ];
+}
+
 /**
  * The operator as the console shows it. The audit keeps the full subject; the
  * page shows an opaque id, so the console never prints a login address.
@@ -285,6 +326,11 @@ export function renderAuditPage(board: AdminAuditPage): HtmlEscapedString {
     const query = params.toString();
     return query ? `/admin/audit?${query}` : '/admin/audit';
   };
+  const csvParams = new URLSearchParams();
+  if (board.action) csvParams.set('action', board.action);
+  if (board.actor) csvParams.set('actor', board.actor);
+  csvParams.set('format', 'csv');
+  const csvLink = h`<p class="muted"><a href="/admin/audit?${csvParams.toString()}">导出筛选结果 CSV（最多 5000 行，操作人掩码与本页一致）</a></p>`;
   const filterForm = h`<form method="get" action="/admin/audit">
     <label>动作 <input name="action" value="${board.action}" maxlength="64" placeholder="settings.update"></label>
     <label>操作人 <input name="actor" value="${board.actor}" maxlength="128" placeholder="local:o***"></label>
@@ -299,7 +345,7 @@ export function renderAuditPage(board: AdminAuditPage): HtmlEscapedString {
     ${hasPrev && hasNext ? ' · ' : ''}${hasNext ? h`<a href="${link(board.page + 1)}">下一页</a>` : ''}</p>` : ''}`;
   return h`${adminNav('/admin/audit')}
     ${adminPanel('筛选', filterForm)}
-    ${adminPanel('审计流水（append-only）', h`${pager}
+    ${adminPanel('审计流水（append-only）', h`${csvLink}${pager}
       ${renderAuditTable(board.entries,
         `共享审计轨迹 · 每页 ${board.pageSize} 条 · 只读，不可修改、不可删除。`,
         { showRequestId: true, expandJson: true })}

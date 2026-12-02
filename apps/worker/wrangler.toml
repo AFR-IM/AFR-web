@@ -39,6 +39,13 @@ database_id = "9c00a786-d95a-462d-9727-6654c2c38135"
 binding = "KV"
 id = "ef9bd080547240b3a2cf7b274c35b745"
 
+# Public data-plane snapshot (coverage audit P2-16): the monitor board fetches
+# this URL with a User-Agent and caches it for five minutes. It is a public
+# static asset written by apps/web/scripts/build-facts.mjs during the site
+# build — no secret, no auth. Leaving it unset makes the board show 不可用.
+[vars]
+BUILD_FACTS_URL = "https://afr.im/data/build-facts.json"
+
 # Same-origin API + badges on afr.im (zone active in this account).
 [[routes]]
 pattern = "afr.im/api/*"

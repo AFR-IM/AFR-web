@@ -41,6 +41,15 @@ import {
 } from './api-entitlements.ts';
 import { readSettings, type Beneficiary } from './admin-settings.ts';
 import { readTorchPool, type TorchPool } from './torch.ts';
+import {
+  adminPager,
+  ADMIN_EXPORT_CAP,
+  normalizeParams,
+  pageNumber,
+  readPaged,
+  type PageKey,
+  type PagedSection,
+} from './admin-paging.ts';
 import type { Db, SqlParam } from './db.ts';
 
 /** hono's `h` is typed as possibly async; this module never nests async
@@ -116,6 +125,11 @@ export interface CommercialBoard {
   torchStats: TorchOrderStats;
   pool: TorchPool;
   beneficiaries: Beneficiary[];
+  /** Page state per `<section>_page` key, echoed into the pager links
+   * (coverage audit P2-24). */
+  paged: Record<string, PagedSection>;
+  /** The page parameters this board was read with, echoed into every link. */
+  params: Record<string, string>;
 }
 
 export interface PromoReviewRow {
@@ -164,22 +178,27 @@ export interface TorchOrderStats {
   todayPaid: number;
 }
 
-/** The private board data. Call only after the admin access check passed. */
-export async function readCommercialBoard(db: Db): Promise<CommercialBoard> {
-  const [subscribers, apiTerms, orders, reviewOrders, events, reconcile, apiKeysRaw, audit, promos, donations, torchOrders, torchStatsRaw, pool, settings] = await Promise.all([
+/**
+ * The private board data. Call only after the admin access check passed.
+ *
+ * `params` carries the `<section>_page` values of the request: the orders and
+ * the key table are pages (coverage audit P2-24), the rest keeps its fixed
+ * window. The default reads page 1 of everything.
+ */
+export async function readCommercialBoard(db: Db, params: Record<string, string> = {}): Promise<CommercialBoard> {
+  const [subscribers, apiTerms, orders, reviewOrders, events, reconcile, apiKeysPaged, audit, promos, donations, torchOrders, torchStatsRaw, pool, settings] = await Promise.all([
     listProEntitlements(db, BOARD_LIMIT),
     listApiEntitlements(db, BOARD_LIMIT),
     // Every purpose shares one ledger (pro / api / ad / torch / promo): the
     // board shows the whole account, not just the two products that grant
     // entitlements.
-    db
-      .prepare(
-        `SELECT merchant_order_id, purpose, subject_id, status, amount, asset, chain_key, term_days,
-                created_at, aipay_reference
-         FROM billing_orders
-         ORDER BY id DESC LIMIT ?`,
-      )
-      .all<LedgerOrderRow>(BOARD_LIMIT),
+    readPaged<LedgerOrderRow>(db, {
+      select: `merchant_order_id, purpose, subject_id, status, amount, asset, chain_key, term_days,
+                created_at, aipay_reference`,
+      from: 'billing_orders',
+      orderBy: 'id DESC',
+      page: pageNumber(params, 'orders'),
+    }),
     // `review` blocks the entitlement grants — a stuck order has to be visible.
     db
       .prepare(
@@ -198,12 +217,12 @@ export async function readCommercialBoard(db: Db): Promise<CommercialBoard> {
     db
       .prepare(`SELECT cursor, filter_status, updated_at FROM billing_reconcile_state WHERE id = 1`)
       .get<ReconcileState>(),
-    db
-      .prepare(
-        `SELECT key_hash, domain, tier, created_at, last_used_at, revoked_at
-         FROM api_keys ORDER BY created_at DESC LIMIT ?`,
-      )
-      .all<ApiKeyRow>(BOARD_LIMIT),
+    readPaged<ApiKeyRow>(db, {
+      select: 'key_hash, domain, tier, created_at, last_used_at, revoked_at',
+      from: 'api_keys',
+      orderBy: 'created_at DESC',
+      page: pageNumber(params, 'keys'),
+    }),
     readAdminAudit(db, BOARD_LIMIT),
     // The review queue first (paid, awaiting a decision), then the rest.
     db
@@ -245,12 +264,43 @@ export async function readCommercialBoard(db: Db): Promise<CommercialBoard> {
     readTorchPool(db),
     readSettings(db),
   ]);
-  // Month usage (audit P2-18): one IN query for every bucket, then the live
-  // tier per distinct bucket (domain keys share one bucket across rotations).
-  const buckets = apiKeysRaw.map(row => apiKeyUsageBucket(row.domain, row.key_hash));
+  const apiKeys = await enrichApiKeyRows(db, apiKeysPaged.rows);
+  const meta = (paged: { page: number; pages: number; total: number; pageSize: number }): PagedSection => ({
+    page: paged.page,
+    pages: paged.pages,
+    total: paged.total,
+    pageSize: paged.pageSize,
+  });
+  const PAGED: Record<string, PagedSection> = { orders: meta(orders), keys: meta(apiKeysPaged) };
+  return {
+    subscribers, apiTerms,
+    orders: orders.rows,
+    reviewOrders, events, reconcile: reconcile ?? null, apiKeys,
+    audit, promos, donations,
+    torchOrders,
+    torchStats: {
+      total: Number(torchStatsRaw?.total ?? 0),
+      paid: Number(torchStatsRaw?.paid ?? 0),
+      paidTotal: Number(torchStatsRaw?.paid_total ?? 0),
+      todayPaid: Number(torchStatsRaw?.today_paid ?? 0),
+    },
+    pool, beneficiaries: settings.beneficiaries,
+    paged: PAGED,
+    params: normalizeParams(params, PAGED),
+  };
+}
+
+/**
+ * The month usage of every key row (audit P2-18): one IN query for every
+ * bucket, then the live tier per distinct bucket (domain keys share one
+ * bucket across rotations). The board and the CSV export both call it, so a
+ * column can never mean two different things.
+ */
+export async function enrichApiKeyRows(db: Db, rows: ApiKeyRow[]): Promise<ApiKeyRow[]> {
+  const buckets = rows.map(row => apiKeyUsageBucket(row.domain, row.key_hash));
   const monthUsage = await readApiKeyMonthUsage(db, buckets);
   const monthLimits = new Map<string, number>();
-  for (const row of apiKeysRaw) {
+  for (const row of rows) {
     const bucket = apiKeyUsageBucket(row.domain, row.key_hash);
     if (monthLimits.has(bucket)) continue;
     const tier: ApiKeyTier = await effectiveApiKeyTier(db, {
@@ -263,21 +313,10 @@ export async function readCommercialBoard(db: Db): Promise<CommercialBoard> {
     });
     monthLimits.set(bucket, API_KEY_MONTHLY_QUOTA_LIMITS[tier]);
   }
-  const apiKeys: ApiKeyRow[] = apiKeysRaw.map(row => {
+  return rows.map(row => {
     const bucket = apiKeyUsageBucket(row.domain, row.key_hash);
     return { ...row, month_used: monthUsage.get(bucket) ?? 0, month_limit: monthLimits.get(bucket) ?? 0 };
   });
-  return {
-    subscribers, apiTerms, orders, reviewOrders, events, reconcile: reconcile ?? null, apiKeys,
-    audit, promos, donations,
-    torchOrders,
-    torchStats: {
-      total: Number(torchStatsRaw?.total ?? 0),
-      paid: Number(torchStatsRaw?.paid ?? 0),
-      paidTotal: Number(torchStatsRaw?.paid_total ?? 0),
-      todayPaid: Number(torchStatsRaw?.today_paid ?? 0),
-    },
-    pool, beneficiaries: settings.beneficiaries };
 }
 
 // ---------------------------------------------------------------------------
@@ -516,6 +555,69 @@ export async function revokeApiPlanForDomain(db: Db, input: {
 }
 
 // ---------------------------------------------------------------------------
+// CSV exports (coverage audit P2-24) — pure reads: no audit row, no request id
+// ---------------------------------------------------------------------------
+
+/** The orders columns, in the page's order. */
+export const ORDERS_CSV_HEADERS = [
+  '订单号', '商品', '域名', '状态', '金额', '链', '期限（天）', 'AIPAY 参考', '创建时间',
+];
+
+/** Every ledger order, newest first, bounded by `cap`. */
+export async function readOrdersExport(db: Db, cap = ADMIN_EXPORT_CAP): Promise<LedgerOrderRow[]> {
+  return db
+    .prepare(
+      `SELECT merchant_order_id, purpose, subject_id, status, amount, asset, chain_key, term_days,
+              created_at, aipay_reference
+       FROM billing_orders ORDER BY id DESC LIMIT ?`,
+    )
+    .all<LedgerOrderRow>(cap);
+}
+
+/** One order as CSV cells — the page's columns, no derived field. */
+export function orderCsvRow(order: LedgerOrderRow): unknown[] {
+  return [
+    order.merchant_order_id,
+    order.purpose,
+    order.subject_id,
+    order.status,
+    `${order.amount} ${order.asset}`,
+    order.chain_key,
+    order.term_days ?? '',
+    order.aipay_reference ?? '',
+    order.created_at,
+  ];
+}
+
+/** The key columns, in the page's order (the action column is a form, not data). */
+export const API_KEYS_CSV_HEADERS = ['密钥', '域名', '档位', '本月已用 / 月限', '创建', '最近使用', '状态'];
+
+/** Every machine key, newest first, bounded by `cap`. */
+export async function readApiKeysExport(db: Db, cap = ADMIN_EXPORT_CAP): Promise<ApiKeyRow[]> {
+  const rows = await db
+    .prepare(
+      `SELECT key_hash, domain, tier, created_at, last_used_at, revoked_at
+       FROM api_keys ORDER BY created_at DESC LIMIT ?`,
+    )
+    .all<ApiKeyRow>(cap);
+  return enrichApiKeyRows(db, rows);
+}
+
+/** One key as CSV cells. The hash is truncated to the same 12 characters the
+ * page shows — a CSV must never hand out more of a secret than the HTML. */
+export function apiKeyCsvRow(key: ApiKeyRow): unknown[] {
+  return [
+    `${key.key_hash.slice(0, 12)}…`,
+    key.domain ?? '',
+    key.tier ?? '',
+    `${key.month_used} / ${key.month_limit}`,
+    key.created_at ?? '',
+    key.last_used_at ?? '',
+    key.revoked_at ? '已吊销' : '有效',
+  ];
+}
+
+// ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
 
@@ -540,6 +642,12 @@ export function renderCommercialBoard(board: CommercialBoard): HtmlEscapedString
     ${adminPanel('最近审计记录', renderAuditTable(board.audit, '共享审计轨迹，最近 50 条。'))}`;
 }
 
+/** The pager of one section (coverage audit P2-24). */
+function sectionPager(board: CommercialBoard, key: PageKey): HtmlEscapedString {
+  const meta = board.paged?.[key] ?? { page: 1, pages: 1, total: 0, pageSize: 50 };
+  return adminPager('/admin/commercial', board.params ?? {}, key, meta);
+}
+
 const PROMO_STATE_LABEL: Record<string, string> = {
   pending: '待付款', paid: '待审核', active: '投放中', paused: '已暂停',
   expired: '已到期', rejected: '已拒绝', cancelled: '已取消',
@@ -553,10 +661,34 @@ function promoSection(board: CommercialBoard): HtmlEscapedString {
       <td>$${row.tier} / ${row.term_days} 天${row.pro_half ? '（Pro 半价）' : ''}<br>实付 $${row.amount}</td>
       <td>${PROMO_STATE_LABEL[row.status] ?? row.status}<br>账单：${row.billing_status ?? '无'}</td>
       <td>${row.starts_at ?? '—'}<br>${row.ends_at ?? '—'}</td>
-      <td>${row.status === 'paid' && row.paid ? promoModerationForm(row) : ''}</td>
+      <td>${promoActions(row)}</td>
     </tr>`);
-  return h`<p class="muted">仅已确认付款的推广可审核；通过即刻生效，按购买期限自动到期。推广卡只链到站点自身，永不参与评分。</p>
+  return h`<p class="muted">仅已确认付款的推广可审核；通过即刻生效，按购买期限自动到期。投放中的推广可暂停、已暂停的可恢复（都要输入域名确认）；暂停期间公开读接口不再返回该推广卡，站主也无法再下新单。推广卡只链到站点自身，永不参与评分。</p>
     ${adminTable(['推广', '文案', '价格', '状态', '档期（UTC）', '审核'], rows, '还没有推广订单。')}`;
+}
+
+/** Which moderation controls one row earns from its state. */
+function promoActions(row: PromoReviewRow): HtmlEscapedString | '' {
+  if (row.status === 'paid' && row.paid) return promoModerationForm(row);
+  if (row.status === 'active' || row.status === 'paused') return promoPauseResumeForm(row);
+  return '';
+}
+
+/** Pause / resume a live promo: hidden domain id + typed domain confirmation. */
+function promoPauseResumeForm(row: PromoReviewRow): HtmlEscapedString {
+  const action = row.status === 'active' ? 'pause' : 'resume';
+  const expected = row.domain.trim().toLowerCase();
+  return adminForm('/admin/commercial/promo/decide', crypto.randomUUID(),
+    h`<input type="hidden" name="id" value="${row.id}">
+      <input type="hidden" name="decision" value="${action}">
+      ${adminField(
+        `输入 ${expected} 确认`,
+        h`<input name="confirm" required maxlength="253" autocomplete="off" placeholder="${expected}">`,
+      )}
+      ${adminField('备注', h`<input name="note" maxlength="500">`)}`,
+    action === 'pause' ? '暂停推广' : '恢复推广',
+    action === 'pause' ? '暂停推广（公开读接口立即隐藏）' : '恢复推广（按剩余档期继续投放）',
+    action === 'pause' ? 'danger' : 'primary');
 }
 
 function promoModerationForm(row: PromoReviewRow): HtmlEscapedString {
@@ -710,11 +842,13 @@ function ordersSection(board: CommercialBoard): HtmlEscapedString {
       <td>${order.created_at}</td>
     </tr>`,
   );
-  return adminTable(
+  const table = adminTable(
     ['订单号', '商品', '域名', '状态', '金额', '链', '期限（天）', 'AIPAY 参考', '创建时间'],
     rows,
-    '本地账本最近 50 条付费订单，含全部商品（Pro / Data API / 广告 / 火把 / 推广）；确认后才会发放对应权益，review 状态的单子见下方对账小节。',
+    '本地账本付费订单（分页，每页 50 条），含全部商品（Pro / Data API / 广告 / 火把 / 推广）；确认后才会发放对应权益，review 状态的单子见下方对账小节。',
   );
+  return h`${table}${sectionPager(board, 'orders')}
+    <p class="muted"><a href="/admin/commercial?format=csv&amp;section=orders">导出全部订单 CSV（${board.paged.orders?.total ?? rows.length} 行，掩码与本页一致）</a></p>`;
 }
 
 /** The AIPAY reconciliation checkpoint, the stuck `review` orders and the
@@ -789,6 +923,8 @@ function apiKeysSection(board: CommercialBoard): HtmlEscapedString {
   );
   return h`${board.apiKeys.length ? '' : adminAlert('warn', '还没有发放过机器密钥。')}
     ${table}
+    ${sectionPager(board, 'keys')}
+    <p class="muted"><a href="/admin/commercial?format=csv&amp;section=keys">导出密钥表 CSV（${board.paged.keys?.total ?? board.apiKeys.length} 行，只给 12 位哈希前缀，与本页一致）</a></p>
     ${adminAlert('warn', '手动发放是站主面板不可用时的后备：明文只在结果页显示一次，面板会轮换掉旧密钥。')}
     ${issueKeyForm()}`;
 }

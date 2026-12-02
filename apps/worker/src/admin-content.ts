@@ -53,6 +53,15 @@ import {
   adminStat,
   adminTable,
 } from './admin-ui.ts';
+import {
+  adminPager,
+  ADMIN_PAGE_SIZE,
+  normalizeParams,
+  pageNumber,
+  readPaged,
+  type PageKey,
+  type PagedSection,
+} from './admin-paging.ts';
 import type { Db, SqlParam } from './db.ts';
 import { normalizeDomain as validateDomain } from './domain.ts';
 
@@ -138,6 +147,11 @@ export interface ContentBoard {
   otherCount: number;
   otherSites: { domain: string; title: string | null; rank: number | null; grade: string | null }[];
   audit: AdminAuditEntryView[];
+  /** Page state per `<section>_page` key, so a pager link can preserve the
+   * other sections (coverage audit P2-24). */
+  paged: Record<string, PagedSection>;
+  /** The page parameters this board was read with, echoed into every link. */
+  params: Record<string, string>;
 }
 
 interface ClaimRow {
@@ -202,60 +216,71 @@ interface TitleRow {
   title_override: string;
 }
 
-/** The private board data. Call only after the admin access check passed. */
-export async function readContentBoard(db: Db): Promise<ContentBoard> {
-  const [claims, published, tickets, verified, submissions, titleOverrides, categories, other, otherSites, audit] = await Promise.all([
-    db
-      .prepare(
-        `SELECT id, domain, statement, created_at FROM claims
-         WHERE status = 'pending' ORDER BY id ASC LIMIT ?`,
-      )
-      .all<ClaimRow>(BOARD_LIMIT),
-    db
-      .prepare(
-        `SELECT id, domain, statement, created_at FROM claims
-         WHERE status = 'published' ORDER BY id DESC LIMIT ?`,
-      )
-      .all<ClaimRow>(BOARD_LIMIT),
-    db
-      .prepare(
-        `SELECT id, domain, kind, detail, status, subject, created_at, updated_at, closed_at
-         FROM admin_correction_tickets
-         ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, id ASC LIMIT ?`,
-      )
-      .all<TicketRow>(BOARD_LIMIT),
-    db
-      .prepare(
-        `SELECT s.domain, COALESCE(s.title_override, s.title) AS title, s.grade,
+/**
+ * The private board data. Call only after the admin access check passed.
+ *
+ * Every list that used to stop at "the first 50 rows" is now a page
+ * (coverage audit P2-24): `params` carries the `<section>_page` values of the
+ * request, the default reads page 1 of everything, and the pager links carry
+ * the same map back so paging one panel never resets another.
+ */
+export async function readContentBoard(db: Db, params: Record<string, string> = {}): Promise<ContentBoard> {
+  const [claims, published, tickets, verified, submissions, titleOverrides, otherSites, categories, other, audit] = await Promise.all([
+    readPaged<ClaimRow>(db, {
+      select: 'id, domain, statement, created_at',
+      from: 'claims',
+      where: `status = 'pending'`,
+      orderBy: 'id ASC',
+      page: pageNumber(params, 'claims'),
+    }),
+    readPaged<ClaimRow>(db, {
+      select: 'id, domain, statement, created_at',
+      from: 'claims',
+      where: `status = 'published'`,
+      orderBy: 'id DESC',
+      page: pageNumber(params, 'published'),
+    }),
+    readPaged<TicketRow>(db, {
+      select: `id, domain, kind, detail, status, subject, created_at, updated_at, closed_at`,
+      from: 'admin_correction_tickets',
+      orderBy: `CASE WHEN status = 'open' THEN 0 ELSE 1 END, id ASC`,
+      page: pageNumber(params, 'tickets'),
+    }),
+    readPaged<VerifiedRow>(db, {
+      select: `s.domain, COALESCE(s.title_override, s.title) AS title, s.grade,
                 o.verified_at AS verified_at,
                 o.verify_method AS verify_method,
-                CASE WHEN m.domain IS NULL THEN 0 ELSE 1 END AS mailbox_registered
-         FROM sites s
+                CASE WHEN m.domain IS NULL THEN 0 ELSE 1 END AS mailbox_registered`,
+      from: `sites s
          LEFT JOIN owners o ON o.domain = s.domain
-         LEFT JOIN owner_emails m ON m.domain = s.domain AND m.verified_at IS NOT NULL
-         WHERE s.verified = 1
-         ORDER BY (o.verified_at IS NULL), o.verified_at DESC, s.domain ASC
-         LIMIT ?`,
-      )
-      .all<VerifiedRow>(BOARD_LIMIT),
-    // The rejectable queue: only rows that are still waiting, never an item
-    // already handed to the scanner (see migrations/admin-b-domain.sql).
-    db
-      .prepare(
-        `SELECT id, domain, source, status, created_at FROM submissions
-         WHERE status IN ('${REJECTABLE_STATUSES.join("', '")}')
-           AND domain IS NOT NULL AND trim(domain) <> ''
-         ORDER BY (created_at IS NULL), created_at ASC, id ASC LIMIT ?`,
-      )
-      .all<SubmissionRow>(BOARD_LIMIT),
-    // The pinned titles: everything the operator set by hand, newest first.
-    db
-      .prepare(
-        `SELECT domain, title, title_override FROM sites
-         WHERE title_override IS NOT NULL
-         ORDER BY (updated_at IS NULL), updated_at DESC, domain ASC LIMIT ?`,
-      )
-      .all<TitleRow>(BOARD_LIMIT),
+         LEFT JOIN owner_emails m ON m.domain = s.domain AND m.verified_at IS NOT NULL`,
+      where: 's.verified = 1',
+      orderBy: '(o.verified_at IS NULL), o.verified_at DESC, s.domain ASC',
+      page: pageNumber(params, 'verified'),
+    }),
+    readPaged<SubmissionRow>(db, {
+      select: 'id, domain, source, status, created_at',
+      from: 'submissions',
+      where: `status IN ('${REJECTABLE_STATUSES.join("', '")}')
+           AND domain IS NOT NULL AND trim(domain) <> ''`,
+      orderBy: '(created_at IS NULL), created_at ASC, id ASC',
+      page: pageNumber(params, 'submissions'),
+    }),
+    readPaged<TitleRow>(db, {
+      select: 'domain, title, title_override',
+      from: 'sites',
+      where: 'title_override IS NOT NULL',
+      orderBy: '(updated_at IS NULL), updated_at DESC, domain ASC',
+      page: pageNumber(params, 'titles'),
+    }),
+    readPaged<OtherSiteRow>(db, {
+      select: 's.domain, COALESCE(s.title_override, s.title) AS title, s.rank, s.grade',
+      from: 'sites s JOIN categories c ON c.id = COALESCE(s.category_override, s.category_id)',
+      where: `c.slug = 'other' AND COALESCE(s.title_override, s.title) IS NOT NULL
+           AND trim(COALESCE(s.title_override, s.title)) <> ''`,
+      orderBy: '(s.rank IS NULL), s.rank ASC, s.domain ASC',
+      page: pageNumber(params, 'other'),
+    }),
     db.prepare(`SELECT id, slug, name_zh, name_en FROM categories ORDER BY id ASC`).all<CategoryRow>(),
     db
       .prepare(
@@ -263,33 +288,39 @@ export async function readContentBoard(db: Db): Promise<ContentBoard> {
          JOIN categories c ON c.id = COALESCE(s.category_override, s.category_id) WHERE c.slug = 'other'`,
       )
       .get<{ n: number }>(),
-    db
-      .prepare(
-        `SELECT s.domain, COALESCE(s.title_override, s.title) AS title, s.rank, s.grade FROM sites s
-         JOIN categories c ON c.id = COALESCE(s.category_override, s.category_id)
-         WHERE c.slug = 'other' AND COALESCE(s.title_override, s.title) IS NOT NULL
-           AND trim(COALESCE(s.title_override, s.title)) <> ''
-         ORDER BY (s.rank IS NULL), s.rank ASC, s.domain ASC
-         LIMIT ?`,
-      )
-      .all<OtherSiteRow>(BOARD_LIMIT),
     readAdminAudit(db, BOARD_LIMIT),
   ]);
 
+  const meta = (paged: { page: number; pages: number; total: number; pageSize: number }): PagedSection => ({
+    page: paged.page,
+    pages: paged.pages,
+    total: paged.total,
+    pageSize: paged.pageSize,
+  });
+  const PAGED: Record<string, PagedSection> = {
+    claims: meta(claims),
+    published: meta(published),
+    tickets: meta(tickets),
+    verified: meta(verified),
+    submissions: meta(submissions),
+    titles: meta(titleOverrides),
+    other: meta(otherSites),
+  };
+
   return {
-    pendingClaims: claims.map(row => ({
+    pendingClaims: claims.rows.map(row => ({
       id: row.id,
       domain: row.domain ?? '',
       statement: row.statement ?? '',
       created_at: row.created_at,
     })),
-    publishedClaims: published.map(row => ({
+    publishedClaims: published.rows.map(row => ({
       id: row.id,
       domain: row.domain ?? '',
       statement: row.statement ?? '',
       created_at: row.created_at,
     })),
-    tickets: tickets.map(row => ({
+    tickets: tickets.rows.map(row => ({
       id: row.id,
       domain: row.domain,
       kind: row.kind,
@@ -300,7 +331,7 @@ export async function readContentBoard(db: Db): Promise<ContentBoard> {
       updated_at: row.updated_at,
       closed_at: row.closed_at,
     })),
-    verifiedSites: verified.map(row => ({
+    verifiedSites: verified.rows.map(row => ({
       domain: row.domain,
       title: row.title,
       grade: row.grade,
@@ -308,14 +339,14 @@ export async function readContentBoard(db: Db): Promise<ContentBoard> {
       verify_method: row.verify_method,
       mailbox_registered: row.mailbox_registered === 1 ? 1 : 0,
     })),
-    pendingSubmissions: submissions.map(row => ({
+    pendingSubmissions: submissions.rows.map(row => ({
       id: row.id,
       domain: row.domain,
       source: row.source,
       status: row.status,
       created_at: row.created_at,
     })),
-    titleOverrides: titleOverrides.map(row => ({
+    titleOverrides: titleOverrides.rows.map(row => ({
       domain: row.domain,
       title: row.title,
       title_override: row.title_override,
@@ -327,13 +358,15 @@ export async function readContentBoard(db: Db): Promise<ContentBoard> {
       name_en: row.name_en,
     })),
     otherCount: Number(other?.n ?? 0),
-    otherSites: otherSites.map(row => ({
+    otherSites: otherSites.rows.map(row => ({
       domain: row.domain,
       title: row.title,
       rank: row.rank,
       grade: row.grade,
     })),
     audit,
+    paged: PAGED,
+    params: normalizeParams(params, PAGED),
   };
 }
 
@@ -921,6 +954,13 @@ export async function closeCorrectionTicket(
 // Rendering
 // ---------------------------------------------------------------------------
 
+/** The pager of one section: the board carries the page state and the link
+ * parameters (coverage audit P2-24). */
+function sectionPager(board: ContentBoard, key: PageKey): HtmlEscapedString {
+  const meta = board.paged?.[key] ?? { page: 1, pages: 1, total: 0, pageSize: ADMIN_PAGE_SIZE };
+  return adminPager('/admin/content', board.params ?? {}, key, meta);
+}
+
 /** The B domain page. The caller wraps it into the console document. */
 export function renderContentBoard(board: ContentBoard): HtmlEscapedString {
   return h`${adminNav('/admin/content')}
@@ -959,16 +999,17 @@ function claimsSection(board: ContentBoard): HtmlEscapedString {
   const table = adminTable(
     ['选择', '域名', '声明', '创建时间', '快捷决定'],
     rows,
-    '待审核的站点声明，按提交顺序排列。',
+    '待审核的站点声明，按提交顺序排列（分页，每页 50 条）。',
   );
   const fields = h`${table}
     ${adminField(
       '批量决定（勾选上面的声明后使用；行内按钮只决定该行）',
       h`<select name="decision"><option value="publish">批准</option><option value="reject">驳回</option></select>`,
     )}`;
-  return h`${adminStat('待审声明', String(board.pendingClaims.length))}
+  return h`${adminStat('待审声明', String(board.paged.claims?.total ?? board.pendingClaims.length))}
     ${board.pendingClaims.length ? '' : adminAlert('warn', '暂无待审声明。')}
-    ${adminForm('/admin/content/claims', crypto.randomUUID(), fields, '提交审核', '批量审核声明')}`;
+    ${adminForm('/admin/content/claims', crypto.randomUUID(), fields, '提交审核', '批量审核声明')}
+    ${sectionPager(board, 'claims')}`;
 }
 
 /** The published statements and the withdraw form beside each of them. */
@@ -985,11 +1026,12 @@ function publishedClaimsSection(board: ContentBoard): HtmlEscapedString {
   const table = adminTable(
     ['编号', '域名', '声明', '发布时间', '操作'],
     rows,
-    '最新发布的 50 条；撤下后公开读接口立即不再返回，下次构建同步移出 /data/claims.json。',
+    '分页，每页 50 条；撤下后公开读接口立即不再返回，下次构建同步移出 /data/claims.json。',
   );
-  return h`${adminStat('已发布声明', String(board.publishedClaims.length))}
+  return h`${adminStat('已发布声明', String(board.paged.published?.total ?? board.publishedClaims.length))}
     ${board.publishedClaims.length ? '' : adminAlert('warn', '暂无已发布声明。')}
-    ${table}`;
+    ${table}
+    ${sectionPager(board, 'published')}`;
 }
 
 /** The withdraw form of one published statement: type the domain to confirm. */
@@ -1028,7 +1070,7 @@ function ticketsSection(board: ContentBoard): HtmlEscapedString {
   const table = adminTable(
     ['编号', '域名', '类型', '说明', '状态', '操作人', '创建', '更新', '关闭', '操作'],
     rows,
-    '未关闭的工单排在前面。',
+    '未关闭的工单排在前面（分页，每页 50 条）。',
   );
   const open = board.tickets.filter(ticket => ticket.status === 'open').length;
   const newTicket = adminForm(
@@ -1050,7 +1092,9 @@ function ticketsSection(board: ContentBoard): HtmlEscapedString {
     '新建纠错工单',
   );
   return h`${adminStat('未关闭工单', String(open))}
+    ${adminStat('工单总数', String(board.paged.tickets?.total ?? board.tickets.length))}
     ${table}
+    ${sectionPager(board, 'tickets')}
     ${newTicket}`;
 }
 
@@ -1087,9 +1131,10 @@ function verifiedSection(board: ContentBoard): HtmlEscapedString {
   const table = adminTable(
     ['域名', '标题', '等级', '验证时间', '验证方式', '邮箱登记', '操作'],
     rows,
-    '已验证站点的抽查，最多 50 条。撤销后运行时接口（/api/v1/sites*、MCP 统计）立即读到 verified = false；站主邮箱绑定不动，重新走一次验证即可再置位。',
+    '已验证站点的抽查（分页，每页 50 条）。撤销后运行时接口（/api/v1/sites*、MCP 统计）立即读到 verified = false；站主邮箱绑定不动，重新走一次验证即可再置位。',
   );
-  return h`${adminStat('已验证站点', String(board.verifiedSites.length))} ${table}`;
+  return h`${adminStat('已验证站点', String(board.paged.verified?.total ?? board.verifiedSites.length))} ${table}
+    ${sectionPager(board, 'verified')}`;
 }
 
 /** The revoke form of one verified site: type the domain to confirm. */
@@ -1124,11 +1169,12 @@ function pendingSubmissionsSection(board: ContentBoard): HtmlEscapedString {
   const table = adminTable(
     ['编号', '域名', '来源', '队列状态', '入队时间', '操作'],
     rows,
-    '只列仍在排队的提交（queued / pending，最多 50 条）；已交给扫描器的条目不在此列，也不能在这里拒绝。拒绝后公开队列接口立即不再返回该域名，仍可从 A 域重新入队。',
+    '只列仍在排队的提交（queued / pending，分页每页 50 条）；已交给扫描器的条目不在此列，也不能在这里拒绝。拒绝后公开队列接口立即不再返回该域名，仍可从 A 域重新入队。',
   );
-  return h`${adminStat('待扫提交', String(board.pendingSubmissions.length))}
+  return h`${adminStat('待扫提交', String(board.paged.submissions?.total ?? board.pendingSubmissions.length))}
     ${board.pendingSubmissions.length ? '' : adminAlert('warn', '暂无待扫提交。')}
-    ${table}`;
+    ${table}
+    ${sectionPager(board, 'submissions')}`;
 }
 
 /** The reject form of one submission: type the domain to confirm. */
@@ -1161,7 +1207,7 @@ function titleOverrideSection(board: ContentBoard): HtmlEscapedString {
   const table = adminTable(
     ['域名', '快照标题', '人工覆盖', '操作'],
     rows,
-    '已人工改名的站点（最多 50 条）。覆盖只影响 Worker 运行时接口（/api/v1/sites*、MCP、站主面板）；公开静态页从快照构建，要生效需另接构建期资产。',
+    '已人工改名的站点（分页，每页 50 条）。覆盖只影响 Worker 运行时接口（/api/v1/sites*、MCP、站主面板）；公开静态页从快照构建，要生效需另接构建期资产。',
   );
   const form = adminForm(
     '/admin/content/title',
@@ -1171,8 +1217,9 @@ function titleOverrideSection(board: ContentBoard): HtmlEscapedString {
     '设置标题覆盖',
     '改标题（写入 sites.title_override，同事务写审计）',
   );
-  return h`${adminStat('人工标题数', String(board.titleOverrides.length))}
+  return h`${adminStat('人工标题数', String(board.paged.titles?.total ?? board.titleOverrides.length))}
     ${table}
+    ${sectionPager(board, 'titles')}
     ${form}`;
 }
 
@@ -1206,13 +1253,14 @@ function reclassifySection(board: ContentBoard): HtmlEscapedString {
     ${adminTable(
       ['选择', '域名', '标题', '排名', '等级'],
       rows,
-      '当前归入 other 的站点，按排名排序，最多 50 条。',
+      '当前归入 other 的站点，按排名排序（分页，每页 50 条）。',
     )}
     ${adminField(
       '或手动指定域名（每行一个，最多 40 个）',
       h`<textarea name="domains_text" placeholder="example.com&#10;example.org"></textarea>`,
     )}`;
   return h`${adminStat('other 分类站点', String(board.otherCount), '未分类的站点数量。')}
-    ${adminForm('/admin/content/reclassify', crypto.randomUUID(), fields, '应用重分类', '批量重分类')}`;
+    ${adminForm('/admin/content/reclassify', crypto.randomUUID(), fields, '应用重分类', '批量重分类')}
+    ${sectionPager(board, 'other')}`;
 }
 

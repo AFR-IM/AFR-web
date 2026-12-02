@@ -103,6 +103,9 @@ export interface MonitorBoard {
   alerts: { job: string; level: 'error' | 'warn'; reason: string }[];
   /** Live MCP activity (audit P2-15), read from the KV rate-limit counters. */
   mcp: McpObservation;
+  /** The published data-plane snapshot (audit P2-16 / P2-26), or `null` when
+   * the deployment has no URL configured or the fetch failed. */
+  buildFacts: BuildFacts | null;
 }
 
 /** The minimal KV surface the MCP trace needs (a Cloudflare KVNamespace
@@ -131,6 +134,79 @@ export interface McpObservation {
 /** Cap on KV keys read per board render — the limiter keys expire after one
  * window, so a real board never approaches this; it only bounds a burst. */
 const MCP_TRACE_KEY_LIMIT = 200;
+
+// ---------------------------------------------------------------------------
+// Public data-plane facts (audit P2-16 / P2-26)
+// ---------------------------------------------------------------------------
+
+/** Exactly the document `apps/web/scripts/build-facts.mjs` writes. */
+export interface BuildFacts {
+  schema: string;
+  v: number;
+  generatedAt: string;
+  openapi: { version: string | null; openapi: string | null; paths: number };
+  searchIndex: { shards: number; entries: number; bytes: number };
+  sitemap: { shards: number; urls: number } | null;
+  serviceWorker: { version: string | null };
+  i18n: { en: number; zh: number; missingInZh: number; missingInEn: number; missing: number };
+  astro: { pages: number } | null;
+}
+
+/** Where the snapshot is published and how to reach it. The deployment sets
+ * `BUILD_FACTS_URL` (wrangler.toml [vars]); without it the board reports the
+ * block as unavailable instead of guessing a host. */
+export interface BuildFactsSource {
+  url: string;
+  fetchImpl: typeof fetch;
+}
+
+/** Five minutes: the file is rebuilt once a day, `_headers` already caches
+ * `/data/*` for 300 s, and a board render must not add a request each time. */
+const BUILD_FACTS_TTL_MS = 5 * 60_000;
+/** A Worker fetch without a User-Agent is refused upstream (SSOT pitfall #28). */
+const BUILD_FACTS_UA = 'AFR-Admin-Board/1.0 (+https://afr.im)';
+const BUILD_FACTS_TIMEOUT_MS = 4000;
+
+let buildFactsCache: { at: number; value: BuildFacts | null } | null = null;
+
+/** Drop the five-minute cache (tests, and a manual refresh). */
+export function clearBuildFactsCache(): void {
+  buildFactsCache = null;
+}
+
+/**
+ * The published data-plane snapshot, cached in-process for five minutes.
+ *
+ * The afr-api Worker has no ASSETS binding, so it cannot read the other
+ * Worker's assets — it fetches the public URL instead (which `_headers`
+ * already caches). Never throws: a missing source, a non-200 answer, a
+ * malformed body or a network error all resolve to `null`, and the board
+ * renders 不可用 rather than a 500.
+ */
+export async function readBuildFacts(source?: BuildFactsSource, now = new Date()): Promise<BuildFacts | null> {
+  if (!source) return null;
+  const at = now.getTime();
+  if (buildFactsCache && at - buildFactsCache.at < BUILD_FACTS_TTL_MS) return buildFactsCache.value;
+  let value: BuildFacts | null = null;
+  try {
+    const response = await source.fetchImpl(source.url, {
+      headers: { 'User-Agent': BUILD_FACTS_UA, Accept: 'application/json' },
+      signal: AbortSignal.timeout(BUILD_FACTS_TIMEOUT_MS),
+    });
+    if (response.ok) {
+      const parsed: unknown = await response.json();
+      const candidate = parsed as Partial<BuildFacts> | null;
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)
+        && candidate.schema === 'afr.build-facts' && candidate.v === 1) {
+        value = candidate as BuildFacts;
+      }
+    }
+  } catch {
+    value = null;
+  }
+  buildFactsCache = { at, value };
+  return value;
+}
 
 // ---------------------------------------------------------------------------
 // Time helpers
@@ -192,7 +268,12 @@ type CronRow = {
  * callers use the wall clock. `kv` is the binding the MCP trace reads from
  * (audit P2-15); without it the board reports the trace as unavailable.
  */
-export async function readMonitorBoard(db: Db, now?: Date, kv?: McpKvLike): Promise<MonitorBoard> {
+export async function readMonitorBoard(
+  db: Db,
+  now?: Date,
+  kv?: McpKvLike,
+  facts?: BuildFactsSource,
+): Promise<MonitorBoard> {
   const at = now ?? new Date();
   const today = utcDay(at);
 
@@ -340,6 +421,7 @@ export async function readMonitorBoard(db: Db, now?: Date, kv?: McpKvLike): Prom
     cron,
     alerts: buildAlerts(cron, at, new Map(cronSuccessRows.map(row => [row.job, row.finished_at]))),
     mcp: await readMcpObservation(kv, at),
+    buildFacts: await readBuildFacts(facts, at),
   };
 }
 
@@ -515,6 +597,19 @@ export function renderMonitorBoard(board: MonitorBoard): HtmlEscapedString {
   const mcpPanel = adminPanel('MCP 调用', h`${mcpStats}
     <p class="muted">口径：MCP 端点是只读 JSON-RPC、不写 D1；此处读的是它限流器在 KV 里的计数键（每 IP 每分钟一键、随窗口过期），只能反映最近 1–2 分钟的调用强度，不是历史统计${mcp.bound ? '' : '；当前未绑定 KV（内存限流回退），无痕迹可读'}。若要按日调用/错误计数，需新建计数表（属迁移，留待下批）。</p>`);
 
+  const facts = board.buildFacts;
+  const factsPanel = adminPanel('公开数据面', facts ? h`<div class="stats">
+      ${adminStat('快照生成', facts.generatedAt, '构建期一次性测量')}
+      ${adminStat('OpenAPI', `${facts.openapi.version ?? '—'}`, `${facts.openapi.paths} 条 paths · ${facts.openapi.openapi ?? '—'}`)}
+      ${adminStat('搜索索引', `${facts.searchIndex.shards} 分片`, `${facts.searchIndex.entries} 条 · ${(facts.searchIndex.bytes / 1024).toFixed(1)} KB`)}
+      ${adminStat('Sitemap', facts.sitemap ? `${facts.sitemap.shards} 分片` : '未构建', facts.sitemap ? `${facts.sitemap.urls} 条 URL` : '构建链未生成 sitemaps/')}
+      ${adminStat('Service Worker', facts.serviceWorker.version ?? '—', '缓存版本串，升级即全量失效')}
+      ${adminStat('双语覆盖', `en ${facts.i18n.en} / zh ${facts.i18n.zh}`, `缺失 ${facts.i18n.missing} 键（en 缺 ${facts.i18n.missingInZh} · zh 缺 ${facts.i18n.missingInEn}）`)}
+      ${adminStat('静态页数', facts.astro ? String(facts.astro.pages) : '—', facts.astro ? 'astro build 产出的 .html' : '本次未测量（dist 不存在）')}
+    </div>
+    <p class="muted">口径：构建期脚本 <code>apps/web/scripts/build-facts.mjs</code> 每次站点构建写 <code>/data/build-facts.json</code>（sync-site 链中在 astro build 之后）；本块由 Worker 带 User-Agent 拉取该公开 URL，进程内缓存 5 分钟，纯读不写。取不到就显示不可用，不会让看板 500。</p>`
+    : adminAlert('warn', '不可用：未能读取公开数据面快照 /data/build-facts.json（部署未配置 BUILD_FACTS_URL、或该地址本次拉取失败；失败已缓存 5 分钟）。看板其余部分不受影响。'));
+
   const stats = h`<div class="stats">
     ${adminStat('收录总数', String(board.listed.total), `30 日新增 ${board.listed.new30}`)}
     ${adminStat('7 日新增', String(board.listed.new7))}
@@ -539,6 +634,7 @@ export function renderMonitorBoard(board: MonitorBoard): HtmlEscapedString {
       ${adminTable(['域名', '累计 PV', '今日 PV'], pvRows,
         '口径：1×1 像素 / sendBeacon，只统计已收录（sites）域名；单域单日写入上限 20,000（PV_DAILY_WRITE_CAP），超出不计，故今日 PV 为下限。')}`)}
     ${mcpPanel}
+    ${factsPanel}
     ${adminPanel('积压每日完成量', adminTable(['日期', '完成数'], doneRows))}
     ${adminPanel('徽章来源', adminTable(['日期', '来源主机', '次数'], referrerRows))}`;
 }

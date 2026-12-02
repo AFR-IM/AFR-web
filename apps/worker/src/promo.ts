@@ -163,6 +163,16 @@ export async function createPromoOrder(db: Db, { input, manageToken, env, fetchI
   let row = await db.prepare(`${PROMO_SELECT} WHERE p.merchant_order_id = ?`).get<PromoRow>(orderId);
   const existed = !!row;
   if (!row) {
+    // A live promo for the domain — pending, paid, active or PAUSED — blocks a
+    // new order. Checked before the insert so the guarantee does not rest on
+    // the partial unique index alone (fail-closed), while the same merchant
+    // order id stays exempt: that is the resume path.
+    const blocked = await db
+      .prepare(`SELECT 1 AS seen FROM detail_promos
+                 WHERE domain = ? AND status IN ('pending', 'paid', 'active', 'paused')
+                   AND merchant_order_id <> ?`)
+      .get<{ seen: number }>(requested, orderId);
+    if (blocked) return fail(409, 'order_pending');
     try {
       await db.prepare(
         `INSERT INTO detail_promos
@@ -232,6 +242,10 @@ export async function readPromoOrder(db: Db, orderId: string, manageToken: strin
  * The public card payload for one detail page: the site's own live promo,
  * and nothing else. Paid + approved + inside its term, with the payment
  * re-checked live so a ledger regression can never keep a card on sale.
+ *
+ * `p.status = 'active'` is also the pause gate: a promo an operator paused
+ * leaves this predicate immediately, so the card disappears from the detail
+ * page and from `GET /api/v1/promos` in the same query (audit P2-21).
  */
 export async function readActivePromo(db: Db, domain: unknown, now = new Date()): Promise<{
   domain: string; headline: string; body: string; startsAt: string; endsAt: string;
@@ -274,32 +288,65 @@ export interface ModeratePromoInput {
   id: number;
   decision: string;
   note?: string | null;
+  /** Typed confirmation (the promoting domain) required by pause / resume. */
+  confirm?: string;
   now?: Date;
 }
 
+/** Every decision the console may send. `approve`/`reject` ride the original
+ * `admin_promo_moderate` view; `pause`/`resume` have their own write-only
+ * views (migrations/admin-promo-pause.sql). */
+const PROMO_DECISIONS = ['approve', 'reject', 'pause', 'resume'] as const;
+const isReviewDecision = (decision: string): boolean => decision === 'approve' || decision === 'reject';
+
 export type ModeratePromoResult = { result: 'applied' | 'replayed' } | { result: 'conflict'; error: string };
 
-/** Approve or reject a paid promo. Business write + audit row in one
- * statement through the `admin_promo_moderate` write view, with the request
- * id reserved in the same batch (replay = same id = "replayed"). */
-export async function moderatePromo(db: Db, { requestId, subject, id, decision, note, now = new Date() }: ModeratePromoInput):
-  Promise<ModeratePromoResult> {
+/** Approve, reject, pause or resume a promo. Business write + audit row in one
+ * statement through the matching write view, with the request id reserved in
+ * the same batch (replay = same id = "replayed").
+ *
+ * `pause` (active → paused) and `resume` (paused → active) additionally need
+ * `confirm` to repeat the promoting domain: the console ships no script, so a
+ * typed confirmation is the guard against hiding the wrong card. The
+ * confirmation is verified before the request id is claimed, so a mistyped
+ * domain never burns the replay key. Legal transitions live in the trigger
+ * (`promo_state_conflict`), never here. */
+export async function moderatePromo(db: Db, {
+  requestId, subject, id, decision, note, confirm, now = new Date(),
+}: ModeratePromoInput): Promise<ModeratePromoResult> {
   if (!UUID.test(requestId) || !subject.trim() || subject.length > 256
-    || !Number.isSafeInteger(id) || id < 1 || !['approve', 'reject'].includes(decision)) {
+    || !Number.isSafeInteger(id) || id < 1
+    || !(PROMO_DECISIONS as readonly string[]).includes(decision)) {
     return { result: 'conflict', error: '推广操作参数无效。' };
   }
-  const requestKey = requestId.toLowerCase();
-  if (await requestReserved(db, requestKey)) return { result: 'replayed' };
   const text = plainText(note ?? '', 500);
   if (text === null) return { result: 'conflict', error: '审核备注不能超过 500 字。' };
+
+  if (!isReviewDecision(decision)) {
+    const row = await db
+      .prepare('SELECT domain FROM detail_promos WHERE id = ?')
+      .get<{ domain: string }>(id);
+    if (!row) return { result: 'conflict', error: '推广不存在或状态已变化，请刷新后重试。' };
+    if (String(confirm ?? '').trim().toLowerCase() !== row.domain.trim().toLowerCase()) {
+      return { result: 'conflict', error: '确认域名不匹配，请输入推广站点的域名。' };
+    }
+  }
+
+  const requestKey = requestId.toLowerCase();
+  if (await requestReserved(db, requestKey)) return { result: 'replayed' };
   const stamp = now.toISOString();
+  const review = isReviewDecision(decision);
+  const view = review ? 'admin_promo_moderate' : decision === 'pause' ? 'admin_promo_pause' : 'admin_promo_resume';
+  const columns = review ? '(request_id, subject, promo_id, decision, note, now)' : '(request_id, subject, promo_id, note, now)';
+  const params: (string | number)[] = review
+    ? [requestKey, subject, id, decision, text, stamp]
+    : [requestKey, subject, id, text, stamp];
   try {
     await db.batch([
       reserveRequestStatement({ requestId: requestKey, action: `promo.${decision}`, subject, createdAt: stamp }),
       {
-        sql: `INSERT INTO admin_promo_moderate (request_id, subject, promo_id, decision, note, now)
-              VALUES (?, ?, ?, ?, ?, ?)`,
-        params: [requestKey, subject, id, decision, text, stamp],
+        sql: `INSERT INTO ${view} ${columns} VALUES (${params.map(() => '?').join(', ')})`,
+        params,
       },
     ]);
   } catch (error) {

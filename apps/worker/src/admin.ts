@@ -2,7 +2,15 @@ import { html } from 'hono/html';
 import type { HtmlEscapedString } from 'hono/utils/html';
 import { AdminAccessTemporarilyUnavailable, verifyAdminAccess, type AdminAccessEnv } from './admin-access.ts';
 import { adminLoginEnabled, clearAdminSession, issueAdminSession, readAdminCredentials, verifyAdminSession, type AdminLoginEnv } from './admin-login.ts';
-import { readAdminAuditPage, renderAuditPage } from './admin-audit.ts';
+import {
+  auditCsvRow,
+  AUDIT_CSV_HEADERS,
+  readAdminAuditExport,
+  readAdminAuditPage,
+  renderAuditPage,
+} from './admin-audit.ts';
+import { csvHeaders, toCsv } from './admin-csv.ts';
+import { readPageParams } from './admin-paging.ts';
 import { describeAipaySlots, renderAipayVerificationPage, verifyAipaySlots } from './admin-aipay.ts';
 import type { AipayEnv } from './aipay.ts';
 import { readAdminQueue, retryAdminSubmission } from './admin-queue.ts';
@@ -37,8 +45,14 @@ import {
   unbindOwnerEmail,
 } from './admin-owners.ts';
 import {
+  apiKeyCsvRow,
+  API_KEYS_CSV_HEADERS,
   issueApiKeyForDomain,
+  orderCsvRow,
+  ORDERS_CSV_HEADERS,
+  readApiKeysExport,
   readCommercialBoard,
+  readOrdersExport,
   renderCommercialBoard,
   revokeApiKeyForDomain,
   revokeApiPlanForDomain,
@@ -143,6 +157,14 @@ function adminClientIp(request: Request): string {
 /** A redirect back to a console page with a notice code. */
 function back(path: string, notice: string): Response {
   return new Response(null, { status: 303, headers: { ...headers, Location: `${path}?notice=${notice}` } });
+}
+
+/** A CSV download: the console's security headers ride along, and the body is
+ * a pure read — no audit row, no request-id claim (coverage audit P2-24). */
+function csvDownload(filename: string, columns: string[], rows: unknown[][]): Response {
+  return new Response(toCsv(columns, rows), {
+    headers: { ...headers, ...csvHeaders(filename) },
+  });
 }
 
 /** An error page: what went wrong and where to go back. */
@@ -258,6 +280,10 @@ export type AdminEnv = AdminAccessEnv
     /** KV binding, read-only: the MCP trace on the monitor board reads the
      * rate limiter's own counters (audit P2-15). Never written here. */
     KV?: McpKvLike;
+    /** Public URL of the build-time data-plane snapshot (audit P2-16).
+     * Unset → the monitor board reports the block as unavailable and never
+     * fetches anything. */
+    BUILD_FACTS_URL?: string;
   };
 
 export async function handleAdmin(
@@ -405,7 +431,7 @@ export async function handleAdmin(
         return page('分数突变复核', renderScoreDeltas(board));
       }
       if (url.pathname === '/admin/content') {
-        const board = await readContentBoard(db);
+        const board = await readContentBoard(db, readPageParams(url.searchParams));
         const notice = NOTICES[(url.searchParams.get('notice') ?? '').trim()];
         return page('内容与社区', h`${notice ? adminAlert('ok', notice) : ''}${renderContentBoard(board)}`);
       }
@@ -422,9 +448,24 @@ export async function handleAdmin(
         const notice = NOTICES[(url.searchParams.get('notice') ?? '').trim()];
         return page('站主邮箱处置', h`${notice ? adminAlert('ok', notice) : ''}${renderOwnerBoard(board)}`);
       }
+      if (url.pathname === '/admin/commercial' && url.searchParams.get('format') === 'csv') {
+        // Export the whole filtered list, not just the visible page; capped so
+        // one request can never read an unbounded table.
+        const section = url.searchParams.get('section') ?? 'orders';
+        if (section === 'orders') {
+          const rows = await readOrdersExport(db);
+          return csvDownload('afr-orders.csv', ORDERS_CSV_HEADERS, rows.map(orderCsvRow));
+        }
+        if (section === 'keys') {
+          const rows = await readApiKeysExport(db);
+          return csvDownload('afr-api-keys.csv', API_KEYS_CSV_HEADERS, rows.map(apiKeyCsvRow));
+        }
+        return Response.json({ error: 'unknown_export' }, { status: 400, headers });
+      }
       if (url.pathname === '/admin/commercial') {
+        const pageParams = readPageParams(url.searchParams);
         const [board, ads, sales] = await Promise.all([
-          readCommercialBoard(db), readAdsBoard(db), readSalesBoard(db, env),
+          readCommercialBoard(db, pageParams), readAdsBoard(db), readSalesBoard(db, env),
         ]);
         const notice = NOTICES[(url.searchParams.get('notice') ?? '').trim()];
         return page('商业化', h`${notice ? adminAlert('ok', notice) : ''}${renderCommercialBoard(board)}
@@ -438,7 +479,12 @@ export async function handleAdmin(
         ));
       }
       if (url.pathname === '/admin/monitor') {
-        const board = await readMonitorBoard(db, undefined, env.KV);
+        // The data-plane snapshot comes from a public URL the deployment
+        // names; no URL configured → the block degrades to 不可用, no fetch.
+        const facts = env.BUILD_FACTS_URL
+          ? { url: env.BUILD_FACTS_URL, fetchImpl }
+          : undefined;
+        const board = await readMonitorBoard(db, undefined, env.KV, facts);
         return page('监控看板', renderMonitorBoard(board));
       }
       if (url.pathname === '/admin/monitor/notify') {
@@ -472,6 +518,13 @@ export async function handleAdmin(
         const snapshot = await readSettings(db);
         const slots = await verifyAipaySlots(env, snapshot, fetchImpl);
         return page('AIPAY 商户核验', renderAipayVerificationPage(slots, new Date().toISOString()));
+      }
+      if (url.pathname === '/admin/audit' && url.searchParams.get('format') === 'csv') {
+        const entries = await readAdminAuditExport(db, {
+          action: (url.searchParams.get('action') ?? '').trim().slice(0, 64),
+          actor: (url.searchParams.get('actor') ?? '').trim().slice(0, 128),
+        });
+        return csvDownload('afr-audit.csv', AUDIT_CSV_HEADERS, entries.map(auditCsvRow));
       }
       if (url.pathname === '/admin/audit') {
         const rawPage = Number(url.searchParams.get('page') ?? '1');
@@ -806,6 +859,7 @@ export async function handleAdmin(
       const result = await moderatePromo(db, {
         requestId, subject: actor.subject, id: Number(form.get('id')),
         decision: form.get('decision') ?? '', note: form.get('note'),
+        confirm: form.get('confirm') ?? undefined,
       });
       if (result.result === 'conflict') return errorPage('推广操作未执行', result.error, '/admin/commercial');
       return back('/admin/commercial', result.result === 'replayed' ? 'replayed' : 'promo_moderated');

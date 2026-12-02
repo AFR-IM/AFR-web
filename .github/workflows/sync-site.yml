@@ -128,6 +128,15 @@ jobs:
         working-directory: apps/web
         run: npx astro build
 
+      # Public data-plane facts (coverage audit P2-16 / P2-26): one JSON the
+      # administrator console reads back over HTTPS (it cannot read our
+      # assets any other way). Runs after the build because the Astro page
+      # count only exists once dist/ does; before every asset check so the
+      # deployed file is budgeted like any other. Also runnable locally with
+      # the same command — the script resolves its own paths.
+      - name: Write the public data-plane facts
+        run: node apps/web/scripts/build-facts.mjs
+
       - name: Check sitemap in the deployment assets
         run: node scripts/check-sitemap.mjs --release apps/web/dist
 
