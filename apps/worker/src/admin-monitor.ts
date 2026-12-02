@@ -18,6 +18,7 @@
 import { html } from 'hono/html';
 import type { HtmlEscapedString } from 'hono/utils/html';
 import { adminAlert, adminNav, adminPanel, adminStat, adminTable } from './admin-ui.ts';
+import { MCP_RATE_LIMIT, MCP_RATE_WINDOW_MS, MCP_TOOLS } from './mcp.ts';
 import type { Db } from './db.ts';
 
 /** hono's `h` is typed as possibly async; the board never nests async
@@ -53,6 +54,9 @@ const REFERRER_LIMIT = 20;
 /** The daily completion series covers this many days. */
 const DONE_SERIES_DAYS = 7;
 
+/** Top domains shown in the PV block (audit P2-17). */
+const PV_TOP_LIMIT = 10;
+
 const DAY_MS = 86400000;
 const HOUR_MS = 3600000;
 
@@ -79,6 +83,15 @@ export interface MonitorBoard {
     ratio: number;
   };
   referrers: { day: string; host: string; hits: number }[];
+  /** Runtime view counter (`page_views`): lifetime total, today's UTC bucket
+   * and the leading domains. Counting semantics: one pixel/beacon upsert per
+   * view of a listed domain, per-domain daily write cap, page-side beacon
+   * dedups once per browser per UTC day — so "today" is a lower bound. */
+  views: {
+    total: number;
+    today: number;
+    top: { domain: string; views: number; today: number }[];
+  };
   cron: {
     job: string;
     status: string;
@@ -88,7 +101,36 @@ export interface MonitorBoard {
     finished_at: string;
   }[];
   alerts: { job: string; level: 'error' | 'warn'; reason: string }[];
+  /** Live MCP activity (audit P2-15), read from the KV rate-limit counters. */
+  mcp: McpObservation;
 }
+
+/** The minimal KV surface the MCP trace needs (a Cloudflare KVNamespace
+ * satisfies it). The counters are the rate limiter's own keys
+ * (`mcp:<ip>:<minute-bucket>`, TTL = one window) — the only MCP trace that
+ * exists today: the endpoint is read-only and writes no D1 row. */
+export interface McpKvLike {
+  list(options: { prefix?: string; limit?: number }): Promise<{ keys: { name: string }[] }>;
+  get(key: string): Promise<string | null>;
+}
+
+export interface McpObservation {
+  /** Whether a KV namespace was bound at all (memory limiter → no trace). */
+  bound: boolean;
+  /** Distinct caller IPs whose counter is still alive (current/previous minute). */
+  activeIps: number;
+  /** Sum of those counters: requests seen in the last ~1–2 minutes. */
+  requests: number;
+  /** Start of the current minute bucket (UTC ISO), null when unreadable. */
+  windowStart: string | null;
+  rateLimit: number;
+  windowMs: number;
+  toolCount: number;
+}
+
+/** Cap on KV keys read per board render — the limiter keys expire after one
+ * window, so a real board never approaches this; it only bounds a burst. */
+const MCP_TRACE_KEY_LIMIT = 200;
 
 // ---------------------------------------------------------------------------
 // Time helpers
@@ -147,9 +189,10 @@ type CronRow = {
 
 /**
  * Read the whole board. `now` is injectable for tests only; production
- * callers use the wall clock.
+ * callers use the wall clock. `kv` is the binding the MCP trace reads from
+ * (audit P2-15); without it the board reports the trace as unavailable.
  */
-export async function readMonitorBoard(db: Db, now?: Date): Promise<MonitorBoard> {
+export async function readMonitorBoard(db: Db, now?: Date, kv?: McpKvLike): Promise<MonitorBoard> {
   const at = now ?? new Date();
   const today = utcDay(at);
 
@@ -171,6 +214,8 @@ export async function readMonitorBoard(db: Db, now?: Date): Promise<MonitorBoard
     ownersRow,
     mailboxesRow,
     referrerRows,
+    pvTotalRow,
+    pvTopRows,
     cronRows,
     cronSuccessRows,
   ] = await Promise.all([
@@ -195,6 +240,15 @@ export async function readMonitorBoard(db: Db, now?: Date): Promise<MonitorBoard
     db.prepare('SELECT COUNT(*) AS n FROM owner_emails WHERE verified_at IS NOT NULL').get<CountRow>(),
     db.prepare('SELECT day, host, hits FROM badge_referrers WHERE day >= ? ORDER BY hits DESC, day DESC, host ASC LIMIT ?')
       .all<ReferrerRow>(referrerSince, REFERRER_LIMIT),
+    // PV (audit P2-17). `today_views` is only meaningful for rows whose
+    // `counted_on` is today — an untouched row keeps yesterday's bucket.
+    // The counter counts listed domains only, one upsert per view (the page
+    // beacon dedups per browser per UTC day), capped per domain per day by
+    // PV_DAILY_WRITE_CAP.
+    db.prepare('SELECT COALESCE(SUM(views), 0) AS total, COALESCE(SUM(CASE WHEN counted_on = ? THEN today_views ELSE 0 END), 0) AS today FROM page_views')
+      .get<{ total: number; today: number }>(today),
+    db.prepare('SELECT domain, views, COALESCE(CASE WHEN counted_on = ? THEN today_views ELSE 0 END, 0) AS today FROM page_views ORDER BY views DESC, domain ASC LIMIT ?')
+      .all<{ domain: string; views: number; today: number }>(today, PV_TOP_LIMIT),
     // The newest run per job by event time, not by insertion order: a report
     // that arrives late must not replace a newer result on the board.
     db.prepare(`SELECT r.job, r.status, r.run_id, r.detail, r.started_at, r.finished_at
@@ -274,9 +328,71 @@ export async function readMonitorBoard(db: Db, now?: Date): Promise<MonitorBoard
       host: row.host,
       hits: Number(row.hits),
     })),
+    views: {
+      total: Number(pvTotalRow?.total ?? 0),
+      today: Number(pvTotalRow?.today ?? 0),
+      top: pvTopRows.map(row => ({
+        domain: row.domain,
+        views: Number(row.views),
+        today: Number(row.today),
+      })),
+    },
     cron,
     alerts: buildAlerts(cron, at, new Map(cronSuccessRows.map(row => [row.job, row.finished_at]))),
+    mcp: await readMcpObservation(kv, at),
   };
+}
+
+/**
+ * MCP activity (audit P2-15). The endpoint writes nothing to D1 — it is a
+ * read-only JSON-RPC surface — so the only existing trace is the KV bucket
+ * behind its rate limiter: one key per caller IP per minute window, holding
+ * the request count, expiring with the window. Reading it is therefore a
+ * ~last-two-minutes gauge, not history; a durable per-day counter would need
+ * a new table (a migration, deferred).
+ *
+ * Never throws: a missing binding, a KV error or a malformed key all degrade
+ * to `bound`/zeros so the board still renders.
+ */
+export async function readMcpObservation(kv?: McpKvLike, now = new Date()): Promise<McpObservation> {
+  const base = {
+    rateLimit: MCP_RATE_LIMIT,
+    windowMs: MCP_RATE_WINDOW_MS,
+    toolCount: MCP_TOOLS.length,
+  };
+  if (!kv) return { bound: false, activeIps: 0, requests: 0, windowStart: null, ...base };
+  const bucket = Math.floor(now.getTime() / MCP_RATE_WINDOW_MS);
+  const windowStart = new Date(bucket * MCP_RATE_WINDOW_MS).toISOString();
+  try {
+    const listed = await kv.list({ prefix: 'mcp:', limit: MCP_TRACE_KEY_LIMIT });
+    // Keys look like `mcp:<ip>:<bucket>`; only the current and previous
+    // bucket can still be alive (TTL = one window).
+    const live = listed.keys
+      .map(key => {
+        const match = /^mcp:(.*):(\d+)$/.exec(key.name);
+        if (!match) return null;
+        const keyBucket = Number(match[2]);
+        return Number.isFinite(keyBucket) && keyBucket >= bucket - 1
+          ? { ip: match[1] ?? '', bucket: keyBucket }
+          : null;
+      })
+      .filter((entry): entry is { ip: string; bucket: number } => entry !== null);
+    const counts = await Promise.all(live.map(entry => kv.get(`mcp:${entry.ip}:${entry.bucket}`)));
+    let requests = 0;
+    for (const raw of counts) {
+      const value = Number(raw);
+      if (Number.isFinite(value) && value > 0) requests += value;
+    }
+    return {
+      bound: true,
+      activeIps: new Set(live.map(entry => entry.ip)).size,
+      requests,
+      windowStart,
+      ...base,
+    };
+  } catch {
+    return { bound: true, activeIps: 0, requests: 0, windowStart, ...base };
+  }
 }
 
 /**
@@ -386,6 +502,19 @@ export function renderMonitorBoard(board: MonitorBoard): HtmlEscapedString {
   const referrerRows = board.referrers.map(entry => h`<tr>
     <td>${entry.day}</td><td>${entry.host}</td><td>${entry.hits}</td></tr>`);
 
+  const pvRows = board.views.top.map(entry => h`<tr>
+    <td>${entry.domain}</td><td>${entry.views}</td><td>${entry.today}</td></tr>`);
+
+  const mcp = board.mcp;
+  const mcpStats = h`<div class="stats">
+    ${adminStat('近 1–2 分钟请求', String(mcp.requests), mcp.bound ? `窗口起点 ${mcp.windowStart ?? '—'}` : '未绑定 KV')}
+    ${adminStat('活跃 IP', String(mcp.activeIps))}
+    ${adminStat('限流配置', `${mcp.rateLimit} 次/分/IP`, `窗口 ${mcp.windowMs / 1000}s`)}
+    ${adminStat('工具数', String(mcp.toolCount))}
+  </div>`;
+  const mcpPanel = adminPanel('MCP 调用', h`${mcpStats}
+    <p class="muted">口径：MCP 端点是只读 JSON-RPC、不写 D1；此处读的是它限流器在 KV 里的计数键（每 IP 每分钟一键、随窗口过期），只能反映最近 1–2 分钟的调用强度，不是历史统计${mcp.bound ? '' : '；当前未绑定 KV（内存限流回退），无痕迹可读'}。若要按日调用/错误计数，需新建计数表（属迁移，留待下批）。</p>`);
+
   const stats = h`<div class="stats">
     ${adminStat('收录总数', String(board.listed.total), `30 日新增 ${board.listed.new30}`)}
     ${adminStat('7 日新增', String(board.listed.new7))}
@@ -398,9 +527,18 @@ export function renderMonitorBoard(board: MonitorBoard): HtmlEscapedString {
   </div>`;
 
   return h`${adminNav('/admin/monitor')}
+    <p><a href="/admin/monitor/notify">邮件与通知投递（outbox / 配额 / 入站）</a></p>
     ${adminPanel('告警', h`<div>${alerts}</div>`)}
     ${adminPanel('关键指标', stats)}
     ${adminPanel('定时任务状态', adminTable(['任务', '状态', '开始时间', '结束时间', '运行 ID', '详情'], cronRows))}
+    ${adminPanel('访问量（PV）', h`<div class="stats">
+      ${adminStat('累计 PV', String(board.views.total))}
+      ${adminStat('今日 PV', String(board.views.today), 'UTC 日；页面端每浏览器每域每日去重一次')}
+      ${adminStat('Top 域名', String(board.views.top.length), '按累计 PV 降序，最多 10 个')}
+    </div>
+      ${adminTable(['域名', '累计 PV', '今日 PV'], pvRows,
+        '口径：1×1 像素 / sendBeacon，只统计已收录（sites）域名；单域单日写入上限 20,000（PV_DAILY_WRITE_CAP），超出不计，故今日 PV 为下限。')}`)}
+    ${mcpPanel}
     ${adminPanel('积压每日完成量', adminTable(['日期', '完成数'], doneRows))}
     ${adminPanel('徽章来源', adminTable(['日期', '来源主机', '次数'], referrerRows))}`;
 }

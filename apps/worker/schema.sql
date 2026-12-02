@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS categories (
 CREATE TABLE IF NOT EXISTS sites (
   domain        TEXT PRIMARY KEY,        -- lowercase bare domain, e.g. "example.com"
   title         TEXT,
+  title_override TEXT,                   -- a manual title (admin console); read paths use COALESCE(title_override, title)
   lang          TEXT,                    -- primary language zh/en/...
   category_id   INTEGER REFERENCES categories(id),
   category_override INTEGER REFERENCES categories(id), -- a manual category (admin console); it wins over category_id
@@ -35,6 +36,8 @@ CREATE TABLE IF NOT EXISTS sites (
 );
 CREATE INDEX IF NOT EXISTS idx_sites_category ON sites(category_id);
 CREATE INDEX IF NOT EXISTS idx_sites_grade ON sites(grade);
+-- existing DBs (column added later):
+--   wrangler d1 execute aiapp --command "ALTER TABLE sites ADD COLUMN title_override TEXT" --remote
 
 -- Scan records (history bound to an engine version)
 CREATE TABLE IF NOT EXISTS scans (
@@ -750,6 +753,98 @@ INSTEAD OF INSERT ON admin_setting_save BEGIN
     updated_at = excluded.updated_at, updated_by = excluded.updated_by;
 END;
 
+-- Withdraw a published owner statement (coverage audit P0-3).
+-- Additive: one write-only view with an INSTEAD OF trigger, idempotent on
+-- re-apply. Depends on admin_audit/admin_requests (migrations/admin-domains.sql)
+-- and on the claims table.
+--
+-- Before this file a published claim could never leave the directory: the
+-- moderation trigger only accepted `status = 'pending'`, so unpublishing meant
+-- a raw D1 UPDATE with no audit row and no request id. Now the console
+-- withdraws a statement the way every other console write works — one
+-- statement writes the business change and its audit row, and the request id
+-- is claimed in the same transaction. The runtime read paths
+-- (GET /api/v1/claims, GET /api/v1/claims/published) both filter on
+-- `status = 'published'`, so a withdrawn statement disappears from the API
+-- immediately and from /data/claims.json at the next site build.
+
+CREATE VIEW IF NOT EXISTS admin_claim_unpublish
+  (request_id, subject, claim_id) AS
+  SELECT request_id, subject, 0 AS claim_id FROM admin_audit WHERE 0;
+
+CREATE TRIGGER IF NOT EXISTS admin_claim_unpublish_insert
+INSTEAD OF INSERT ON admin_claim_unpublish BEGIN
+  INSERT INTO admin_audit (request_id, action, subject, target, before_json, after_json, created_at)
+  SELECT NEW.request_id, 'claims.unpublish', NEW.subject, 'claim:' || c.id,
+         json_object('status', c.status),
+         json_object('status', 'withdrawn'),
+         strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  FROM claims c
+  WHERE c.id = NEW.claim_id AND c.status = 'published';
+  SELECT RAISE(IGNORE) WHERE changes() = 0;
+
+  UPDATE claims
+     SET status = 'withdrawn'
+   WHERE id = NEW.claim_id AND status = 'published';
+END;
+
+-- Console handling of the owner mailbox bindings (coverage audit P0-1).
+-- Additive: two write-only views with INSTEAD OF triggers, idempotent on
+-- re-apply. Depends on admin_audit/admin_requests (migrations/admin-domains.sql)
+-- and on the owner_emails table.
+--
+-- The three locks of the mailbox stay with the owner: the console can only
+-- *remove* a binding or silence its notifications. It never mints or resets a
+-- management token, never reads the stored address (the audit row carries the
+-- domain, the notification flag and whether a token exists — never the
+-- cipher, the hash or the plaintext) and never touches the append-only audit
+-- trail.
+
+-- Unbind: delete the confirmed binding. The owner has to walk the three
+-- gates again (domain challenge + mailbox proof + fresh management token).
+CREATE VIEW IF NOT EXISTS admin_owner_unbind
+  (request_id, subject, domain) AS
+  SELECT request_id, subject, '' AS domain FROM admin_audit WHERE 0;
+
+CREATE TRIGGER IF NOT EXISTS admin_owner_unbind_insert
+INSTEAD OF INSERT ON admin_owner_unbind BEGIN
+  INSERT INTO admin_audit (request_id, action, subject, target, before_json, after_json, created_at)
+  SELECT NEW.request_id, 'owner.unbind', NEW.subject, 'owner:' || o.domain,
+         json_object('notify', o.notify, 'verified_at', o.verified_at,
+                     'has_manage_token', o.manage_token_hash IS NOT NULL),
+         json_object('unbound', 1),
+         strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  FROM owner_emails o
+  WHERE o.domain = NEW.domain;
+  SELECT RAISE(IGNORE) WHERE changes() = 0;
+
+  DELETE FROM owner_emails WHERE domain = NEW.domain;
+END;
+
+-- Notify toggle: flip the score-change mail preference only. The binding, the
+-- verification and the management token stay exactly as they are; a toggle to
+-- the value already stored writes no audit row (nothing changed).
+CREATE VIEW IF NOT EXISTS admin_owner_notify
+  (request_id, subject, domain, notify) AS
+  SELECT request_id, subject, '' AS domain, 0 AS notify FROM admin_audit WHERE 0;
+
+CREATE TRIGGER IF NOT EXISTS admin_owner_notify_insert
+INSTEAD OF INSERT ON admin_owner_notify BEGIN
+  INSERT INTO admin_audit (request_id, action, subject, target, before_json, after_json, created_at)
+  SELECT NEW.request_id, 'owner.notify', NEW.subject, 'owner:' || o.domain,
+         json_object('notify', COALESCE(o.notify, 1)),
+         json_object('notify', NEW.notify),
+         strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  FROM owner_emails o
+  WHERE o.domain = NEW.domain AND COALESCE(o.notify, 1) IS NOT NEW.notify;
+  SELECT RAISE(IGNORE) WHERE changes() = 0;
+
+  UPDATE owner_emails
+     SET notify = NEW.notify,
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+   WHERE domain = NEW.domain AND COALESCE(notify, 1) IS NOT NEW.notify;
+END;
+
 -- ---------------------------------------------------------------------------
 -- Domain C — commerce (Pro subscriptions and machine keys).
 --
@@ -843,11 +938,31 @@ CREATE INDEX IF NOT EXISTS idx_scoring_releases_engine ON scoring_releases(engin
 
 -- The advertising ledger, its moderation view and its event budget
 -- (migrations/ads.sql — identical statements, safe to re-apply).
+-- The price column of `ad_offers` is operator-editable: the three sellable
+-- slots read their amount from the `ad_offer_amounts` row of admin_settings
+-- when it holds a valid integer in 1..10000, and fall back to the built-in
+-- default otherwise (no row, malformed JSON, wrong type or out of range).
+-- The same view is what the checkout trigger prices new orders with, so a
+-- price change can never desynchronise the order from the ledger.
 CREATE VIEW IF NOT EXISTS ad_offers (slot, amount, term_days, capacity, available) AS
-  SELECT 'category-top', 49, 30, 3, 1 UNION ALL
-  SELECT 'search-top', 99, 30, 1, 1 UNION ALL
-  SELECT 'home-supporter', 199, 30, 8, 1 UNION ALL
-  SELECT 'report-sponsor', 999, 360, 1, 0;
+  SELECT d.slot,
+         COALESCE(
+           (SELECT CASE WHEN json_valid(x.value_json) THEN
+                      (CASE WHEN typeof(json_extract(x.value_json, '$.' || d.slot)) = 'integer'
+                             AND json_extract(x.value_json, '$.' || d.slot) BETWEEN 1 AND 10000
+                            THEN CAST(json_extract(x.value_json, '$.' || d.slot) AS INTEGER) END)
+                    END
+              FROM admin_settings x
+             WHERE x.key = 'ad_offer_amounts'
+             LIMIT 1),
+           d.amount),
+         d.term_days, d.capacity, d.available
+  FROM (
+    SELECT 'category-top' AS slot, 49 AS amount, 30 AS term_days, 3 AS capacity, 1 AS available
+    UNION ALL SELECT 'search-top', 99, 30, 1, 1
+    UNION ALL SELECT 'home-supporter', 199, 30, 8, 1
+    UNION ALL SELECT 'report-sponsor', 999, 360, 1, 0
+  ) d;
 
 CREATE TABLE IF NOT EXISTS ad_checkouts (
   ad_id INTEGER PRIMARY KEY REFERENCES ads(id),
@@ -858,7 +973,13 @@ CREATE TABLE IF NOT EXISTS ad_checkouts (
   term_days INTEGER NOT NULL CHECK (term_days BETWEEN 30 AND 360 AND term_days % 30 = 0),
   approval_request_id TEXT UNIQUE REFERENCES admin_requests(request_id),
   reviewed_at TEXT,
-  review_note TEXT
+  review_note TEXT,
+  -- The unit price the order was created with. It freezes the price of the
+  -- moment, so a later price change never invalidates an existing checkout
+  -- (the state view checks the total against this column, not against the
+  -- current offer). Added last so a migrated database and a fresh one have
+  -- the same column order.
+  unit_amount INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_ads_ends ON ads(ends_at, id) WHERE status IN ('active', 'paused');
 
@@ -909,7 +1030,7 @@ CREATE VIEW IF NOT EXISTS ad_checkout_state AS
     LEFT JOIN billing_orders b ON b.merchant_order_id = c.merchant_order_id
       AND b.purpose = 'ad' AND b.subject_id = a.domain AND b.amount = c.amount
       AND b.asset = c.asset AND b.chain_key = c.chain_key AND b.term_days = c.term_days
-   WHERE c.amount = CAST(o.amount * (c.term_days / o.term_days) AS TEXT)
+   WHERE c.amount = CAST(c.unit_amount * (c.term_days / o.term_days) AS TEXT)
      AND c.term_days % o.term_days = 0;
 
 CREATE VIEW IF NOT EXISTS approved_ad_placements AS
@@ -965,8 +1086,10 @@ INSTEAD OF INSERT ON ad_checkout_apply BEGIN
 
   INSERT INTO ads (domain, slot, slot_key, headline, body, status, created_at)
   VALUES (NEW.domain, NEW.slot, NEW.slot_key, NEW.headline, NEW.body, 'pending', NEW.created_at);
-  INSERT INTO ad_checkouts (ad_id, merchant_order_id, amount, asset, chain_key, term_days)
-  VALUES (last_insert_rowid(), NEW.merchant_order_id, NEW.amount, NEW.asset, NEW.chain_key, NEW.term_days);
+  INSERT INTO ad_checkouts (ad_id, merchant_order_id, amount, unit_amount, asset, chain_key, term_days)
+  VALUES (last_insert_rowid(), NEW.merchant_order_id, NEW.amount,
+          (SELECT amount FROM ad_offers WHERE slot = NEW.slot),
+          NEW.asset, NEW.chain_key, NEW.term_days);
 END;
 
 CREATE VIEW IF NOT EXISTS admin_ad_moderate (request_id, subject, ad_id, decision, starts_at, note, now) AS
@@ -1358,4 +1481,224 @@ INSTEAD OF INSERT ON admin_charity_record BEGIN
     (amount, asset, chain_key, tx_hash, beneficiary, funded_in_tx, note, approval_request_id, executed_at, created_at)
   VALUES (NEW.amount, 'USDC', 'base', NEW.tx_hash, NEW.beneficiary, NEW.funded_in_tx,
           NEW.note, NEW.request_id, NEW.now, NEW.now);
+END;
+
+-- ---------------------------------------------------------------------------
+-- Domain A (scan & data): manual site status + operator-triggered rescan.
+--   (mirrors migrations/admin-a-domain.sql; idempotent, apply-safe)
+-- ---------------------------------------------------------------------------
+-- M? domain A (scan & data): manual site status + operator-triggered rescan.
+-- Additive: two write-only views, each with one INSTEAD OF INSERT trigger that
+-- performs the business write and its admin_audit row in the SAME statement.
+-- The caller puts the admin_requests claim into the same db.batch, so a change
+-- and its audit trail and its replay claim land together or not at all
+-- (same shape as admin_site_reclassify in migrations/admin-domains.sql).
+--
+-- sites.status had exactly one writer before this file: the daily
+-- directory-alerts reconcile against public/data/delisted.json. Emergency
+-- takedowns therefore needed a file edit + push + up to 24 h wait.
+
+-- ---------------------------------------------------------------------------
+-- 1. Site status machine: active / pending / unreachable / delisted.
+-- Any of the four states may be set from any other; the reason travels inside
+-- the audit row (before = old status, after = new status + reason). A no-op
+-- (same status) writes nothing and no audit row, which the caller reports as
+-- a conflict.
+-- ---------------------------------------------------------------------------
+CREATE VIEW IF NOT EXISTS admin_site_status
+  (request_id, subject, domain, status, reason) AS
+  SELECT request_id, subject, '' AS domain, '' AS status, '' AS reason
+  FROM admin_audit WHERE 0;
+
+CREATE TRIGGER IF NOT EXISTS admin_site_status_insert
+INSTEAD OF INSERT ON admin_site_status BEGIN
+  INSERT INTO admin_audit (request_id, action, subject, target, before_json, after_json, created_at)
+  SELECT NEW.request_id, 'site.status', NEW.subject, 'site:' || s.domain,
+         json_object('status', s.status),
+         json_object('status', NEW.status, 'reason', trim(NEW.reason)),
+         strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  FROM sites s
+  WHERE s.domain = NEW.domain
+    AND s.status IS NOT NEW.status
+    AND NEW.status IN ('active', 'pending', 'unreachable', 'delisted')
+    AND length(trim(NEW.reason)) BETWEEN 1 AND 200;
+  SELECT RAISE(IGNORE) WHERE changes() = 0;
+
+  UPDATE sites
+     SET status = NEW.status,
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+   WHERE domain = NEW.domain AND status IS NOT NEW.status;
+END;
+
+-- ---------------------------------------------------------------------------
+-- 2. Manual rescan enqueue (coverage audit P1-9). One row per domain, shape
+-- identical to the queue drain's own rows: source 'on_demand', status
+-- 'queued', priority 0. The guard mirrors the public rescan/submit semantics:
+-- one active row per domain, and no re-enqueue within a 30-minute window.
+-- The domain itself is validated by the caller (registered-domain regex);
+-- the trigger only enforces the queue-shape invariants.
+-- ---------------------------------------------------------------------------
+CREATE VIEW IF NOT EXISTS admin_queue_enqueue
+  (request_id, subject, domain) AS
+  SELECT request_id, subject, '' AS domain FROM admin_audit WHERE 0;
+
+CREATE TRIGGER IF NOT EXISTS admin_queue_enqueue_insert
+INSTEAD OF INSERT ON admin_queue_enqueue BEGIN
+  INSERT INTO submissions (domain, source, status, created_at, priority)
+  SELECT NEW.domain, 'on_demand', 'queued', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 0
+  WHERE NEW.domain <> ''
+    AND NOT EXISTS (
+      SELECT 1 FROM submissions existing
+      WHERE existing.domain = NEW.domain
+        AND (existing.status IN ('queued', 'pending', 'scanning')
+             OR existing.created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-30 minutes'))
+    );
+  SELECT RAISE(IGNORE) WHERE changes() = 0;
+
+  INSERT INTO admin_audit (request_id, action, subject, target, before_json, after_json, created_at)
+  VALUES (NEW.request_id, 'rescan.enqueue', NEW.subject, 'domain:' || NEW.domain, NULL,
+          json_object('domain', NEW.domain, 'source', 'on_demand', 'status', 'queued'),
+          strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+END;
+
+
+-- Domain B console writes (coverage audit P1-10 / P1-14).
+-- Additive: two write-only views with one INSTEAD OF INSERT trigger each,
+-- idempotent on re-apply (CREATE ... IF NOT EXISTS). Depends on admin_audit /
+-- admin_requests (migrations/admin-domains.sql), on `submissions` and on
+-- `sites`. Same shape as `admin_claim_unpublish` (migrations/claim-unpublish.sql).
+--
+-- Both statements write the business change and its admin_audit row in the
+-- SAME statement; the caller puts the admin_requests claim into the same
+-- db.batch, so a change, its receipt and its replay key land together or not
+-- at all.
+
+-- ---------------------------------------------------------------------------
+-- 1. Reject a submission before the scanner ever sees it.
+--
+-- Before this file `submissions.status = 'rejected'` was declared in
+-- schema.sql but had no writer at all: a spam submission could only be
+-- watched while the queue drained it. The guard is fail-closed — only a row
+-- that is still waiting (`queued` / `pending`) can be rejected, so an item
+-- already handed to the scanner is never yanked out from under the runner
+-- (its POST /api/v1/queue/:domain/done would then answer 404).
+--
+-- `rejected` is not one of the queue's active states
+-- (`GET /api/v1/queue` reads `status IN ('queued','pending','scanning')`),
+-- so a rejected row disappears from the public queue immediately and is not
+-- picked up by any drain. A rejected row stays retryable from domain A.
+-- ---------------------------------------------------------------------------
+CREATE VIEW IF NOT EXISTS admin_submission_reject
+  (request_id, subject, submission_id) AS
+  SELECT request_id, subject, 0 AS submission_id FROM admin_audit WHERE 0;
+
+CREATE TRIGGER IF NOT EXISTS admin_submission_reject_insert
+INSTEAD OF INSERT ON admin_submission_reject BEGIN
+  INSERT INTO admin_audit (request_id, action, subject, target, before_json, after_json, created_at)
+  SELECT NEW.request_id, 'submission.reject', NEW.subject, 'submission:' || q.id,
+         json_object('domain', q.domain, 'status', q.status, 'source', q.source),
+         json_object('domain', q.domain, 'status', 'rejected'),
+         strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  FROM submissions q
+  WHERE q.id = NEW.submission_id
+    AND q.status IN ('queued', 'pending')
+    AND q.domain IS NOT NULL AND trim(q.domain) <> '';
+  SELECT RAISE(IGNORE) WHERE changes() = 0;
+
+  UPDATE submissions
+     SET status = 'rejected'
+   WHERE id = NEW.submission_id AND status IN ('queued', 'pending');
+END;
+
+-- ---------------------------------------------------------------------------
+-- 2. Revoke the owner-verified flag.
+--
+-- The only writer of `sites.verified = 1` is GET /api/v1/verify/check; there
+-- was no way back. The console now flips it to 0 for exactly the sites that
+-- are verified — a no-op writes no audit row and the caller reports a
+-- conflict. `verified` is never touched by d1-sync (scanner-owned columns
+-- only), so a revoked flag survives the next snapshot upsert, and every
+-- runtime read path (`/api/v1/sites*`, the MCP stats aggregate) sees 0 on
+-- the next query. The `owners` row and the mailbox binding are deliberately
+-- left alone: revoking a flag must not destroy the owner's three locks.
+-- ---------------------------------------------------------------------------
+CREATE VIEW IF NOT EXISTS admin_verified_revoke
+  (request_id, subject, domain) AS
+  SELECT request_id, subject, '' AS domain FROM admin_audit WHERE 0;
+
+CREATE TRIGGER IF NOT EXISTS admin_verified_revoke_insert
+INSTEAD OF INSERT ON admin_verified_revoke BEGIN
+  INSERT INTO admin_audit (request_id, action, subject, target, before_json, after_json, created_at)
+  SELECT NEW.request_id, 'site.unverify', NEW.subject, 'site:' || s.domain,
+         json_object('verified', s.verified),
+         json_object('verified', 0),
+         strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  FROM sites s
+  WHERE s.domain = NEW.domain AND s.verified = 1;
+  SELECT RAISE(IGNORE) WHERE changes() = 0;
+
+  UPDATE sites
+     SET verified = 0,
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+   WHERE domain = NEW.domain AND verified = 1;
+END;
+
+
+-- title_override — a manual site title that survives the snapshot upsert
+-- (coverage audit P1-13 / SSOT item 19).
+--
+-- Two columns, two owners:
+--   sites.title          scanner-owned: d1-sync overwrites it from the scan
+--                        snapshot on every sync (`title = COALESCE(excluded.title, sites.title)`).
+--   sites.title_override a title a human typed in the admin console.
+--                        NULL means "no manual decision".
+--
+-- The effective title is COALESCE(title_override, title) — every worker read
+-- path that returns a title uses it, so a manual label wins immediately at
+-- runtime while the snapshot keeps flowing underneath.
+--
+-- IMPORTANT — apply order (existing databases only): the ALTER below runs
+-- first and fails if the column is already there, so this file is applied
+-- ONCE, before the view/trigger. Fresh databases get the column from
+-- schema.sql and never run this ALTER (the parity test builds the legacy
+-- shape without the column and proves this file completes it).
+--
+--   wrangler d1 execute aiapp --file migrations/title-override.sql --remote
+--
+-- The public static pages are NOT covered: they are built from the AFR-data
+-- snapshots, not from D1 (same situation as category_override before the
+-- build-time /api/v1/category-overrides asset). Publishing a manual title on
+-- the site pages needs a build-time asset of its own — a follow-up, not part
+-- of this migration.
+
+
+-- One statement writes the override and its audit row; the caller reserves
+-- the request id in the same db.batch. `title` = '' clears the override
+-- (back to the snapshot title); anything else must be 1..200 characters.
+-- A value that is already stored writes nothing and no audit row.
+CREATE VIEW IF NOT EXISTS admin_site_title
+  (request_id, subject, domain, title) AS
+  SELECT request_id, subject, '' AS domain, '' AS title FROM admin_audit WHERE 0;
+
+CREATE TRIGGER IF NOT EXISTS admin_site_title_insert
+INSTEAD OF INSERT ON admin_site_title BEGIN
+  INSERT INTO admin_audit (request_id, action, subject, target, before_json, after_json, created_at)
+  SELECT NEW.request_id, 'site.title', NEW.subject, 'site:' || s.domain,
+         json_object('title', s.title, 'title_override', s.title_override),
+         json_object('title_override',
+                     CASE WHEN trim(NEW.title) = '' THEN NULL ELSE trim(NEW.title) END),
+         strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  FROM sites s
+  WHERE s.domain = NEW.domain
+    AND length(trim(NEW.title)) <= 200
+    AND NOT (s.title_override IS
+             (CASE WHEN trim(NEW.title) = '' THEN NULL ELSE trim(NEW.title) END));
+  SELECT RAISE(IGNORE) WHERE changes() = 0;
+
+  UPDATE sites
+     SET title_override = CASE WHEN trim(NEW.title) = '' THEN NULL ELSE trim(NEW.title) END,
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+   WHERE domain = NEW.domain
+     AND NOT (title_override IS
+              (CASE WHEN trim(NEW.title) = '' THEN NULL ELSE trim(NEW.title) END));
 END;

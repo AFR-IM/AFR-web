@@ -426,11 +426,18 @@ export async function upsertSnapshot(
   // syncing after a newer one (multi-date backfill, cron racing the CI loop)
   // can never downgrade the live score. Equal scanned_at still updates, so an
   // engine re-run of the same scan refreshes in place.
-  // `status` keeps one exception: a delisted entry stays delisted. The
-  // scanner re-reads a site that is still in the data repo, but the
-  // retirement list (delisted.json) is the operator's decision — only the
-  // directory reconcile may lift it, so a snapshot sync can never resurrect
-  // a retired site behind the operator's back.
+  // `status` is never overwritten by a snapshot: the INSERT carries the
+  // literal 'active' for a brand-new row, and on conflict the existing value
+  // wins. Three writers share the column and each owns a different lane —
+  //   · this sync / the release loader: create new rows as 'active';
+  //   · reconcileDirectoryPresence: the only automated flip (active↔delisted,
+  //     driven by the published delisted.json);
+  //   · the admin console (admin_site_status): manual pending/unreachable/
+  //     delisted/active, each with an audit row.
+  // Before2026-12-01 the conflict branch kept only 'delisted' and reset every
+  // other state to 'active', so a manual 'unreachable' silently disappeared
+  // on the next snapshot sync. A retired site stays retired (only the
+  // reconcile may lift it) and a manual state survives a rescan.
   const siteRun = await db
     .prepare(
       `INSERT INTO sites (domain, title, lang, strategy_tag, grade, score_total, score_l1, score_l2, score_l3,
@@ -445,7 +452,7 @@ export async function upsertSnapshot(
          score_l1 = excluded.score_l1,
          score_l2 = excluded.score_l2,
          score_l3 = excluded.score_l3,
-         status = CASE WHEN sites.status = 'delisted' THEN 'delisted' ELSE excluded.status END,
+         status = CASE WHEN sites.status = 'active' THEN excluded.status ELSE sites.status END,
          updated_at = excluded.updated_at,
          scanned_at = excluded.scanned_at
        WHERE sites.scanned_at IS NULL OR excluded.scanned_at >= sites.scanned_at`,

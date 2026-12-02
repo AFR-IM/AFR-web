@@ -14,8 +14,10 @@ import { LAYER_MAX } from '../../../packages/shared/src/index.ts';
 import { AFR_LAYERS, AFR_VERSION } from './method-checks.ts';
 import { badgeSvg } from './badge.ts';
 import { handleAdmin } from './admin.ts';
+import { dispatchScanQueue } from './scan-dispatch.ts';
 import { readScoringRelease } from './admin-scoring.ts';
 import { clickAd, createAdOrder, expireAds, listActiveAds, readAdOffers, readAdOrder, trackAdImpression } from './ads.ts';
+import { readSalesSwitch } from './sales-switch.ts';
 import { handleAdReport } from './ad-report-page.ts';
 import { recordBadgeReferrer, recordCronRun } from './admin-monitor.ts';
 import { readPublicCharity } from './admin-settings.ts';
@@ -277,9 +279,6 @@ export const API_ORDER_DOMAIN_LIMIT = 5;
 // PV pixel: daily D1 write budget, enforced inside the count upsert
 export const PV_DAILY_WRITE_CAP = 20_000; // leave headroom for scans + sync inside the 100k/day free tier
 
-const SCAN_DISPATCH_URL =
-  'https://api.github.com/repos/AFR-IM/AFR-web/actions/workflows/scan.yml/dispatches';
-
 const PER_PAGE = 20;
 const LEADERBOARD_SIZE = 10;
 
@@ -369,6 +368,8 @@ async function requireTurnstile(
 interface SiteRow extends Row {
   domain: string;
   title: string | null;
+  /** COALESCE(title_override, title) — the title a reader actually sees. */
+  effective_title?: string | null;
   lang: string | null;
   strategy_tag: string | null;
   grade: string | null;
@@ -430,7 +431,7 @@ interface SubmissionRow extends Row {
 function mapSite(row: SiteRow) {
   return {
     domain: row.domain,
-    title: row.title ?? null,
+    title: row.effective_title ?? row.title ?? null,
     lang: row.lang ?? null,
     category: row.category_slug ?? null,
     strategy_tag: row.strategy_tag ?? null,
@@ -1040,37 +1041,6 @@ async function scheduleScanDispatch(
     return dispatchScanQueue(token, fetchImpl);
   }
 }
-async function dispatchScanQueue(
-  token: string | undefined,
-  fetchImpl: typeof fetch,
-): Promise<'ok' | 'deferred'> {
-  if (!token) {
-    console.warn('search-scan: GITHUB_DISPATCH_TOKEN not set, dispatch deferred');
-    return 'deferred';
-  }
-  try {
-    const res = await fetchImpl(SCAN_DISPATCH_URL, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: 'application/vnd.github+json',
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({ ref: 'main', inputs: { mode: 'queue' } }),
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!res.ok) {
-      console.warn(`search-scan: dispatch failed (HTTP ${res.status}), deferred`);
-      return 'deferred';
-    }
-    return 'ok';
-  } catch (err) {
-    console.warn(
-      `search-scan: dispatch error (${err instanceof Error ? err.message : String(err)}), deferred`,
-    );
-    return 'deferred';
-  }
-}
 
 /** Owner-notification pipeline: enqueue the score-change events of verified
  * mailboxes, then drain the outbox through Resend.
@@ -1506,7 +1476,7 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     }
     if (q) {
       const like = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
-      where.push("(s.domain LIKE ? ESCAPE '\\' OR s.title LIKE ? ESCAPE '\\')");
+      where.push("(s.domain LIKE ? ESCAPE '\\' OR COALESCE(s.title_override, s.title) LIKE ? ESCAPE '\\')");
       params.push(like, like);
     }
     const joinSql = 'LEFT JOIN categories c ON c.id = COALESCE(s.category_override, s.category_id)';
@@ -1523,7 +1493,8 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
       .get<{ n: number }>(...params);
     const rows = await db
       .prepare(
-        `SELECT s.*, c.slug AS category_slug FROM sites s ${joinSql} ${whereSql} ${orderSql} LIMIT ? OFFSET ?`,
+        `SELECT s.*, c.slug AS category_slug, COALESCE(s.title_override, s.title) AS effective_title
+         FROM sites s ${joinSql} ${whereSql} ${orderSql} LIMIT ? OFFSET ?`,
       )
       .all<SiteRow>(...params, perPage, (page - 1) * perPage);
 
@@ -1544,7 +1515,8 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
 
     const site = await db
       .prepare(
-        `SELECT s.*, c.slug AS category_slug FROM sites s
+        `SELECT s.*, c.slug AS category_slug, COALESCE(s.title_override, s.title) AS effective_title
+         FROM sites s
          LEFT JOIN categories c ON c.id = COALESCE(s.category_override, s.category_id) WHERE s.domain = ?`,
       )
       .get<SiteRow>(domain);
@@ -1732,7 +1704,8 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     }
     const rows = await db
       .prepare(
-        `SELECT s.*, c.slug AS category_slug FROM sites s
+        `SELECT s.*, c.slug AS category_slug, COALESCE(s.title_override, s.title) AS effective_title
+         FROM sites s
          LEFT JOIN categories c ON c.id = COALESCE(s.category_override, s.category_id)
          WHERE ${where.join(' AND ')}
          ORDER BY s.score_total DESC, s.domain ASC LIMIT ?`,
@@ -1744,7 +1717,7 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
       items: rows.map((row, index) => ({
         rank: index + 1,
         domain: row.domain,
-        title: row.title ?? null,
+        title: row.effective_title ?? row.title ?? null,
         grade: row.grade ?? null,
         score: row.score_total ?? null,
         category: row.category_slug ?? null,
@@ -2328,12 +2301,14 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     return c.json({ items });
   });
   app.get('/api/v1/ads/offers', async (c) => {
-    const salesOpen = c.env?.ADS_SALES_OPEN === 'true'
-      && !!c.env.AIPAY_API_KEY?.trim() && !!c.env.AIPAY_WEBHOOK_SECRET?.trim();
+    const sales = await readSalesSwitch(dbOf(c, overrides), 'ads_sales_open', c.env?.ADS_SALES_OPEN !== 'true');
+    const salesOpen = sales.open
+      && !!c.env?.AIPAY_API_KEY?.trim() && !!c.env.AIPAY_WEBHOOK_SECRET?.trim();
     return c.json({ salesOpen, items: salesOpen ? await readAdOffers(dbOf(c, overrides)) : [] });
   });
   app.post('/api/v1/ads/apply', async (c, next) => {
-    if (c.env?.ADS_SALES_OPEN !== 'true') return c.json({ error: 'ads_sales_closed' }, 403);
+    const sales = await readSalesSwitch(dbOf(c, overrides), 'ads_sales_open', c.env?.ADS_SALES_OPEN !== 'true');
+    if (!sales.open) return c.json({ error: 'ads_sales_closed' }, 403);
     if (!c.env.AIPAY_API_KEY?.trim() || !c.env.AIPAY_WEBHOOK_SECRET?.trim()) {
       return c.json({ error: 'billing_not_configured' }, 503);
     }
@@ -2395,8 +2370,9 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     c.header('Referrer-Policy', 'no-referrer');
     await next();
   };
-  const torchSalesOpen = (env: WorkerEnv | undefined): boolean =>
-    env?.PAID_SALES_OPEN === 'true' && !!env.AIPAY_CHARITY_API_KEY?.trim();
+  const torchSalesOpen = async (env: WorkerEnv | undefined, database: Db): Promise<boolean> =>
+    (await readSalesSwitch(database, 'paid_sales_open', env?.PAID_SALES_OPEN !== 'true')).open
+      && !!env?.AIPAY_CHARITY_API_KEY?.trim();
 
   app.use('/api/v1/torch/*', liveJsonHeaders);
   app.use('/api/v1/promos', liveJsonHeaders);
@@ -2422,14 +2398,14 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     const board = await readTorchLeaderboard(dbOf(c, overrides), {
       tab: c.req.query('tab'),
       page: Number.isSafeInteger(page) ? page : 1,
-      salesOpen: torchSalesOpen(c.env),
+      salesOpen: await torchSalesOpen(c.env, dbOf(c, overrides)),
     });
     return board ? c.json(board) : c.json({ error: 'invalid_tab' }, 400);
   });
   app.get('/api/v1/torch/detail', async (c) => {
     const detail = await readTorchDetail(dbOf(c, overrides), {
       domain: c.req.query('domain'),
-      salesOpen: torchSalesOpen(c.env),
+      salesOpen: await torchSalesOpen(c.env, dbOf(c, overrides)),
     });
     return detail ? c.json(detail) : c.json({ error: 'invalid_domain' }, 400);
   });
@@ -2439,7 +2415,8 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     return c.json({ promo });
   });
   app.post('/api/v1/promo/apply', async (c, next) => {
-    if (c.env?.PAID_SALES_OPEN !== 'true') return c.json({ error: 'promo_sales_closed' }, 403);
+    const sales = await readSalesSwitch(dbOf(c, overrides), 'paid_sales_open', c.env?.PAID_SALES_OPEN !== 'true');
+    if (!sales.open) return c.json({ error: 'promo_sales_closed' }, 403);
     if (!c.env.AIPAY_PROMO_API_KEY?.trim()) return c.json({ error: 'billing_not_configured' }, 503);
     return next();
   }, smallBody, async (c) => {

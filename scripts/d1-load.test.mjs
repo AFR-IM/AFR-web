@@ -14,6 +14,9 @@ import {
   buildDayStatements,
   evidenceStatements,
   compoundUpsert,
+  SITE_COLUMNS,
+  SITE_CONFLICT,
+  SITE_UPDATES,
 } from './d1-load.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -382,4 +385,49 @@ test('schema.sql enforces one scan row per snapshot_path', () => {
   insert.run('acme.dev', 'afr-1.0.0', null);
   insert.run('acme.dev', 'afr-1.0.0', null);
   db.close();
+});
+
+test('a release reload never resets a manual sites.status to active', () => {
+  const root = mkdtempSync(join(tmpdir(), 'd1-load-'));
+  try {
+    const dir = writeDay(root, DATE, {
+      'acme.dev': makeSnapshot('acme.dev', { score: 87, grade: 'B', points: 3, status: 'pass' }),
+    });
+    const db = openDb();
+    applyDay(db, dir);
+
+    // an operator sets a manual state (console write, migrations/admin-a-domain.sql)
+    db.prepare("UPDATE sites SET status = 'unreachable' WHERE domain = 'acme.dev'").run();
+
+    // the next release re-scores the same domain
+    writeDay(root, DATE, {
+      'acme.dev': makeSnapshot('acme.dev', { score: 91, grade: 'A', points: 3, status: 'pass' }),
+    });
+    applyDay(db, dir);
+
+    const site = db
+      .prepare('SELECT status, grade, score_total FROM sites WHERE domain = ?')
+      .get('acme.dev');
+    assert.equal(site.status, 'unreachable', 'status is not a snapshot-owned column');
+    assert.equal(site.grade, 'A', 'scanner-owned columns still refresh');
+    assert.equal(site.score_total, 91);
+    db.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the generated sites upsert preserves status instead of overwriting it', () => {
+  const [stmt] = compoundUpsert(
+    'sites',
+    SITE_COLUMNS,
+    SITE_CONFLICT,
+    SITE_UPDATES,
+    [["'acme.dev'", "'active'"]],
+  );
+  assert.ok(
+    stmt.includes("status = CASE WHEN sites.status = 'active' THEN excluded.status ELSE sites.status END"),
+    'the conflict branch must keep the stored state',
+  );
+  assert.ok(!/\bstatus = excluded\.status\b/.test(stmt), 'no plain status overwrite');
 });

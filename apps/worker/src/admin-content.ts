@@ -1,14 +1,23 @@
 // src/admin-content.ts — the content & community board of the administrator
 // console (SSOT item 18, domain B).
 //
-// Three operator workflows live here:
+// Four operator workflows live here:
 //   1. claim moderation       — owner statements wait in `claims` until an
-//                               operator publishes or rejects them;
+//                               operator publishes or rejects them, and a
+//                               published one can be withdrawn again
+//                               (`claims.unpublish`, coverage audit P0-3);
 //   2. batch reclassification — the directory is full of sites in the `other`
 //                               category, so the operator moves them in
 //                               batches;
 //   3. correction tickets     — a tracked request to fix a category, title,
 //                               score or state.
+//   4. queue / verified / title — a queued submission can be rejected before
+//                               the scanner sees it (`submission.reject`,
+//                               P1-10), an owner-verified flag can be revoked
+//                               (`site.unverify`, P1-14) and a manual title
+//                               can be pinned over the snapshot
+//                               (`site.title`, P1-13).
+// (The owner-mailbox handling lives in src/admin-owners.ts, same domain.)
 //
 // Every write is paired with its row in the shared append-only audit trail
 // (src/admin-audit.ts). The business write and the audit row are put into one
@@ -62,6 +71,11 @@ const RECLASSIFY_BATCH_LIMIT = 40;
 const IN_CHUNK = 50;
 /** Maximum length of a correction ticket detail. */
 const DETAIL_MAX = 500;
+/** Maximum length of a manual site title (`sites.title_override`). */
+const TITLE_MAX = 200;
+/** The queue states a submission may still be rejected from (fail-closed:
+ * an item already handed to the scanner is never yanked from under it). */
+const REJECTABLE_STATUSES = ['queued', 'pending'] as const;
 /** The kinds a correction ticket may carry. */
 const TICKET_KINDS = ['category', 'title', 'score', 'status', 'other'] as const;
 
@@ -97,10 +111,29 @@ export interface VerifiedSite {
   mailbox_registered: 0 | 1;
 }
 
+/** A submission that is still waiting for the scanner. */
+export interface PendingSubmission {
+  id: number;
+  domain: string;
+  source: string | null;
+  status: string;
+  created_at: string | null;
+}
+
+/** A site whose title a human pinned over the snapshot. */
+export interface TitleOverrideRow {
+  domain: string;
+  title: string | null;
+  title_override: string;
+}
+
 export interface ContentBoard {
   pendingClaims: PendingClaim[];
+  publishedClaims: PendingClaim[];
   tickets: CorrectionTicket[];
   verifiedSites: VerifiedSite[];
+  pendingSubmissions: PendingSubmission[];
+  titleOverrides: TitleOverrideRow[];
   categories: { id: number; slug: string; name_zh: string | null; name_en: string | null }[];
   otherCount: number;
   otherSites: { domain: string; title: string | null; rank: number | null; grade: string | null }[];
@@ -155,13 +188,33 @@ interface OtherSiteRow {
   grade: string | null;
 }
 
+interface SubmissionRow {
+  id: number;
+  domain: string;
+  source: string | null;
+  status: string;
+  created_at: string | null;
+}
+
+interface TitleRow {
+  domain: string;
+  title: string | null;
+  title_override: string;
+}
+
 /** The private board data. Call only after the admin access check passed. */
 export async function readContentBoard(db: Db): Promise<ContentBoard> {
-  const [claims, tickets, verified, categories, other, otherSites, audit] = await Promise.all([
+  const [claims, published, tickets, verified, submissions, titleOverrides, categories, other, otherSites, audit] = await Promise.all([
     db
       .prepare(
         `SELECT id, domain, statement, created_at FROM claims
          WHERE status = 'pending' ORDER BY id ASC LIMIT ?`,
+      )
+      .all<ClaimRow>(BOARD_LIMIT),
+    db
+      .prepare(
+        `SELECT id, domain, statement, created_at FROM claims
+         WHERE status = 'published' ORDER BY id DESC LIMIT ?`,
       )
       .all<ClaimRow>(BOARD_LIMIT),
     db
@@ -173,7 +226,7 @@ export async function readContentBoard(db: Db): Promise<ContentBoard> {
       .all<TicketRow>(BOARD_LIMIT),
     db
       .prepare(
-        `SELECT s.domain, s.title, s.grade,
+        `SELECT s.domain, COALESCE(s.title_override, s.title) AS title, s.grade,
                 o.verified_at AS verified_at,
                 o.verify_method AS verify_method,
                 CASE WHEN m.domain IS NULL THEN 0 ELSE 1 END AS mailbox_registered
@@ -185,6 +238,24 @@ export async function readContentBoard(db: Db): Promise<ContentBoard> {
          LIMIT ?`,
       )
       .all<VerifiedRow>(BOARD_LIMIT),
+    // The rejectable queue: only rows that are still waiting, never an item
+    // already handed to the scanner (see migrations/admin-b-domain.sql).
+    db
+      .prepare(
+        `SELECT id, domain, source, status, created_at FROM submissions
+         WHERE status IN ('${REJECTABLE_STATUSES.join("', '")}')
+           AND domain IS NOT NULL AND trim(domain) <> ''
+         ORDER BY (created_at IS NULL), created_at ASC, id ASC LIMIT ?`,
+      )
+      .all<SubmissionRow>(BOARD_LIMIT),
+    // The pinned titles: everything the operator set by hand, newest first.
+    db
+      .prepare(
+        `SELECT domain, title, title_override FROM sites
+         WHERE title_override IS NOT NULL
+         ORDER BY (updated_at IS NULL), updated_at DESC, domain ASC LIMIT ?`,
+      )
+      .all<TitleRow>(BOARD_LIMIT),
     db.prepare(`SELECT id, slug, name_zh, name_en FROM categories ORDER BY id ASC`).all<CategoryRow>(),
     db
       .prepare(
@@ -194,9 +265,10 @@ export async function readContentBoard(db: Db): Promise<ContentBoard> {
       .get<{ n: number }>(),
     db
       .prepare(
-        `SELECT s.domain, s.title, s.rank, s.grade FROM sites s
+        `SELECT s.domain, COALESCE(s.title_override, s.title) AS title, s.rank, s.grade FROM sites s
          JOIN categories c ON c.id = COALESCE(s.category_override, s.category_id)
-         WHERE c.slug = 'other' AND s.title IS NOT NULL AND trim(s.title) <> ''
+         WHERE c.slug = 'other' AND COALESCE(s.title_override, s.title) IS NOT NULL
+           AND trim(COALESCE(s.title_override, s.title)) <> ''
          ORDER BY (s.rank IS NULL), s.rank ASC, s.domain ASC
          LIMIT ?`,
       )
@@ -206,6 +278,12 @@ export async function readContentBoard(db: Db): Promise<ContentBoard> {
 
   return {
     pendingClaims: claims.map(row => ({
+      id: row.id,
+      domain: row.domain ?? '',
+      statement: row.statement ?? '',
+      created_at: row.created_at,
+    })),
+    publishedClaims: published.map(row => ({
       id: row.id,
       domain: row.domain ?? '',
       statement: row.statement ?? '',
@@ -230,6 +308,18 @@ export async function readContentBoard(db: Db): Promise<ContentBoard> {
       verify_method: row.verify_method,
       mailbox_registered: row.mailbox_registered === 1 ? 1 : 0,
     })),
+    pendingSubmissions: submissions.map(row => ({
+      id: row.id,
+      domain: row.domain,
+      source: row.source,
+      status: row.status,
+      created_at: row.created_at,
+    })),
+    titleOverrides: titleOverrides.map(row => ({
+      domain: row.domain,
+      title: row.title,
+      title_override: row.title_override,
+    })),
     categories: categories.map(row => ({
       id: row.id,
       slug: row.slug,
@@ -251,8 +341,9 @@ export async function readContentBoard(db: Db): Promise<ContentBoard> {
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-/** The canonical key of a site. `null` when the input is not a domain. */
-function canonicalDomain(raw: unknown): string | null {
+/** The canonical key of a site. `null` when the input is not a domain.
+ * Shared with the domain-A boards (admin-sites / admin-rescan). */
+export function canonicalDomain(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const stripped = stripHost(raw);
   if (!stripped) return null;
@@ -260,14 +351,14 @@ function canonicalDomain(raw: unknown): string | null {
 }
 
 /** The replay key of an action. Empty when the caller sent nothing usable. */
-function normalizeRequestId(raw: unknown): string {
+export function normalizeRequestId(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const id = raw.trim().toLowerCase();
   return id.length > 0 && id.length <= 128 ? id : '';
 }
 
 /** The authenticated operator. Never taken from the request body. */
-function normalizeSubject(raw: unknown): string {
+export function normalizeSubject(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const subject = raw.trim();
   return subject.length > 0 && subject.length <= 256 ? subject : '';
@@ -316,7 +407,7 @@ async function reserveRequest(
 }
 
 /** True when the failure was the replay key (unique index) rather than a bug. */
-function isReplayViolation(error: unknown): boolean {
+export function isReplayViolation(error: unknown): boolean {
   const message = String((error as { message?: unknown } | null)?.message ?? error);
   return /UNIQUE constraint failed|append-only/i.test(message);
 }
@@ -334,7 +425,7 @@ function isReplayViolation(error: unknown): boolean {
  * reports no rows of its own — the audit row the trigger wrote is the proof
  * that the change landed, and it exists exactly when it did.
  */
-async function landedCount(db: Db, requestId: string, action: string): Promise<number> {
+export async function landedCount(db: Db, requestId: string, action: string): Promise<number> {
   const row = await db
     .prepare('SELECT COUNT(*) AS n FROM admin_audit WHERE request_id = ? AND action = ?')
     .get<{ n: number }>(requestId, action);
@@ -404,6 +495,234 @@ export async function moderateClaims(
   }
   const changed = await landedCount(db, requestId, action);
   return { result: 'applied', changed, skipped };
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Withdrawing a published statement
+// ---------------------------------------------------------------------------
+
+/**
+ * Withdraw a published owner statement (coverage audit P0-3).
+ *
+ * Only a `published` claim can be withdrawn — pending and rejected ones are
+ * counted as skipped. The withdrawal lands as `status = 'withdrawn'`, which
+ * every public read path filters out (`status = 'published'`), so the
+ * statement disappears from `GET /api/v1/claims/published` immediately and
+ * from `/data/claims.json` at the next site build.
+ *
+ * `confirm` must repeat the claim's domain (the console has no script, so the
+ * typed confirmation is the guard against a mis-click); a mismatch conflicts
+ * without touching anything.
+ */
+export async function unpublishClaim(
+  db: Db,
+  input: { requestId: string; subject: string; claimId: number; confirm: string },
+): Promise<{ result: 'applied' | 'replayed' | 'conflict'; changed: number }> {
+  const requestId = normalizeRequestId(input.requestId);
+  const subject = normalizeSubject(input.subject);
+  const claimId = input.claimId;
+  if (!requestId || !subject || !Number.isSafeInteger(claimId) || claimId < 1) {
+    return { result: 'conflict', changed: 0 };
+  }
+  if (await requestReserved(db, requestId)) return { result: 'replayed', changed: 0 };
+
+  const claim = await db
+    .prepare(`SELECT id, domain, status FROM claims WHERE id = ?`)
+    .get<{ id: number; domain: string | null; status: string }>(claimId);
+  if (!claim || claim.status !== 'published') return { result: 'conflict', changed: 0 };
+
+  // The typed confirmation: the domain of the statement (a claim without a
+  // domain confirms with its id) has to come back before anything is hidden.
+  const expected = (claim.domain ?? '').trim().toLowerCase() || `claim:${claim.id}`;
+  if (String(input.confirm ?? '').trim().toLowerCase() !== expected) {
+    return { result: 'conflict', changed: 0 };
+  }
+
+  // The trigger reads the old status inside the transaction, writes the audit
+  // row only when the claim really is published, and withdraws it — one
+  // statement, so the trail and the state can never disagree.
+  const writes: { sql: string; params: SqlParam[] }[] = [
+    reserveRequestStatement({ requestId, action: 'claims.unpublish', subject }),
+    {
+      sql: `INSERT INTO admin_claim_unpublish (request_id, subject, claim_id)
+            VALUES (?, ?, ?)`,
+      params: [requestId, subject, claimId],
+    },
+  ];
+
+  try {
+    await db.batch(writes);
+  } catch (error) {
+    if (isReplayViolation(error) && (await requestReserved(db, requestId))) {
+      return { result: 'replayed', changed: 0 };
+    }
+    throw error;
+  }
+  const changed = await landedCount(db, requestId, 'claims.unpublish');
+  if (changed !== 1) return { result: 'conflict', changed: 0 };
+  return { result: 'applied', changed };
+}
+
+// ---------------------------------------------------------------------------
+// 1c. Rejecting a submission before the scanner sees it (P1-10)
+// ---------------------------------------------------------------------------
+
+/**
+ * Reject one queued submission (coverage audit P1-10).
+ *
+ * `rejected` is not one of the queue's active states, so the public
+ * `GET /api/v1/queue` — and every drain that reads it — stops returning the
+ * row on the next query: no queue filter had to change, and a rejected row
+ * can still be retried from domain A.
+ *
+ * Only `queued` / `pending` rows are accepted (fail-closed): an item already
+ * handed to the scanner is never pulled from under the runner, whose
+ * `POST /api/v1/queue/:domain/done` would then answer 404. `confirm` must
+ * repeat the submission's domain — the console has no script, so the typed
+ * confirmation is the guard against a mis-click.
+ */
+export async function rejectSubmission(
+  db: Db,
+  input: { requestId: string; subject: string; submissionId: number; confirm: string },
+): Promise<{ result: 'applied' | 'replayed' | 'conflict' }> {
+  const requestId = normalizeRequestId(input.requestId);
+  const subject = normalizeSubject(input.subject);
+  const submissionId = input.submissionId;
+  if (!requestId || !subject || !Number.isSafeInteger(submissionId) || submissionId < 1) {
+    return { result: 'conflict' };
+  }
+  if (await requestReserved(db, requestId)) return { result: 'replayed' };
+
+  const row = await db
+    .prepare('SELECT id, domain, status FROM submissions WHERE id = ?')
+    .get<{ id: number; domain: string | null; status: string }>(submissionId);
+  const domain = (row?.domain ?? '').trim().toLowerCase();
+  if (!row || !domain || !(REJECTABLE_STATUSES as readonly string[]).includes(row.status)) {
+    return { result: 'conflict' };
+  }
+  if (String(input.confirm ?? '').trim().toLowerCase() !== domain) return { result: 'conflict' };
+
+  // The trigger reads the state inside the transaction, writes the audit row
+  // only when the row is still rejectable, and rejects it — one statement.
+  const writes: { sql: string; params: SqlParam[] }[] = [
+    reserveRequestStatement({ requestId, action: 'submission.reject', subject }),
+    {
+      sql: `INSERT INTO admin_submission_reject (request_id, subject, submission_id)
+            VALUES (?, ?, ?)`,
+      params: [requestId, subject, submissionId],
+    },
+  ];
+  try {
+    await db.batch(writes);
+  } catch (error) {
+    if (isReplayViolation(error) && (await requestReserved(db, requestId))) {
+      return { result: 'replayed' };
+    }
+    throw error;
+  }
+  if ((await landedCount(db, requestId, 'submission.reject')) !== 1) return { result: 'conflict' };
+  return { result: 'applied' };
+}
+
+// ---------------------------------------------------------------------------
+// 1d. Revoking the owner-verified flag (P1-14)
+// ---------------------------------------------------------------------------
+
+/**
+ * Revoke `sites.verified` for one site (coverage audit P1-14).
+ *
+ * The flag is read at runtime by `/api/v1/sites*` and by the MCP stats
+ * aggregate, so a revocation is visible on the next query; the `owners` row
+ * and the mailbox binding stay untouched — revoking a flag must not destroy
+ * the owner's three locks. A site that is not verified conflicts (a no-op
+ * writes no audit row).
+ */
+export async function revokeVerifiedSite(
+  db: Db,
+  input: { requestId: string; subject: string; domain: string; confirm: string },
+): Promise<{ result: 'applied' | 'replayed' | 'conflict' }> {
+  const requestId = normalizeRequestId(input.requestId);
+  const subject = normalizeSubject(input.subject);
+  const domain = canonicalDomain(input.domain);
+  if (!requestId || !subject || !domain) return { result: 'conflict' };
+  if (String(input.confirm ?? '').trim().toLowerCase() !== domain) return { result: 'conflict' };
+  if (await requestReserved(db, requestId)) return { result: 'replayed' };
+
+  const current = await db
+    .prepare('SELECT verified FROM sites WHERE domain = ?')
+    .get<{ verified: number | null }>(domain);
+  if (!current || current.verified !== 1) return { result: 'conflict' };
+
+  const writes: { sql: string; params: SqlParam[] }[] = [
+    reserveRequestStatement({ requestId, action: 'site.unverify', subject }),
+    {
+      sql: `INSERT INTO admin_verified_revoke (request_id, subject, domain) VALUES (?, ?, ?)`,
+      params: [requestId, subject, domain],
+    },
+  ];
+  try {
+    await db.batch(writes);
+  } catch (error) {
+    if (isReplayViolation(error) && (await requestReserved(db, requestId))) {
+      return { result: 'replayed' };
+    }
+    throw error;
+  }
+  if ((await landedCount(db, requestId, 'site.unverify')) !== 1) return { result: 'conflict' };
+  return { result: 'applied' };
+}
+
+// ---------------------------------------------------------------------------
+// 1e. Pinning a manual site title (P1-13)
+// ---------------------------------------------------------------------------
+
+/**
+ * Set (or clear) `sites.title_override` for one site (coverage audit P1-13).
+ *
+ * The snapshot keeps overwriting `sites.title` on every sync, so a manual
+ * title lives in its own column and every read path applies
+ * COALESCE(title_override, title). `clear` removes the override and lets the
+ * snapshot title win again. An unchanged value conflicts — the same no-op
+ * rule the status machine follows.
+ */
+export async function setSiteTitle(
+  db: Db,
+  input: { requestId: string; subject: string; domain: string; title: string; clear?: boolean },
+): Promise<{ result: 'applied' | 'replayed' | 'conflict' }> {
+  const requestId = normalizeRequestId(input.requestId);
+  const subject = normalizeSubject(input.subject);
+  const domain = canonicalDomain(input.domain);
+  const value = input.clear ? '' : String(input.title ?? '').trim();
+  if (!requestId || !subject || !domain) return { result: 'conflict' };
+  if (value.length > TITLE_MAX) return { result: 'conflict' };
+  if (!input.clear && value.length === 0) return { result: 'conflict' };
+  if (await requestReserved(db, requestId)) return { result: 'replayed' };
+
+  const current = await db
+    .prepare('SELECT title_override FROM sites WHERE domain = ?')
+    .get<{ title_override: string | null }>(domain);
+  if (!current) return { result: 'conflict' };
+  const next = value === '' ? null : value;
+  if ((current.title_override ?? null) === next) return { result: 'conflict' };
+
+  const writes: { sql: string; params: SqlParam[] }[] = [
+    reserveRequestStatement({ requestId, action: 'site.title', subject }),
+    {
+      sql: `INSERT INTO admin_site_title (request_id, subject, domain, title)
+            VALUES (?, ?, ?, ?)`,
+      params: [requestId, subject, domain, value],
+    },
+  ];
+  try {
+    await db.batch(writes);
+  } catch (error) {
+    if (isReplayViolation(error) && (await requestReserved(db, requestId))) {
+      return { result: 'replayed' };
+    }
+    throw error;
+  }
+  if ((await landedCount(db, requestId, 'site.title')) !== 1) return { result: 'conflict' };
+  return { result: 'applied' };
 }
 
 // ---------------------------------------------------------------------------
@@ -605,9 +924,13 @@ export async function closeCorrectionTicket(
 /** The B domain page. The caller wraps it into the console document. */
 export function renderContentBoard(board: ContentBoard): HtmlEscapedString {
   return h`${adminNav('/admin/content')}
+    <p><a href="/admin/content/owners">站主邮箱处置（解绑 / 通知开关 / 换绑历史）</a></p>
     ${adminPanel('待审声明', claimsSection(board))}
+    ${adminPanel('待扫提交（可拒绝）', pendingSubmissionsSection(board))}
+    ${adminPanel('已发布声明（可撤下）', publishedClaimsSection(board))}
+    ${adminPanel('已验证站点抽查（可撤销）', verifiedSection(board))}
+    ${adminPanel('标题人工覆盖（title_override）', titleOverrideSection(board))}
     ${adminPanel('纠错工单', ticketsSection(board))}
-    ${adminPanel('已验证站点抽查', verifiedSection(board))}
     ${adminPanel('批量重分类', reclassifySection(board))}
     ${adminPanel('最近审计记录', renderAuditTable(board.audit, '共享审计轨迹，最近 50 条。'))}`;
 }
@@ -646,6 +969,44 @@ function claimsSection(board: ContentBoard): HtmlEscapedString {
   return h`${adminStat('待审声明', String(board.pendingClaims.length))}
     ${board.pendingClaims.length ? '' : adminAlert('warn', '暂无待审声明。')}
     ${adminForm('/admin/content/claims', crypto.randomUUID(), fields, '提交审核', '批量审核声明')}`;
+}
+
+/** The published statements and the withdraw form beside each of them. */
+function publishedClaimsSection(board: ContentBoard): HtmlEscapedString {
+  const rows = board.publishedClaims.map(claim =>
+    h`<tr>
+      <th scope="row">${claim.id}</th>
+      <td>${claim.domain}</td>
+      <td>${claim.statement}</td>
+      <td>${claim.created_at ?? ''}</td>
+      <td>${withdrawClaimForm(claim)}</td>
+    </tr>`,
+  );
+  const table = adminTable(
+    ['编号', '域名', '声明', '发布时间', '操作'],
+    rows,
+    '最新发布的 50 条；撤下后公开读接口立即不再返回，下次构建同步移出 /data/claims.json。',
+  );
+  return h`${adminStat('已发布声明', String(board.publishedClaims.length))}
+    ${board.publishedClaims.length ? '' : adminAlert('warn', '暂无已发布声明。')}
+    ${table}`;
+}
+
+/** The withdraw form of one published statement: type the domain to confirm. */
+function withdrawClaimForm(claim: PendingClaim): HtmlEscapedString {
+  const expected = claim.domain.trim().toLowerCase() || `claim:${claim.id}`;
+  return adminForm(
+    '/admin/content/claims/unpublish',
+    crypto.randomUUID(),
+    h`<input type="hidden" name="claim_id" value="${claim.id}">
+      ${adminField(
+        `输入 ${expected} 确认`,
+        h`<input name="confirm" required maxlength="253" autocomplete="off" placeholder="${expected}">`,
+      )}`,
+    '撤下声明',
+    undefined,
+    'danger',
+  );
 }
 
 /** The correction ticket list plus the form that opens a new ticket. */
@@ -720,14 +1081,111 @@ function verifiedSection(board: ContentBoard): HtmlEscapedString {
       <td>${site.verified_at ?? ''}</td>
       <td>${site.verify_method ?? ''}</td>
       <td>${site.mailbox_registered === 1 ? '已登记' : '未登记'}</td>
+      <td>${revokeVerifiedForm(site)}</td>
     </tr>`,
   );
   const table = adminTable(
-    ['域名', '标题', '等级', '验证时间', '验证方式', '邮箱登记'],
+    ['域名', '标题', '等级', '验证时间', '验证方式', '邮箱登记', '操作'],
     rows,
-    '已验证站点的抽查，最多 50 条。',
+    '已验证站点的抽查，最多 50 条。撤销后运行时接口（/api/v1/sites*、MCP 统计）立即读到 verified = false；站主邮箱绑定不动，重新走一次验证即可再置位。',
   );
   return h`${adminStat('已验证站点', String(board.verifiedSites.length))} ${table}`;
+}
+
+/** The revoke form of one verified site: type the domain to confirm. */
+function revokeVerifiedForm(site: VerifiedSite): HtmlEscapedString {
+  const expected = site.domain.trim().toLowerCase();
+  return adminForm(
+    '/admin/content/verified/revoke',
+    crypto.randomUUID(),
+    h`<input type="hidden" name="domain" value="${site.domain}">
+      ${adminField(
+        `输入 ${expected} 确认`,
+        h`<input name="confirm" required maxlength="253" autocomplete="off" placeholder="${expected}">`,
+      )}`,
+    '撤销验证',
+    undefined,
+    'danger',
+  );
+}
+
+/** The submissions still waiting for the scanner, with the reject form. */
+function pendingSubmissionsSection(board: ContentBoard): HtmlEscapedString {
+  const rows = board.pendingSubmissions.map(submission =>
+    h`<tr>
+      <th scope="row">#${submission.id}</th>
+      <td>${submission.domain}</td>
+      <td>${submission.source ?? ''}</td>
+      <td>${submission.status}</td>
+      <td>${submission.created_at ?? ''}</td>
+      <td>${rejectSubmissionForm(submission)}</td>
+    </tr>`,
+  );
+  const table = adminTable(
+    ['编号', '域名', '来源', '队列状态', '入队时间', '操作'],
+    rows,
+    '只列仍在排队的提交（queued / pending，最多 50 条）；已交给扫描器的条目不在此列，也不能在这里拒绝。拒绝后公开队列接口立即不再返回该域名，仍可从 A 域重新入队。',
+  );
+  return h`${adminStat('待扫提交', String(board.pendingSubmissions.length))}
+    ${board.pendingSubmissions.length ? '' : adminAlert('warn', '暂无待扫提交。')}
+    ${table}`;
+}
+
+/** The reject form of one submission: type the domain to confirm. */
+function rejectSubmissionForm(submission: PendingSubmission): HtmlEscapedString {
+  const expected = submission.domain.trim().toLowerCase();
+  return adminForm(
+    '/admin/content/submissions/reject',
+    crypto.randomUUID(),
+    h`<input type="hidden" name="submission_id" value="${submission.id}">
+      ${adminField(
+        `输入 ${expected} 确认`,
+        h`<input name="confirm" required maxlength="253" autocomplete="off" placeholder="${expected}">`,
+      )}`,
+    '拒绝提交',
+    undefined,
+    'danger',
+  );
+}
+
+/** The pinned titles, the clear button beside each of them, and the set form. */
+function titleOverrideSection(board: ContentBoard): HtmlEscapedString {
+  const rows = board.titleOverrides.map(entry =>
+    h`<tr>
+      <th scope="row">${entry.domain}</th>
+      <td>${entry.title ?? ''}</td>
+      <td>${entry.title_override}</td>
+      <td>${clearTitleForm(entry)}</td>
+    </tr>`,
+  );
+  const table = adminTable(
+    ['域名', '快照标题', '人工覆盖', '操作'],
+    rows,
+    '已人工改名的站点（最多 50 条）。覆盖只影响 Worker 运行时接口（/api/v1/sites*、MCP、站主面板）；公开静态页从快照构建，要生效需另接构建期资产。',
+  );
+  const form = adminForm(
+    '/admin/content/title',
+    crypto.randomUUID(),
+    h`${adminField('域名', h`<input name="domain" required maxlength="253" placeholder="example.com">`)}
+      ${adminField('新标题（1–200 字）', h`<input name="title" required maxlength="200">`)}`,
+    '设置标题覆盖',
+    '改标题（写入 sites.title_override，同事务写审计）',
+  );
+  return h`${adminStat('人工标题数', String(board.titleOverrides.length))}
+    ${table}
+    ${form}`;
+}
+
+/** The clear form of one override: the snapshot title wins again. */
+function clearTitleForm(entry: TitleOverrideRow): HtmlEscapedString {
+  return adminForm(
+    '/admin/content/title/clear',
+    crypto.randomUUID(),
+    h`<input type="hidden" name="domain" value="${entry.domain}">`,
+    '清除覆盖',
+    undefined,
+    'danger',
+  );
 }
 
 /** The batch reclassification tool: a target category and the sites to move. */

@@ -37,6 +37,16 @@ export const ADMIN_NAV: AdminNavItem[] = [
   { href: '/admin/audit', label: '审计日志' },
 ];
 
+/** The sub-pages of domain A (scan & data). Rendered under the section nav on
+ * every A-domain page so the queue board, the status machine, the manual
+ * rescan form and the score-jump review stay one click apart. */
+export const A_DOMAIN_NAV: AdminNavItem[] = [
+  { href: '/admin/', label: '队列看板' },
+  { href: '/admin/sites', label: '站点状态' },
+  { href: '/admin/rescan', label: '触发重扫' },
+  { href: '/admin/score-deltas', label: '分数突变 ±20' },
+];
+
 const STYLE = `
 :root {
   color-scheme: dark light;
@@ -109,6 +119,9 @@ nav a { text-decoration: none; padding: .35rem .8rem; border-radius: 999px;
 nav a:hover { color: var(--text-1); border-color: var(--brand-dim); }
 nav a[aria-current="page"] { font-weight: 700; background: var(--brand);
   border-color: var(--brand); color: var(--brand-on); }
+/* the domain-A sub-pages sit directly under the section nav */
+nav.subnav { margin-top: -1rem; padding-bottom: .6rem; }
+nav.subnav a { font-size: .86rem; padding: .25rem .7rem; }
 :focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
 .table-wrap { overflow-x: auto; margin: .5rem 0 1.2rem; border: 1px solid var(--line);
   border-radius: var(--r-md); }
@@ -192,6 +205,13 @@ export function adminDocument(title: string, body: HtmlEscapedString): string {
 /** The section switcher. The current page is marked for assistive tech. */
 export function adminNav(current: string): HtmlEscapedString {
   return h`<nav aria-label="管理后台分区">${ADMIN_NAV.map(item =>
+    h`<a href="${item.href}"${item.href === current ? h` aria-current="page"` : ''}>${item.label}</a>`,
+  )}</nav>`;
+}
+
+/** The domain-A sub-page switcher, rendered right under {@link adminNav}. */
+export function adminSubNav(current: string): HtmlEscapedString {
+  return h`<nav aria-label="A 域子页" class="subnav">${A_DOMAIN_NAV.map(item =>
     h`<a href="${item.href}"${item.href === current ? h` aria-current="page"` : ''}>${item.label}</a>`,
   )}</nav>`;
 }

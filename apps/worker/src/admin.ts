@@ -6,6 +6,17 @@ import { readAdminAuditPage, renderAuditPage } from './admin-audit.ts';
 import { describeAipaySlots, renderAipayVerificationPage, verifyAipaySlots } from './admin-aipay.ts';
 import type { AipayEnv } from './aipay.ts';
 import { readAdminQueue, retryAdminSubmission } from './admin-queue.ts';
+import { readSiteStatusBoard, renderSiteStatusBoard, setSiteStatus } from './admin-sites.ts';
+import {
+  enqueueAdminRescan,
+  parseRescanDomains,
+  readRescanAudit,
+  renderRescanBoard,
+  renderRescanResult,
+} from './admin-rescan.ts';
+import { readScoreDeltas, renderScoreDeltas } from './admin-deltas.ts';
+import { dispatchScanQueue } from './scan-dispatch.ts';
+import { fetchRetirementMap } from './directory-alerts.ts';
 import {
   closeCorrectionTicket,
   createCorrectionTicket,
@@ -13,8 +24,18 @@ import {
   operatorLabel,
   readContentBoard,
   reclassifySites,
+  rejectSubmission,
   renderContentBoard,
+  revokeVerifiedSite,
+  setSiteTitle,
+  unpublishClaim,
 } from './admin-content.ts';
+import {
+  readOwnerBoard,
+  renderOwnerBoard,
+  setOwnerNotify,
+  unbindOwnerEmail,
+} from './admin-owners.ts';
 import {
   issueApiKeyForDomain,
   readCommercialBoard,
@@ -23,7 +44,9 @@ import {
   revokeApiPlanForDomain,
   revokeProForDomain,
 } from './admin-commercial.ts';
-import { readMonitorBoard, renderMonitorBoard } from './admin-monitor.ts';
+import { readMonitorBoard, renderMonitorBoard, type McpKvLike } from './admin-monitor.ts';
+import { describeMailChannels, readNotifyBoard, renderNotifyBoard } from './admin-notify.ts';
+import { AD_PRICE_SLOTS, readSalesBoard, renderSalesPanel, writeAdPrices, writeSalesSwitches } from './admin-sales.ts';
 import { listScoringReleases, publishScoringRelease, renderScoringBoard } from './admin-scoring.ts';
 import { AD_REPORT_CLOSE_PATH, ADS_ADMIN_PATH, closeAdReport, moderateAd, readAdsBoard, renderAdsBoard } from './ads.ts';
 import { moderatePromo } from './promo.ts';
@@ -35,7 +58,7 @@ import {
   writeSettings,
   type Beneficiary,
 } from './admin-settings.ts';
-import { adminAlert, adminDocument, adminNav, adminPanel, adminTable } from './admin-ui.ts';
+import { adminAlert, adminDocument, adminNav, adminPanel, adminSubNav, adminTable } from './admin-ui.ts';
 import type { RateLimiter } from './rate-limit.ts';
 import type { Db } from './db.ts';
 
@@ -66,7 +89,15 @@ const h = (strings: TemplateStringsArray, ...values: unknown[]): HtmlEscapedStri
 /** The notice codes a successful action can redirect back with. */
 const NOTICES: Record<string, string> = {
   claims_applied: '声明审核已提交。',
+  claim_unpublished: '已发布声明已撤下，公开读接口立即不再返回。',
+  submission_rejected: '提交已拒绝：公开队列接口立即不再返回该域名（审计 action = submission.reject）。',
+  verified_revoked: '已撤销 verified：运行时接口立即读到 verified = false（审计 action = site.unverify）。',
+  site_title_updated: '标题覆盖已写入（sites.title_override，运行时接口立即生效）。',
+  site_title_cleared: '标题覆盖已清除，读回快照标题。',
+  owner_unbound: '站主邮箱已解绑，站主需重新完成三重门验证。',
+  owner_notify_updated: '通知开关已更新（只改邮件偏好，不动绑定）。',
   retried: '该提交已重新入队。',
+  site_status_updated: '站点状态已更新，原因已写入审计（action = site.status）。',
   reclassified: '批量重分类已应用。',
   ticket_created: '纠错工单已创建。',
   ticket_closed: '纠错工单已关闭。',
@@ -79,6 +110,8 @@ const NOTICES: Record<string, string> = {
   donation_recorded: '捐赠已登记（台账只追加，不可修改）。',
   scoring_published: '评分版本说明已发布。',
   settings_updated: '设置已保存。',
+  sales_switches_saved: '售卖开关已保存（D1 设置优先，下单闸门立即生效）。',
+  ad_prices_saved: '广告价目已保存（只影响之后的新订单，已有订单金额不变）。',
   replayed: '这个请求已经执行过了，重复提交被忽略。',
 };
 
@@ -207,6 +240,24 @@ export type AdminEnv = AdminAccessEnv
     AIPAY_PROMO_API_KEY?: string;
     ADS_SALES_OPEN?: string;
     PAID_SALES_OPEN?: string;
+    /** Decrypts stored mailboxes only to mask them for the owners board. */
+    EMAIL_ENC_KEY?: string;
+    /** Outbound mail channel bindings, read for the console's channel-status
+     * block. Only presence and non-secret fields (host, port, sender address)
+     * are ever rendered; keys and passwords are never echoed. */
+    RESEND_API_KEY?: string;
+    EMAIL_FROM?: string;
+    SMTP_HOST?: string;
+    SMTP_PORT?: string;
+    SMTP_SECURITY?: string;
+    SMTP_USERNAME?: string;
+    SMTP_PASSWORD?: string;
+    SMTP_FROM?: string;
+    /** Dispatches the scan.yml queue drain after an admin rescan enqueue. */
+    GITHUB_DISPATCH_TOKEN?: string;
+    /** KV binding, read-only: the MCP trace on the monitor board reads the
+     * rate limiter's own counters (audit P2-15). Never written here. */
+    KV?: McpKvLike;
   };
 
 export async function handleAdmin(
@@ -278,9 +329,17 @@ export async function handleAdmin(
       if (isBoard || url.pathname === '/admin/queue') {
         const board = await readAdminQueue(db);
         if (url.pathname === '/admin/queue') {
+          // Audit P2-22: the two new columns are operator-only — a reader
+          // (canWrite = false) gets the snapshot fields and a null note, the
+          // same privacy line the HTML board draws.
+          const project = (rows: typeof board.recent) => actor.canWrite
+            ? rows
+            : rows.map(({ submitter_note: _note, ...row }) => ({ ...row, submitter_note: null }));
           return Response.json(
             {
               ...board,
+              recent: project(board.recent),
+              backlog: project(board.backlog),
               canWrite: actor.canWrite,
               // The operator is an opaque id in the projection as well.
               audit: board.audit.map(entry => ({ ...entry, subject: operatorLabel(entry.subject) })),
@@ -288,16 +347,27 @@ export async function handleAdmin(
             { headers },
           );
         }
+        /** Priority badge: 1 = an active-Pro owner's rescan jumped the queue. */
+        const priorityCell = (priority: number) =>
+          priority > 0 ? h`<strong>优先 P${priority}</strong>` : '—';
+        /** The note, contact details masked and truncated (audit P2-22). */
+        const noteCell = (note: string | null): string => {
+          if (!actor.canWrite || !note) return '—';
+          const masked = note.replace(/([\w.+-]+)@([\w.-]+\w)/g, (_m, local: string, domain: string) =>
+            `${local.slice(0, 1)}***@${domain}`);
+          return masked.length > 60 ? `${masked.slice(0, 60)}…` : masked;
+        };
         const queueTable = (rows: typeof board.recent, showRetry: boolean) => adminTable(
-          ['域名', '队列状态', '站点状态', '来源', '入队', '结束', ...(showRetry ? ['操作'] : [])],
+          ['域名', '队列状态', '站点状态', '来源', '优先级', '备注', '入队', '结束', ...(showRetry ? ['操作'] : [])],
           rows.map(row => h`<tr><th scope="row">${row.domain}</th><td>${row.status}</td><td>${row.site_status}</td>
-            <td>${row.source}</td><td>${row.created_at}</td><td>${row.done_at}</td>
+            <td>${row.source}</td><td>${priorityCell(row.priority)}</td><td>${noteCell(row.submitter_note)}</td>
+            <td>${row.created_at}</td><td>${row.done_at}</td>
             ${showRetry ? h`<td>${retryable.has(row.status ?? '') ? h`<form method="post"
               action="/admin/retry/${row.id}/${crypto.randomUUID()}"><button type="submit">重新入队
               <span>(${row.domain})</span></button></form>` : ''}</td>` : ''}</tr>`),
         );
         const notice = NOTICES[(url.searchParams.get('notice') ?? '').trim()];
-        return page('扫描队列', h`${adminNav('/admin/')}
+        return page('扫描队列', h`${adminNav('/admin/')}${adminSubNav('/admin/')}
           ${localActor ? h`<form method="post" action="/admin/logout"><button type="submit">退出登录</button></form>` : ''}
           ${notice ? adminAlert('ok', notice) : ''}
           ${adminPanel('待处理（最早 50 条）', board.backlog.length ? queueTable(board.backlog, false) : h`<p>无待处理项。</p>`)}
@@ -308,17 +378,57 @@ export async function handleAdmin(
               <td>${entry.before.domain} · #${entry.before.id} (${entry.before.status}) → #${entry.after.id} (${entry.after.status})</td></tr>`),
           ))}`);
       }
+      if (url.pathname === '/admin/sites') {
+        // The retirement map is the published delisted.json: the board uses it
+        // to warn that a manual "back to active" for a listed domain is
+        // reverted by the next daily reconcile (fetch fails soft → unknown).
+        const retired = await fetchRetirementMap(url.origin, fetchImpl);
+        const rawPage = Number(url.searchParams.get('page') ?? '1');
+        const board = await readSiteStatusBoard(db, {
+          domain: url.searchParams.get('domain') ?? '',
+          status: url.searchParams.get('status') ?? '',
+          page: Number.isFinite(rawPage) ? rawPage : 1,
+        }, retired);
+        const notice = NOTICES[(url.searchParams.get('notice') ?? '').trim()];
+        return page('站点状态', renderSiteStatusBoard(board, {
+          canWrite: actor.canWrite,
+          notice: notice ? adminAlert('ok', notice) : undefined,
+        }));
+      }
+      if (url.pathname === '/admin/rescan') {
+        const notice = NOTICES[(url.searchParams.get('notice') ?? '').trim()];
+        return page('触发重扫', renderRescanBoard(await readRescanAudit(db), notice ? adminAlert('ok', notice) : undefined));
+      }
+      if (url.pathname === '/admin/score-deltas') {
+        const rawPage = Number(url.searchParams.get('page') ?? '1');
+        const board = await readScoreDeltas(db, { page: Number.isFinite(rawPage) ? rawPage : 1 });
+        return page('分数突变复核', renderScoreDeltas(board));
+      }
       if (url.pathname === '/admin/content') {
         const board = await readContentBoard(db);
         const notice = NOTICES[(url.searchParams.get('notice') ?? '').trim()];
         return page('内容与社区', h`${notice ? adminAlert('ok', notice) : ''}${renderContentBoard(board)}`);
       }
+      if (url.pathname === '/admin/content/owners') {
+        const rawPage = Number(url.searchParams.get('page') ?? '1');
+        const board = await readOwnerBoard(
+          db,
+          {
+            domain: (url.searchParams.get('domain') ?? '').trim().slice(0, 253),
+            page: Number.isFinite(rawPage) ? rawPage : 1,
+          },
+          env.EMAIL_ENC_KEY,
+        );
+        const notice = NOTICES[(url.searchParams.get('notice') ?? '').trim()];
+        return page('站主邮箱处置', h`${notice ? adminAlert('ok', notice) : ''}${renderOwnerBoard(board)}`);
+      }
       if (url.pathname === '/admin/commercial') {
-        const [board, ads] = await Promise.all([readCommercialBoard(db), readAdsBoard(db)]);
+        const [board, ads, sales] = await Promise.all([
+          readCommercialBoard(db), readAdsBoard(db), readSalesBoard(db, env),
+        ]);
         const notice = NOTICES[(url.searchParams.get('notice') ?? '').trim()];
         return page('商业化', h`${notice ? adminAlert('ok', notice) : ''}${renderCommercialBoard(board)}
-          <p class="muted">站长自助购买${env.ADS_SALES_OPEN === 'true' ? '已启用' : '已关闭'}；
-            火把与推广${env.PAID_SALES_OPEN === 'true' ? '已开售' : '已停售（默认关）'}。</p>
+          ${renderSalesPanel(sales, actor.canWrite)}
           ${renderAdsBoard(ads, actor.canWrite)}`);
       }
       if (url.pathname === '/admin/scoring') {
@@ -328,8 +438,21 @@ export async function handleAdmin(
         ));
       }
       if (url.pathname === '/admin/monitor') {
-        const board = await readMonitorBoard(db);
+        const board = await readMonitorBoard(db, undefined, env.KV);
         return page('监控看板', renderMonitorBoard(board));
+      }
+      if (url.pathname === '/admin/monitor/notify') {
+        // Read-only observability: no audit row, no request-id claim.
+        const rawPage = Number(url.searchParams.get('page') ?? '1');
+        const board = await readNotifyBoard(
+          db,
+          {
+            status: url.searchParams.get('status') ?? '',
+            page: Number.isFinite(rawPage) ? rawPage : 1,
+          },
+          env.EMAIL_ENC_KEY,
+        );
+        return page('邮件与通知投递', renderNotifyBoard(board, describeMailChannels(env)));
       }
       if (url.pathname === '/admin/settings') {
         const snapshot = await readSettings(db);
@@ -386,6 +509,44 @@ export async function handleAdmin(
     const requestId = requestIdOf(form);
     if (!requestId) return errorPage('请求无效', '缺少请求编号，请刷新页面重试。', '/admin/');
 
+    if (url.pathname === '/admin/sites/status') {
+      const result = await setSiteStatus(db, {
+        requestId,
+        subject: actor.subject,
+        domain: form.get('domain') ?? '',
+        status: (form.get('status') ?? '').trim(),
+        reason: form.get('reason') ?? '',
+      });
+      if (result === 'conflict') {
+        return errorPage('状态未更新', '域名不存在、状态未变化，或原因不符合要求（必填 1–200 字）。', '/admin/sites');
+      }
+      return back('/admin/sites', result === 'replayed' ? 'replayed' : 'site_status_updated');
+    }
+
+    if (url.pathname === '/admin/rescan') {
+      const parsed = parseRescanDomains(form.get('domains') ?? '');
+      if ('error' in parsed) return errorPage('重扫未入队', parsed.error, '/admin/rescan');
+      const outcome = await enqueueAdminRescan(db, {
+        requestId,
+        subject: actor.subject,
+        domains: parsed.domains,
+      });
+      if (outcome.result === 'conflict') {
+        return errorPage(
+          '重扫未入队',
+          outcome.blocked.length > 0
+            ? `以下域名 30 分钟内已入队或仍在队列中：${outcome.blocked.join('、')}`
+            : '域名不合法，或该请求编号已被占用。',
+          '/admin/rescan',
+        );
+      }
+      if (outcome.result === 'replayed') return back('/admin/rescan', 'replayed');
+      // Best-effort: the queue rows are already committed, a missing or failed
+      // token only means the daily/manual drain picks them up later.
+      const dispatch = await dispatchScanQueue(env.GITHUB_DISPATCH_TOKEN, fetchImpl);
+      return page('重扫已入队', renderRescanResult(outcome.enqueued, outcome.blocked, dispatch));
+    }
+
     if (url.pathname === '/admin/content/claims') {
       // A row button decides exactly that row; the checkboxes plus the
       // select decide a batch. Nothing else is accepted.
@@ -417,6 +578,112 @@ export async function handleAdmin(
       const result = await moderateClaims(db, { requestId, subject: actor.subject, claimIds, decision });
       if (result.result === 'conflict') return errorPage('审核未执行', '选择的声明不合法，或没有待审声明。', '/admin/content');
       return back('/admin/content', result.result === 'replayed' ? 'replayed' : 'claims_applied');
+    }
+
+    if (url.pathname === '/admin/content/claims/unpublish') {
+      // One claim per form; the typed confirmation has to repeat the claim's
+      // domain (or `claim:<id>` when it has none) before anything is hidden.
+      const claimId = Number((form.get('claim_id') ?? '').trim());
+      if (!Number.isSafeInteger(claimId) || claimId < 1) {
+        return errorPage('撤下未执行', '声明编号不合法。', '/admin/content');
+      }
+      const result = await unpublishClaim(db, {
+        requestId,
+        subject: actor.subject,
+        claimId,
+        confirm: form.get('confirm') ?? '',
+      });
+      if (result.result === 'conflict') {
+        return errorPage('撤下未执行', '确认不匹配，或该声明不是已发布状态。', '/admin/content');
+      }
+      return back('/admin/content', result.result === 'replayed' ? 'replayed' : 'claim_unpublished');
+    }
+
+    if (url.pathname === '/admin/content/submissions/reject') {
+      const submissionId = Number((form.get('submission_id') ?? '').trim());
+      if (!Number.isSafeInteger(submissionId) || submissionId < 1) {
+        return errorPage('拒绝未执行', '提交编号不合法。', '/admin/content');
+      }
+      const result = await rejectSubmission(db, {
+        requestId,
+        subject: actor.subject,
+        submissionId,
+        confirm: form.get('confirm') ?? '',
+      });
+      if (result.result === 'conflict') {
+        return errorPage('拒绝未执行', '确认不匹配，或该提交已不在待扫状态（只有 queued / pending 可拒绝）。', '/admin/content');
+      }
+      return back('/admin/content', result.result === 'replayed' ? 'replayed' : 'submission_rejected');
+    }
+
+    if (url.pathname === '/admin/content/verified/revoke') {
+      const result = await revokeVerifiedSite(db, {
+        requestId,
+        subject: actor.subject,
+        domain: form.get('domain') ?? '',
+        confirm: form.get('confirm') ?? '',
+      });
+      if (result.result === 'conflict') {
+        return errorPage('撤销未执行', '确认不匹配，或该站点当前不是 verified 状态。', '/admin/content');
+      }
+      return back('/admin/content', result.result === 'replayed' ? 'replayed' : 'verified_revoked');
+    }
+
+    if (url.pathname === '/admin/content/title') {
+      const result = await setSiteTitle(db, {
+        requestId,
+        subject: actor.subject,
+        domain: form.get('domain') ?? '',
+        title: form.get('title') ?? '',
+      });
+      if (result.result === 'conflict') {
+        return errorPage('标题未保存', '域名不存在、标题为空或超过 200 字，或标题没有变化。', '/admin/content');
+      }
+      return back('/admin/content', result.result === 'replayed' ? 'replayed' : 'site_title_updated');
+    }
+
+    if (url.pathname === '/admin/content/title/clear') {
+      const result = await setSiteTitle(db, {
+        requestId,
+        subject: actor.subject,
+        domain: form.get('domain') ?? '',
+        title: '',
+        clear: true,
+      });
+      if (result.result === 'conflict') {
+        return errorPage('覆盖未清除', '域名不存在，或该站点本来就没有标题覆盖。', '/admin/content');
+      }
+      return back('/admin/content', result.result === 'replayed' ? 'replayed' : 'site_title_cleared');
+    }
+
+    if (url.pathname === '/admin/content/owners/unbind') {
+      const result = await unbindOwnerEmail(db, {
+        requestId,
+        subject: actor.subject,
+        domain: form.get('domain') ?? '',
+        confirm: form.get('confirm') ?? '',
+      });
+      if (result.result === 'conflict') {
+        return errorPage('解绑未执行', '确认不匹配，或该域名没有已登记的邮箱绑定。', '/admin/content/owners');
+      }
+      return back('/admin/content/owners', result.result === 'replayed' ? 'replayed' : 'owner_unbound');
+    }
+
+    if (url.pathname === '/admin/content/owners/notify') {
+      const rawNotify = (form.get('notify') ?? '').trim();
+      if (rawNotify !== '0' && rawNotify !== '1') {
+        return errorPage('通知开关未保存', '没有选择通知状态。', '/admin/content/owners');
+      }
+      const result = await setOwnerNotify(db, {
+        requestId,
+        subject: actor.subject,
+        domain: form.get('domain') ?? '',
+        notify: rawNotify === '1',
+      });
+      if (result.result === 'conflict') {
+        return errorPage('通知开关未保存', '域名不合法，或该域名没有已登记的邮箱绑定。', '/admin/content/owners');
+      }
+      return back('/admin/content/owners', result.result === 'replayed' ? 'replayed' : 'owner_notify_updated');
     }
 
     if (url.pathname === '/admin/content/reclassify') {
@@ -542,6 +809,29 @@ export async function handleAdmin(
       });
       if (result.result === 'conflict') return errorPage('推广操作未执行', result.error, '/admin/commercial');
       return back('/admin/commercial', result.result === 'replayed' ? 'replayed' : 'promo_moderated');
+    }
+
+    if (url.pathname === '/admin/commercial/sales') {
+      const result = await writeSalesSwitches(db, {
+        requestId,
+        subject: actor.subject,
+        ads: form.get('ads_sales'),
+        paid: form.get('paid_sales'),
+      });
+      if (result.result === 'conflict') {
+        return errorPage('售卖开关未保存', result.error ?? '两个开关都必须是开或关。', '/admin/commercial');
+      }
+      return back('/admin/commercial', result.result === 'replayed' ? 'replayed' : 'sales_switches_saved');
+    }
+
+    if (url.pathname === '/admin/commercial/ad-prices') {
+      const amounts: Record<string, unknown> = {};
+      for (const slot of AD_PRICE_SLOTS) amounts[slot] = form.get(`amount_${slot}`);
+      const result = await writeAdPrices(db, { requestId, subject: actor.subject, amounts });
+      if (result.result === 'conflict') {
+        return errorPage('广告价目未保存', result.error ?? '单价必须是 1–10000 的整数。', '/admin/commercial');
+      }
+      return back('/admin/commercial', result.result === 'replayed' ? 'replayed' : 'ad_prices_saved');
     }
 
     if (url.pathname === '/admin/commercial/charity/record') {

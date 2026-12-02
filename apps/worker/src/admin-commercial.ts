@@ -31,7 +31,7 @@ import {
   adminStat,
   adminTable,
 } from './admin-ui.ts';
-import { hashApiKey } from './api-key.ts';
+import { apiKeyUsageBucket, hashApiKey, readApiKeyMonthUsage, API_KEY_MONTHLY_QUOTA_LIMITS, effectiveApiKeyTier, type ApiKeyTier } from './api-key.ts';
 import { newApiKeyPlaintext, resolveSiteKey } from './commercial.ts';
 import { listProEntitlements, computeProEntitlement, type ProTermSummary } from './entitlements.ts';
 import {
@@ -50,6 +50,8 @@ const h = (strings: TemplateStringsArray, ...values: unknown[]): HtmlEscapedStri
 
 /** Rows shown per board section. */
 const BOARD_LIMIT = 50;
+/** Billing events shown in the reconciliation section. */
+const EVENT_LIMIT = 20;
 /** The request id of an admin form is a UUID; the revocation reference of the
  * entitlement log (`admin:<uuid>`) is derived from it. */
 const REQUEST_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -67,6 +69,24 @@ export interface LedgerOrderRow {
   aipay_reference: string | null;
 }
 
+/** One row of `billing_events` — the webhook / reconcile trail of the ledger. */
+export interface BillingEventRow {
+  id: number;
+  merchant_order_id: string;
+  event_type: string;
+  source: string;
+  before_status: string;
+  after_status: string;
+  created_at: string;
+}
+
+/** The single checkpoint row of `billing_reconcile_state` (id = 1). */
+export interface ReconcileState {
+  cursor: string | null;
+  filter_status: string | null;
+  updated_at: string;
+}
+
 export interface ApiKeyRow {
   key_hash: string;
   domain: string | null;
@@ -74,16 +94,26 @@ export interface ApiKeyRow {
   created_at: string | null;
   last_used_at: string | null;
   revoked_at: string | null;
+  /** This month's calls against the bucket (audit P2-18). */
+  month_used: number;
+  /** Monthly budget of the key's live tier — same derivation as
+   * `enforceApiKeyQuota`, so the board can never disagree with enforcement. */
+  month_limit: number;
 }
 
 export interface CommercialBoard {
   subscribers: ProTermSummary[];
   apiTerms: ApiTermSummary[];
   orders: LedgerOrderRow[];
+  reviewOrders: LedgerOrderRow[];
+  events: BillingEventRow[];
+  reconcile: ReconcileState | null;
   apiKeys: ApiKeyRow[];
   audit: AdminAuditEntryView[];
   promos: PromoReviewRow[];
   donations: DonationRow[];
+  torchOrders: TorchOrderRow[];
+  torchStats: TorchOrderStats;
   pool: TorchPool;
   beneficiaries: Beneficiary[];
 }
@@ -114,19 +144,60 @@ export interface DonationRow {
   executed_at: string;
 }
 
+/** One row of `torch_purchases` as the board shows it (audit P2-20). The
+ * binding code is never selected — it is the claim token of the order. */
+export interface TorchOrderRow {
+  id: number;
+  domain: string;
+  amount: string;
+  status: string;
+  tx_hash: string | null;
+  created_at: string;
+  paid_at: string | null;
+}
+
+/** Read-only aggregates over `torch_purchases`. */
+export interface TorchOrderStats {
+  total: number;
+  paid: number;
+  paidTotal: number;
+  todayPaid: number;
+}
+
 /** The private board data. Call only after the admin access check passed. */
 export async function readCommercialBoard(db: Db): Promise<CommercialBoard> {
-  const [subscribers, apiTerms, orders, apiKeys, audit, promos, donations, pool, settings] = await Promise.all([
+  const [subscribers, apiTerms, orders, reviewOrders, events, reconcile, apiKeysRaw, audit, promos, donations, torchOrders, torchStatsRaw, pool, settings] = await Promise.all([
     listProEntitlements(db, BOARD_LIMIT),
     listApiEntitlements(db, BOARD_LIMIT),
+    // Every purpose shares one ledger (pro / api / ad / torch / promo): the
+    // board shows the whole account, not just the two products that grant
+    // entitlements.
     db
       .prepare(
         `SELECT merchant_order_id, purpose, subject_id, status, amount, asset, chain_key, term_days,
                 created_at, aipay_reference
-         FROM billing_orders WHERE purpose IN ('pro', 'api')
+         FROM billing_orders
          ORDER BY id DESC LIMIT ?`,
       )
       .all<LedgerOrderRow>(BOARD_LIMIT),
+    // `review` blocks the entitlement grants — a stuck order has to be visible.
+    db
+      .prepare(
+        `SELECT merchant_order_id, purpose, subject_id, status, amount, asset, chain_key, term_days,
+                created_at, aipay_reference
+         FROM billing_orders WHERE status = 'review'
+         ORDER BY id DESC LIMIT ?`,
+      )
+      .all<LedgerOrderRow>(BOARD_LIMIT),
+    db
+      .prepare(
+        `SELECT id, merchant_order_id, event_type, source, before_status, after_status, created_at
+         FROM billing_events ORDER BY id DESC LIMIT ?`,
+      )
+      .all<BillingEventRow>(EVENT_LIMIT),
+    db
+      .prepare(`SELECT cursor, filter_status, updated_at FROM billing_reconcile_state WHERE id = 1`)
+      .get<ReconcileState>(),
     db
       .prepare(
         `SELECT key_hash, domain, tier, created_at, last_used_at, revoked_at
@@ -153,10 +224,60 @@ export async function readCommercialBoard(db: Db): Promise<CommercialBoard> {
          FROM charity_donations ORDER BY id DESC LIMIT ?`,
       )
       .all<DonationRow>(BOARD_LIMIT),
+    // Torch orders (audit P2-20): newest first, no binding code (claim token).
+    db
+      .prepare(
+        `SELECT id, domain, amount, status, tx_hash, created_at, paid_at
+         FROM torch_purchases ORDER BY id DESC LIMIT 20`,
+      )
+      .all<TorchOrderRow>(),
+    db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN status = 'paid' THEN 1 ELSE 0 END), 0) AS paid,
+                COALESCE(SUM(CASE WHEN status = 'paid' THEN CAST(amount AS REAL) ELSE 0 END), 0) AS paid_total,
+                COALESCE(SUM(CASE WHEN status = 'paid' AND paid_at >= ? THEN 1 ELSE 0 END), 0) AS today_paid
+         FROM torch_purchases`,
+      )
+      .get<{ total: number; paid: number; paid_total: number; today_paid: number }>(
+        `${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`,
+      ),
     readTorchPool(db),
     readSettings(db),
   ]);
-  return { subscribers, apiTerms, orders, apiKeys, audit, promos, donations, pool, beneficiaries: settings.beneficiaries };
+  // Month usage (audit P2-18): one IN query for every bucket, then the live
+  // tier per distinct bucket (domain keys share one bucket across rotations).
+  const buckets = apiKeysRaw.map(row => apiKeyUsageBucket(row.domain, row.key_hash));
+  const monthUsage = await readApiKeyMonthUsage(db, buckets);
+  const monthLimits = new Map<string, number>();
+  for (const row of apiKeysRaw) {
+    const bucket = apiKeyUsageBucket(row.domain, row.key_hash);
+    if (monthLimits.has(bucket)) continue;
+    const tier: ApiKeyTier = await effectiveApiKeyTier(db, {
+      keyHash: row.key_hash,
+      domain: row.domain,
+      tier: row.tier ?? 'free',
+      createdAt: row.created_at,
+      revokedAt: row.revoked_at,
+      lastUsedAt: row.last_used_at,
+    });
+    monthLimits.set(bucket, API_KEY_MONTHLY_QUOTA_LIMITS[tier]);
+  }
+  const apiKeys: ApiKeyRow[] = apiKeysRaw.map(row => {
+    const bucket = apiKeyUsageBucket(row.domain, row.key_hash);
+    return { ...row, month_used: monthUsage.get(bucket) ?? 0, month_limit: monthLimits.get(bucket) ?? 0 };
+  });
+  return {
+    subscribers, apiTerms, orders, reviewOrders, events, reconcile: reconcile ?? null, apiKeys,
+    audit, promos, donations,
+    torchOrders,
+    torchStats: {
+      total: Number(torchStatsRaw?.total ?? 0),
+      paid: Number(torchStatsRaw?.paid ?? 0),
+      paidTotal: Number(torchStatsRaw?.paid_total ?? 0),
+      todayPaid: Number(torchStatsRaw?.today_paid ?? 0),
+    },
+    pool, beneficiaries: settings.beneficiaries };
 }
 
 // ---------------------------------------------------------------------------
@@ -410,10 +531,12 @@ export function renderCommercialBoard(board: CommercialBoard): HtmlEscapedString
   return h`${adminNav('/admin/commercial')}
     ${adminPanel('Pro 订阅', subscribersSection(board))}
     ${adminPanel('Data API 权益', apiTermsSection(board))}
-    ${adminPanel('最近订单', ordersSection(board))}
+    ${adminPanel('最近订单（全部商品）', ordersSection(board))}
+    ${adminPanel('账本对账（只读）', reconcileSection(board))}
     ${adminPanel('机器密钥', apiKeysSection(board))}
     ${adminPanel('推广审核', promoSection(board))}
     ${adminPanel('公益池与捐赠', charitySection(board))}
+    ${adminPanel('火把逐笔订单（最近 20 笔）', torchOrdersSection(board))}
     ${adminPanel('最近审计记录', renderAuditTable(board.audit, '共享审计轨迹，最近 50 条。'))}`;
 }
 
@@ -471,6 +594,35 @@ function charitySection(board: CommercialBoard): HtmlEscapedString {
   return h`<p class="muted">资金流向公开可查：每笔捐赠登记交易哈希，并记录被它覆盖的入账交易（双向互指）。</p>
     ${stats}${registry}${form}`;
 }
+
+/** The torch orders table (audit P2-20): last 20 rows plus read-only totals. */
+function torchOrdersSection(board: CommercialBoard): HtmlEscapedString {
+  const stats = board.torchStats;
+  const rows = board.torchOrders.map(row => h`<tr>
+      <th scope="row">#${row.id}</th>
+      <td>${row.domain}</td>
+      <td>$${row.amount}</td>
+      <td>${row.tx_hash ? `<code>${row.tx_hash.slice(0, 8)}…</code>` : '—'}</td>
+      <td>${TORCH_STATE_LABEL[row.status] ?? row.status}</td>
+      <td>${row.created_at}</td>
+      <td>${row.paid_at ?? '—'}</td>
+    </tr>`);
+  const table = adminTable(
+    ['编号', '域名', '金额', '交易哈希', '状态', '创建时间（UTC）', '支付时间（UTC）'],
+    rows,
+    '最近 20 笔火把订单（只读）；绑定码是领取令牌，永不展示。状态由 AIPAY 账单推导：paid 即已入账。',
+  );
+  return h`<div class="stats">
+      ${adminStat('总笔数', String(stats.total))}
+      ${adminStat('已支付笔数', String(stats.paid))}
+      ${adminStat('已支付总额', `$${stats.paidTotal}`)}
+      ${adminStat('今日已支付', String(stats.todayPaid), 'UTC 日 · 按 paid_at')}
+    </div>${table}`;
+}
+
+const TORCH_STATE_LABEL: Record<string, string> = {
+  pending: '待支付', paid: '已支付', review: '待复核', cancelled: '已取消',
+};
 
 /** The Pro terms and the form that revokes one. */
 function subscribersSection(board: CommercialBoard): HtmlEscapedString {
@@ -534,25 +686,86 @@ function revokeApiPlanForm(domain: string): HtmlEscapedString {
   );
 }
 
-/** The recent orders of the ledger. */
+/** The console label of one order purpose. */
+const PURPOSE_LABEL: Record<string, string> = {
+  pro: 'Pro 订阅',
+  api: 'Data API',
+  ad: '广告',
+  torch: '火把',
+  promo: '推广',
+};
+
+/** The recent orders of the ledger — every purpose, newest first. */
 function ordersSection(board: CommercialBoard): HtmlEscapedString {
   const rows = board.orders.map(order =>
     h`<tr>
       <th scope="row">${order.merchant_order_id}</th>
-      <td>${order.purpose}</td>
+      <td>${PURPOSE_LABEL[order.purpose] ?? order.purpose}<br><span class="muted">${order.purpose}</span></td>
       <td>${order.subject_id}</td>
       <td>${order.status}</td>
       <td>${order.amount} ${order.asset}</td>
       <td>${order.chain_key}</td>
       <td>${order.term_days ?? ''}</td>
+      <td>${order.aipay_reference ?? ''}</td>
       <td>${order.created_at}</td>
     </tr>`,
   );
   return adminTable(
-    ['订单号', '商品', '域名', '状态', '金额', '链', '期限（天）', '创建时间'],
+    ['订单号', '商品', '域名', '状态', '金额', '链', '期限（天）', 'AIPAY 参考', '创建时间'],
     rows,
-    '本地账本最近 50 条付费订单（Pro 与 Data API）；确认后才会发放对应权益。',
+    '本地账本最近 50 条付费订单，含全部商品（Pro / Data API / 广告 / 火把 / 推广）；确认后才会发放对应权益，review 状态的单子见下方对账小节。',
   );
+}
+
+/** The AIPAY reconciliation checkpoint, the stuck `review` orders and the
+ * recent billing events — all read-only. */
+function reconcileSection(board: CommercialBoard): HtmlEscapedString {
+  const reviewWarning = board.reviewOrders.length
+    ? adminAlert('warn', `有 ${board.reviewOrders.length} 笔订单停在 review（AIPAY 标记需人工复核）：这些单子不会发放权益，也不会计入权益表。请到 AIPAY 商户后台核实后再决定退款或重试。`)
+    : adminAlert('ok', '没有停在 review 的订单。');
+  const reviewRows = board.reviewOrders.map(order => h`<tr>
+      <th scope="row">${order.merchant_order_id}</th>
+      <td>${PURPOSE_LABEL[order.purpose] ?? order.purpose}</td>
+      <td>${order.subject_id}</td>
+      <td>${order.amount} ${order.asset}</td>
+      <td>${order.aipay_reference ?? ''}</td>
+      <td>${order.created_at}</td>
+    </tr>`);
+  const reviewTable = adminTable(
+    ['订单号', '商品', '域名', '金额', 'AIPAY 参考', '创建时间'],
+    reviewRows,
+    'status = review 的订单（最多 50 条）。',
+  );
+
+  const reconcile = board.reconcile;
+  const checkpoint = h`<div class="stats">
+    ${adminStat('对账游标', reconcile?.cursor ? '有（分页未走完）' : '已走完 / 未运行',
+      reconcile ? `最近更新 ${reconcile.updated_at}` : '尚无 billing_reconcile_state 行')}
+    ${adminStat('游标过滤状态', reconcile?.filter_status ?? '—')}
+    ${adminStat('最近事件数', String(board.events.length), 'billing_events 倒序取最近 20 条')}
+  </div>`;
+  const cursorCode = reconcile?.cursor
+    ? h`<p class="muted">当前游标：<code style="word-break:break-all">${reconcile.cursor}</code></p>`
+    : '';
+
+  const eventRows = board.events.map(event => h`<tr>
+      <th scope="row">${event.id}</th>
+      <td>${event.merchant_order_id}</td>
+      <td>${event.event_type}</td>
+      <td>${event.source}</td>
+      <td>${event.before_status} → ${event.after_status}</td>
+      <td>${event.created_at}</td>
+    </tr>`);
+  const eventTable = adminTable(
+    ['编号', '订单号', '事件', '来源', '状态变化', '时间'],
+    eventRows,
+    'billing_events 最近 20 条（local / webhook / reconcile）。',
+  );
+
+  return h`${reviewWarning}${reviewTable}
+    ${checkpoint}${cursorCode}
+    ${eventTable}
+    <p class="muted">本小节纯读：不写审计、不占请求号。对账游标由每日 reconcile 推进；游标长时间不变说明没有新的 AIPAY 订单需要同步。</p>`;
 }
 
 /** The machine keys and the form that revokes one. */
@@ -562,6 +775,7 @@ function apiKeysSection(board: CommercialBoard): HtmlEscapedString {
       <th scope="row"><code>${key.key_hash.slice(0, 12)}…</code></th>
       <td>${key.domain ?? ''}</td>
       <td>${key.tier ?? ''}</td>
+      <td>${key.month_used} / ${key.month_limit}</td>
       <td>${key.created_at ?? ''}</td>
       <td>${key.last_used_at ?? ''}</td>
       <td>${key.revoked_at ? '已吊销' : '有效'}</td>
@@ -569,9 +783,9 @@ function apiKeysSection(board: CommercialBoard): HtmlEscapedString {
     </tr>`,
   );
   const table = adminTable(
-    ['密钥', '域名', '档位', '创建', '最近使用', '状态', '操作'],
+    ['密钥', '域名', '档位', '本月已用 / 月限', '创建', '最近使用', '状态', '操作'],
     rows,
-    '只有哈希被保存；吊销后该密钥立即失效。',
+    '只有哈希被保存；吊销后该密钥立即失效。本月用量按 UTC 月桶统计，同域密钥共享一个额度（与线上扣减同一口径）；月限随 Pro / Data API 权益实时推导。',
   );
   return h`${board.apiKeys.length ? '' : adminAlert('warn', '还没有发放过机器密钥。')}
     ${table}

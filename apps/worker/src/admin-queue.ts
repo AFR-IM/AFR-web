@@ -9,7 +9,13 @@ type SubmissionSnapshot = {
   done_at: string | null;
 };
 
-type QueueRow = SubmissionSnapshot & { site_status: string | null };
+/** Board row: the snapshot plus the join and the two columns the audit
+ * P2-22 asks the console to surface (priority badge, submitter note). */
+type QueueRow = SubmissionSnapshot & {
+  site_status: string | null;
+  priority: number;
+  submitter_note: string | null;
+};
 
 type AuditRow = {
   request_id: string;
@@ -22,7 +28,8 @@ type AuditRow = {
 
 const BOARD_LIMIT = 50;
 const SELECT_QUEUE = `
-  SELECT q.id, q.domain, q.status, q.source, q.created_at, q.done_at, s.status AS site_status
+  SELECT q.id, q.domain, q.status, q.source, q.created_at, q.done_at,
+         q.priority, q.submitter_note, s.status AS site_status
   FROM submissions q LEFT JOIN sites s ON s.domain = q.domain`;
 
 /** Private board data. Call only after verifying admin access. */

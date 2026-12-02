@@ -37,9 +37,14 @@ it('lists only bounded board rows, with oldest active backlog and joined site st
   assert.deepEqual({ ...backlog[0] }, {
     id: 1, domain: 'example.com', status: 'pending', source: 'public',
     created_at: CREATED_AT, done_at: null, site_status: 'active',
+    priority: 0, submitter_note: 'private submitter note',
   });
   assert.equal(backlog[1].site_status, null);
-  assert.ok(!JSON.stringify({ recent, backlog, audit }).includes('private submitter note'));
+  // Audit P2-22: the board rows now carry priority + submitter_note, but the
+  // retry audit snapshots stay note-free (the trigger's json_object never
+  // selects the column).
+  assert.ok(backlog.some(row => row.submitter_note === 'private submitter note'));
+  assert.ok(!JSON.stringify(audit).includes('private submitter note'));
 });
 
 it('queues once with before/after snapshots and distinguishes replay from changed input', async () => {
@@ -57,8 +62,11 @@ it('queues once with before/after snapshots and distinguishes replay from change
   const { backlog, audit } = await readAdminQueue(db);
   assert.equal(backlog.length, 1);
   assert.equal(audit.length, 1);
-  const { site_status, ...after } = backlog[0];
+  const { site_status, priority, submitter_note, ...after } = backlog[0];
   assert.equal(site_status, 'active');
+  assert.equal(priority, 0);
+  // The retry trigger re-queues without copying the submitter's note.
+  assert.equal(submitter_note, null);
   assert.ok(Number.isFinite(Date.parse(after.created_at!)));
   assert.deepEqual(after, {
     id: 3, domain: 'example.com', status: 'queued', source: 'on_demand', created_at: after.created_at, done_at: null,

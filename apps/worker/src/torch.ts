@@ -18,6 +18,7 @@
 import { createBillingOrder, getAipayMerchantProfile, type AipayEnv } from './aipay.ts';
 import type { Db } from './db.ts';
 import { normalizeDomain } from './domain.ts';
+import { readSalesSwitch } from './sales-switch.ts';
 
 /** The donation pool target: at $1,000 the pool triggers a donation and the
  * pre-vetted beneficiary list is published for seven days. */
@@ -209,7 +210,10 @@ export async function createTorchOrder(db: Db, { input, env, fetchImpl, now = ne
   fetchImpl?: typeof fetch;
   now?: Date;
 }): Promise<OrderResult> {
-  if (env.PAID_SALES_OPEN !== 'true') return fail(403, 'torch_sales_closed');
+  // D1 first: the console is the stop-sale control. The secret stays the
+  // fallback, so `PAID_SALES_OPEN !== 'true'` still means closed by default.
+  const sales = await readSalesSwitch(db, 'paid_sales_open', env.PAID_SALES_OPEN !== 'true');
+  if (!sales.open) return fail(403, 'torch_sales_closed');
   if (!input || typeof input !== 'object' || Array.isArray(input)) return fail(400, 'invalid_domain');
   const { domain, amount: rawAmount, requestId } = input as Record<string, unknown>;
   if (typeof requestId !== 'string' || !UUID.test(requestId)) return fail(400, 'invalid_request_id');

@@ -71,7 +71,13 @@ test('the console renders its pages for an authenticated operator', async t => {
   const commercialHtml = await commercial.text();
   assert.match(commercialHtml, /广告位规格/);
   assert.match(commercialHtml, /广告审核与排期/);
-  assert.match(commercialHtml, /站长自助购买已关闭/);
+  // The sales switches and the price list are writable from this page now.
+  assert.match(commercialHtml, /售卖开关/);
+  assert.match(commercialHtml, /广告位自助购买/);
+  assert.match(commercialHtml, /Worker secret 回退/);
+  assert.match(commercialHtml, /<form method="post" action="\/admin\/commercial\/sales">/);
+  assert.match(commercialHtml, /广告价目/);
+  assert.match(commercialHtml, /<form method="post" action="\/admin\/commercial\/ad-prices">/);
 
   // The console is never indexed and never cached.
   assert.equal(queue.headers.get('x-robots-tag'), 'noindex, nofollow');

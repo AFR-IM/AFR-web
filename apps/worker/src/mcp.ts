@@ -185,6 +185,8 @@ function resolveDomain(raw: string): string | null {
 interface RatingRow extends Row {
   domain: string;
   title: string | null;
+  /** COALESCE(title_override, title) — the title a reader actually sees. */
+  effective_title?: string | null;
   grade: string | null;
   score_total: number | null;
   rank: number | null;
@@ -221,7 +223,8 @@ async function toolSiteRating(db: Db, args: Record<string, unknown>): Promise<un
   const site = await db
     .prepare(
       `SELECT s.*, (SELECT engine_version FROM scans WHERE domain = s.domain
-                       ORDER BY started_at DESC, id DESC LIMIT 1) AS engine_version
+                       ORDER BY started_at DESC, id DESC LIMIT 1) AS engine_version,
+              COALESCE(s.title_override, s.title) AS effective_title
        FROM sites s WHERE s.domain = ?`,
     )
     .get<RatingRow>(domain);
@@ -239,7 +242,7 @@ async function toolSiteRating(db: Db, args: Record<string, unknown>): Promise<un
 
   return {
     domain: site.domain,
-    title: site.title ?? null,
+    title: site.effective_title ?? site.title ?? null,
     grade: site.grade ?? null,
     score: site.score_total ?? null,
     // The Tranco rank the site holds in the top 1M (null when it is not in
@@ -295,7 +298,7 @@ async function toolSearchSites(db: Db, args: Record<string, unknown>): Promise<u
   const params: SqlParam[] = [];
   if (query) {
     const like = `%${query.replace(/[\\%_]/g, '\\$&')}%`;
-    where.push("(s.domain LIKE ? ESCAPE '\\' OR s.title LIKE ? ESCAPE '\\')");
+    where.push("(s.domain LIKE ? ESCAPE '\\' OR COALESCE(s.title_override, s.title) LIKE ? ESCAPE '\\')");
     params.push(like, like);
   }
   if (grade) {
@@ -305,7 +308,7 @@ async function toolSearchSites(db: Db, args: Record<string, unknown>): Promise<u
 
   const rows = await db
     .prepare(
-      `SELECT s.domain, s.title, s.grade, s.score_total, s.rank, s.strategy_tag FROM sites s
+      `SELECT s.domain, COALESCE(s.title_override, s.title) AS title, s.grade, s.score_total, s.rank, s.strategy_tag FROM sites s
        WHERE ${where.join(' AND ')}
        ORDER BY s.score_total DESC, s.domain ASC LIMIT ?`,
     )

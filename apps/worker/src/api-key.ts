@@ -265,6 +265,38 @@ export async function readDomainApiKeyUsage(db: Db, domain: string,
   return readUsage(db, domainQuotaBucket(ownerDomain(domain)), apiKeyUsagePeriods(now));
 }
 
+/** The usage bucket a key counts against — the same derivation
+ * `enforceApiKeyQuota` uses: keys of one owner share the `domain:<d>` bucket
+ * across rotations, a key without an owner counts under its own hash. */
+export function apiKeyUsageBucket(domain: string | null, keyHash: string): string {
+  const owner = ownerDomain(domain);
+  return owner ? domainQuotaBucket(owner) : keyHash;
+}
+
+/** The month usage of many buckets in one query (admin board, audit P2-18).
+ * Period naming is `apiKeyUsagePeriods`'s, so the numbers cannot drift from
+ * the enforcement path. Missing rows mean zero usage; a store failure yields
+ * an empty map (the board then shows 0, never fails). */
+export async function readApiKeyMonthUsage(db: Db, buckets: string[],
+  now: number | string = Date.now()): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  const unique = [...new Set(buckets.filter(Boolean))];
+  if (!unique.length) return out;
+  const period = apiKeyUsagePeriods(now).month;
+  try {
+    const rows = await db
+      .prepare(`SELECT key_hash, used FROM api_key_usage WHERE period = ? AND key_hash IN (${unique.map(() => '?').join(', ')})`)
+      .all<{ key_hash: string; used: number }>(period, ...unique);
+    for (const row of rows) {
+      const used = Number(row.used);
+      out.set(row.key_hash, Number.isFinite(used) && used > 0 ? used : 0);
+    }
+  } catch {
+    // Counters table unavailable: every bucket reads as zero usage.
+  }
+  return out;
+}
+
 /** Read the counters for one period pair, returning null on store failure. */
 async function readUsage(db: Db, bucketKey: string, periods: ApiKeyUsagePeriods): Promise<{ day: number; month: number } | null> {
   let rows: UsageRow[];

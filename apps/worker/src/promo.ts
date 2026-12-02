@@ -19,6 +19,7 @@ import { createBillingOrder, type AipayEnv, type BillingStatus } from './aipay.t
 import { ownerOwnsDomain, resolveSiteKey } from './commercial.ts';
 import type { Db } from './db.ts';
 import { normalizeDomain } from './domain.ts';
+import { readSalesSwitch } from './sales-switch.ts';
 import { computeProEntitlement } from './entitlements.ts';
 import { requestReserved, reserveRequestStatement } from './admin-audit.ts';
 import { getAipayMerchantProfile } from './aipay.ts';
@@ -116,7 +117,10 @@ export async function createPromoOrder(db: Db, { input, manageToken, env, fetchI
   fetchImpl?: typeof fetch;
   now?: Date;
 }): Promise<OrderResult> {
-  if (env.PAID_SALES_OPEN !== 'true') return fail(403, 'promo_sales_closed');
+  // D1 first: the console is the stop-sale control. The secret stays the
+  // fallback, so `PAID_SALES_OPEN !== 'true'` still means closed by default.
+  const sales = await readSalesSwitch(db, 'paid_sales_open', env.PAID_SALES_OPEN !== 'true');
+  if (!sales.open) return fail(403, 'promo_sales_closed');
   if (!input || typeof input !== 'object' || Array.isArray(input)) return fail(400, 'invalid_application');
   const { domain, tier: rawTier, headline, body, requestId } = input as Record<string, unknown>;
   if (typeof requestId !== 'string' || !UUID.test(requestId)) return fail(400, 'invalid_request_id');

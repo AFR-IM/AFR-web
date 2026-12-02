@@ -1,9 +1,10 @@
 import { html } from 'hono/html';
 import type { HtmlEscapedString } from 'hono/utils/html';
 import { requestReserved, reserveRequestStatement } from './admin-audit.ts';
-import { adminField, adminForm, adminPanel, adminTable } from './admin-ui.ts';
+import { adminField, adminForm, adminPanel, adminStat, adminTable } from './admin-ui.ts';
 import { createBillingOrder, type AipayEnv, type BillingStatus } from './aipay.ts';
 import { ownerOwnsDomain, resolveSiteKey } from './commercial.ts';
+import { readSalesSwitch } from './sales-switch.ts';
 import type { Db, SqlParam } from './db.ts';
 import { normalizeDomain } from './domain.ts';
 
@@ -196,7 +197,10 @@ export async function createAdOrder(db: Db, { input, manageToken, env, fetchImpl
   fetchImpl?: typeof fetch;
   now?: Date;
 }): Promise<OrderResult> {
-  if (env.ADS_SALES_OPEN !== 'true') return fail(403, 'ads_sales_closed');
+  // D1 first: the console can open or close the board without a redeploy;
+  // the Worker secret stays the fallback (closed when it says nothing).
+  const sales = await readSalesSwitch(db, 'ads_sales_open', env.ADS_SALES_OPEN !== 'true');
+  if (!sales.open) return fail(403, 'ads_sales_closed');
   if (!input || typeof input !== 'object' || Array.isArray(input)) return fail(400, 'invalid_application');
   const { domain, slot, slot_key, headline, body, months = 1, requestId } = input as Record<string, unknown>;
   if (slot === 'report-sponsor') return fail(409, 'slot_unavailable');
@@ -454,19 +458,54 @@ export interface AdsBoard {
   offers: AdOffer[];
   ads: ReviewRow[];
   reports: ReportRow[];
+  /** Last 14 UTC days of `ad_event_days` (accepted impressions+clicks) joined
+   * with the day's `ad_reports` count — audit P2-19. Days the retention prune
+   * already removed read as 0. */
+  dayEvents: { day: string; events: number; reports: number }[];
+  /** Lifetime counters summed over the ad rows (per-day split is not stored:
+   * `ad_event_days` counts impressions and clicks in one shared counter). */
+  totals: { impressions: number; clicks: number };
   now: string;
 }
 
+/** How far back the day table goes (UTC days, inclusive of today). */
+const DAY_EVENTS_WINDOW = 14;
+
 export async function readAdsBoard(db: Db, now = new Date()): Promise<AdsBoard> {
   const stamp = now.toISOString();
-  const [offers, rows, reports] = await Promise.all([
+  const since = new Date(now.getTime() - (DAY_EVENTS_WINDOW - 1) * DAY).toISOString().slice(0, 10);
+  const [offers, rows, reports, eventRows, reportDayRows, totalRow] = await Promise.all([
     db.prepare('SELECT * FROM ad_offers').all<AdOffer>(),
     db.prepare(`SELECT id, domain, slot, slot_key, headline, body, starts_at, ends_at, status, paid, approved,
       eligible_site, review_note, reviewed_at, billing_status, amount, term_days, checkout_closed, created_at, impressions, clicks
       FROM ad_checkout_state ORDER BY (status = 'pending' AND paid = 1) DESC, id DESC LIMIT 50`).all<ReviewRow>(),
     db.prepare('SELECT * FROM ad_reports ORDER BY id DESC LIMIT 50').all<ReportRow>(),
+    db.prepare('SELECT day, events FROM ad_event_days WHERE day >= ? ORDER BY day ASC').all<{ day: string; events: number }>(since),
+    db.prepare(`SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS n FROM ad_reports
+                WHERE created_at >= ? GROUP BY day`).all<{ day: string; n: number }>(since),
+    db.prepare('SELECT COALESCE(SUM(impressions), 0) AS impressions, COALESCE(SUM(clicks), 0) AS clicks FROM ads')
+      .get<{ impressions: number; clicks: number }>(),
   ]);
-  return { offers, ads: rows.map(row => ({ ...row, displayStatus: orderStatus(row, stamp) })), reports, now: stamp };
+  // Zero-filled window, oldest first: a day with no accepted event and no
+  // report still gets its row so the table never has holes.
+  const eventsByDay = new Map(eventRows.map(row => [row.day, Number(row.events)]));
+  const reportsByDay = new Map(reportDayRows.map(row => [row.day, Number(row.n)]));
+  const dayEvents: AdsBoard['dayEvents'] = [];
+  for (let offset = DAY_EVENTS_WINDOW - 1; offset >= 0; offset--) {
+    const day = new Date(now.getTime() - offset * DAY).toISOString().slice(0, 10);
+    dayEvents.push({ day, events: eventsByDay.get(day) ?? 0, reports: reportsByDay.get(day) ?? 0 });
+  }
+  return {
+    offers,
+    ads: rows.map(row => ({ ...row, displayStatus: orderStatus(row, stamp) })),
+    reports,
+    dayEvents,
+    totals: {
+      impressions: Number(totalRow?.impressions ?? 0),
+      clicks: Number(totalRow?.clicks ?? 0),
+    },
+    now: stamp,
+  };
 }
 
 const h = (strings: TemplateStringsArray, ...values: unknown[]): HtmlEscapedString =>
@@ -516,8 +555,19 @@ export function renderAdsBoard(board: AdsBoard, canWrite: boolean): HtmlEscapedS
   const reports = board.reports.map(row => h`<tr><th scope="row">#${row.id}</th><td>#${row.ad_id} ${row.domain}</td>
     <td>${row.reason}</td><td>${row.detail}</td><td>${row.created_at}</td>
     <td>${row.status}${canWrite && row.status === 'open' ? reportCloseForm(row) : ''}</td></tr>`);
+  const dayRows = board.dayEvents.map(entry => h`<tr>
+    <td>${entry.day}</td><td>${entry.events}</td><td>${entry.reports}</td></tr>`);
+  const dayPanel = adminPanel('近 14 天曝光 / 点击 / 举报', h`<div class="stats">
+      ${adminStat('累计曝光', String(board.totals.impressions))}
+      ${adminStat('累计点击', String(board.totals.clicks))}
+      ${adminStat('14 天事件合计', String(board.dayEvents.reduce((sum, entry) => sum + entry.events, 0)))}
+      ${adminStat('14 天举报合计', String(board.dayEvents.reduce((sum, entry) => sum + entry.reports, 0)))}
+    </div>
+      ${adminTable(['日期（UTC）', '事件（曝光+点击）', '举报'], dayRows,
+        '口径：ad_event_days 是曝光与点击共用的每日计数器（单日上限 2,000，超过即丢弃），不区分两者；累计曝光/点击来自 ads 表逐单累加。ad_reports 按 created_at 的 UTC 日聚合。')} `);
   return h`${adminPanel('广告位规格', adminTable(['广告位', '价格', '容量', '状态'], offers))}
     ${adminPanel('广告审核与排期', h`<p class="muted">仅已确认付款的申请可审核。当前没有退款通道。</p>
       ${adminTable(['广告', '内容', '状态', '档期（UTC）', '曝光 / 点击', '审核'], ads)}`)}
-    ${adminPanel('广告举报', adminTable(['编号', '广告', '原因', '详情', '时间（UTC）', '状态'], reports))}`;
+    ${adminPanel('广告举报', adminTable(['编号', '广告', '原因', '详情', '时间（UTC）', '状态'], reports))}
+    ${dayPanel}`;
 }

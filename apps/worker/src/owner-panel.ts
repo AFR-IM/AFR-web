@@ -72,7 +72,7 @@ export async function listOwnerDomains(
   const domains: OwnerPanelDomain[] = [];
   for (const row of rows) {
     const site = await db
-      .prepare('SELECT title, grade, score_total, status FROM sites WHERE domain = ?')
+      .prepare('SELECT COALESCE(title_override, title) AS title, grade, score_total, status FROM sites WHERE domain = ?')
       .get<{ title: string | null; grade: string | null; score_total: number | null; status: string | null }>(
         row.domain,
       );
@@ -164,7 +164,7 @@ export async function readComparison(
       ? []
       : await db
           .prepare(
-            `SELECT domain, title, grade, score_total FROM sites
+            `SELECT domain, COALESCE(title_override, title) AS title, grade, score_total FROM sites
              WHERE COALESCE(category_override, category_id) = ?
                AND status = 'active'
                AND grade IN ('A', 'B', 'C', 'D', 'E', 'F')

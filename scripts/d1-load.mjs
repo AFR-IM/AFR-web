@@ -91,9 +91,15 @@ export const SITE_COLUMNS = [
 // one (COALESCE), because a later scan that could not read the homepage says
 // less than the earlier one that did.
 export const SITE_CONFLICT = ['domain'];
+// `status` is not a snapshot-owned column either: the INSERT carries the
+// literal 'active', and on conflict the existing state wins. The daily
+// reconcile (active↔delisted) and the admin console (manual pending /
+// unreachable / delisted / active) own the column — a release reload must
+// never reset a manual or retired state to 'active' (mirrors d1-sync.ts).
 export const SITE_UPDATES = [
   'strategy_tag', 'grade', 'score_total', 'score_l1', 'score_l2', 'score_l3',
-  'status', 'updated_at', 'scanned_at',
+  'updated_at', 'scanned_at',
+  ['status', "CASE WHEN sites.status = 'active' THEN excluded.status ELSE sites.status END"],
   ['title', 'COALESCE(excluded.title, sites.title)'],
   ['lang', 'COALESCE(excluded.lang, sites.lang)'],
 ];
