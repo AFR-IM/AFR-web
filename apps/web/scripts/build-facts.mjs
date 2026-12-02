@@ -16,10 +16,12 @@
 // Usage (from the repository root, or anywhere — paths are script-relative):
 //     node apps/web/scripts/build-facts.mjs
 //
-// Required inputs (both produced earlier in the sync-site chain):
-//   · apps/web/public/openapi.json                 (committed contract)
-//   · apps/web/public/data/search-index-manifest.json   (fetch-data step)
+// Required inputs:
+//   · apps/web/public/openapi.json                 (committed contract — the
+//     one input that is allowed to fail the script: a facts file without the
+//     contract would be a lie)
 // Optional inputs degrade to `null` / an omitted field instead of failing:
+//   · apps/web/public/data/search-index-manifest.json (fetch-data step) → searchIndex: null
 //   · apps/web/public/sitemaps/*.xml   (make-sitemap step)  → sitemap: null
 //   · apps/web/dist                    (astro build)        → astro: null
 
@@ -88,6 +90,7 @@ export function readSearchIndexFacts(
   manifestPath = join(dataDir, 'search-index-manifest.json'),
   dataRoot = dataDir,
 ) {
+  if (!existsSync(manifestPath)) return null;
   const manifest = readJson(manifestPath);
   const shards = Array.isArray(manifest.shards) ? manifest.shards : [];
   const files = shards.map((shard) => join(dataRoot, shard.file));
@@ -160,15 +163,17 @@ export function writeFacts(file, facts) {
 }
 
 function main() {
-  // Fail closed on the two inputs every chain that runs this script has
-  // already produced: a facts file built from nothing would be a lie.
-  for (const file of [join(publicDir, 'openapi.json'), join(dataDir, 'search-index-manifest.json')]) {
-    if (!existsSync(file)) {
-      console.error(`build-facts: missing ${file}`);
-      console.error('build-facts: run the earlier chain steps first (fetch-data.mjs produces the search index).');
-      process.exitCode = 1;
-      return;
-    }
+  // Fail closed on the one input that lives in git: a facts file built
+  // without the OpenAPI contract would be a lie. The search-index manifest
+  // is a chain product (gitignored) — a fresh checkout measures everything
+  // else and reports `searchIndex: null`, which the console renders as
+  // unavailable rather than as numbers.
+  const openapiFile = join(publicDir, 'openapi.json');
+  if (!existsSync(openapiFile)) {
+    console.error(`build-facts: missing ${openapiFile}`);
+    console.error('build-facts: run the earlier chain steps first.');
+    process.exitCode = 1;
+    return;
   }
   const facts = buildFacts();
   const target = join(dataDir, 'build-facts.json');
@@ -180,7 +185,7 @@ function main() {
   }
   console.log(
     `build-facts: openapi ${facts.openapi.version} (${facts.openapi.paths} paths) · `
-    + `index ${facts.searchIndex.shards} shards / ${facts.searchIndex.entries} entries / ${facts.searchIndex.bytes} B · `
+    + `index ${facts.searchIndex ? `${facts.searchIndex.shards} shards / ${facts.searchIndex.entries} entries / ${facts.searchIndex.bytes} B` : 'unbuilt'} · `
     + `sitemap ${facts.sitemap ? `${facts.sitemap.shards} shards / ${facts.sitemap.urls} urls` : 'unbuilt'} · `
     + `sw ${facts.serviceWorker.version} · i18n en ${facts.i18n.en} / zh ${facts.i18n.zh} (missing ${facts.i18n.missing}) · `
     + `pages ${facts.astro ? facts.astro.pages : 'unknown'}`,
