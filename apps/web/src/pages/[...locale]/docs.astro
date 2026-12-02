@@ -159,7 +159,10 @@ const statsExample = `{
   "verified": 4,
   "pending": 0,
   "avg_score": 58,
-  "grades": { "A": 1, "B": 2, "C": 2, "D": 2, "F": 1 }
+  "grades": { "A": 1, "B": 2, "C": 2, "D": 2, "F": 1 },
+  "traffic": { "detail_visits": 4140, "detail_domains": 2852,
+               "browse_visits": 118, "browse_views": 372, "since": "2026-12-02" },
+  "platform": { "scans": 18901, "evidence": 214356, "badge_hosts_7d": 23, "submissions": 0 }
 }`;
 
 const leaderboardExample = `{
@@ -229,7 +232,10 @@ const endpoints: Endpoint[] = [
   {
     method: 'GET',
     path: '/api/v1/stats',
-    desc: T('Totals, verified count, Pending count, average score, and grade distribution.', '总数、已验证数、Pending 数、平均分与等级分布。'),
+    desc: T(
+      'Totals, verified count, Pending count, average score and grade distribution, plus traffic (detail-page and home/category/search visits) and platform counters (scans, evidence rows, badge hosts). Traffic is display telemetry only — it never affects a score.',
+      '总数、已验证数、Pending 数、平均分与等级分布，另加流量（详情页与首页/分类/搜索访问）与平台计数（扫描数、证据链条目、徽章主机数）。流量只用于展示，不影响任何评分。',
+    ),
     example: statsExample,
   },
   {

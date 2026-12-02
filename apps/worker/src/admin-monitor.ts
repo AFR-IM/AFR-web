@@ -57,6 +57,11 @@ const DONE_SERIES_DAYS = 7;
 /** Top domains shown in the PV block (audit P2-17). */
 const PV_TOP_LIMIT = 10;
 
+/** The page-traffic window (placement surfaces: home / category / search). */
+const PAGE_TRAFFIC_DAYS = 14;
+/** Top page×key slots shown in the page-traffic block. */
+const PAGE_TRAFFIC_SLOT_LIMIT = 20;
+
 /** The MCP daily counter series covers this many UTC days (audit P2-15). */
 const MCP_DAY_SERIES_DAYS = 14;
 
@@ -94,6 +99,21 @@ export interface MonitorBoard {
     total: number;
     today: number;
     top: { domain: string; views: number; today: number }[];
+  };
+  /** Page-level traffic (`page_stats`): the three placement surfaces. `views`
+   * counts every page load (the raw impression basis an ad quote uses),
+   * `visitors` counts browsers after the page-side per-UTC-day dedup. Both are
+   * best-effort beacon numbers with a per-slot daily write cap, so they are
+   * lower bounds — and they never feed a score or a rank. */
+  pageTraffic: {
+    windowDays: number;
+    views: number;
+    visitors: number;
+    todayViews: number;
+    todayVisitors: number;
+    byPage: { page: string; views: number; visitors: number }[];
+    slots: { page: string; key: string; views: number; visitors: number }[];
+    days: { day: string; views: number; visitors: number }[];
   };
   cron: {
     job: string;
@@ -264,6 +284,13 @@ type CreatedRow = { created_at: string | null };
 type ReferrerRow = { day: string; host: string; hits: number };
 /** One row of `ops_mcp_days` (day, tool) — aggregated by the caller. */
 type McpDayRow = { day: string; tool: string; calls: number; errors: number };
+/** One aggregated `page_stats` row (window or day total, no slot). */
+type PageTotalRow = { views: number; visitors: number };
+/** `page_stats` aggregated per page or per slot. */
+type PageSumRow = { page: string; views: number; visitors: number };
+/** One `page_stats` row aggregated per slot or per day. */
+type PageSlotRow = { page: string; key: string; views: number; visitors: number };
+type PageDayRow = { day: string; views: number; visitors: number };
 type CronRow = {
   job: string;
   status: string;
@@ -292,6 +319,7 @@ export async function readMonitorBoard(
   const series = dayWindow(today, DONE_SERIES_DAYS);
   const referrerSince = shiftDay(today, -(REFERRER_DAYS - 1));
   const mcpSince = shiftDay(today, -(MCP_DAY_SERIES_DAYS - 1));
+  const pageSince = shiftDay(today, -(PAGE_TRAFFIC_DAYS - 1));
 
   const [
     totalRow,
@@ -312,6 +340,10 @@ export async function readMonitorBoard(
     cronSuccessRows,
     mcpDayRows,
     mcpToolRows,
+    pageByPageRows,
+    pageSlotRows,
+    pageDayRows,
+    pageTodayRow,
   ] = await Promise.all([
     db.prepare('SELECT COUNT(*) AS n FROM sites').get<CountRow>(),
     db.prepare('SELECT status, COUNT(*) AS n FROM sites GROUP BY status').all<StatusRow>(),
@@ -364,6 +396,22 @@ export async function readMonitorBoard(
     db.prepare(`SELECT tool, calls, errors FROM ops_mcp_days WHERE day = ?
                 ORDER BY calls DESC, tool ASC`)
       .all<{ tool: string; calls: number; errors: number }>(today),
+    // Page traffic (home / category / search): one windowed aggregation per
+    // page, one per slot (top by views) and one per day, plus today's raw row.
+    // `page_stats` only grows from the page beacon, so these are cheap sums
+    // over ≤14 × (3 + slots) rows.
+    db.prepare(`SELECT page, SUM(views) AS views, SUM(visitors) AS visitors FROM page_stats
+                WHERE day >= ? GROUP BY page ORDER BY views DESC, page ASC`)
+      .all<PageSumRow>(pageSince),
+    db.prepare(`SELECT page, key, SUM(views) AS views, SUM(visitors) AS visitors FROM page_stats
+                WHERE day >= ? GROUP BY page, key
+                ORDER BY views DESC, page ASC, key ASC LIMIT ?`)
+      .all<PageSlotRow>(pageSince, PAGE_TRAFFIC_SLOT_LIMIT),
+    db.prepare(`SELECT day, SUM(views) AS views, SUM(visitors) AS visitors FROM page_stats
+                WHERE day >= ? GROUP BY day`)
+      .all<PageDayRow>(pageSince),
+    db.prepare('SELECT COALESCE(SUM(views), 0) AS views, COALESCE(SUM(visitors), 0) AS visitors FROM page_stats WHERE day = ?')
+      .get<PageTotalRow>(today),
   ]);
 
   const total = Number(totalRow?.n ?? 0);
@@ -439,6 +487,30 @@ export async function readMonitorBoard(
         views: Number(row.views),
         today: Number(row.today),
       })),
+    },
+    pageTraffic: {
+      windowDays: PAGE_TRAFFIC_DAYS,
+      views: pageByPageRows.reduce((sum, row) => sum + Number(row.views), 0),
+      visitors: pageByPageRows.reduce((sum, row) => sum + Number(row.visitors), 0),
+      todayViews: Number(pageTodayRow?.views ?? 0),
+      todayVisitors: Number(pageTodayRow?.visitors ?? 0),
+      byPage: pageByPageRows.map(row => ({
+        page: row.page,
+        views: Number(row.views),
+        visitors: Number(row.visitors),
+      })),
+      slots: pageSlotRows.map(row => ({
+        page: row.page,
+        key: row.key,
+        views: Number(row.views),
+        visitors: Number(row.visitors),
+      })),
+      // Zero-fill the window: a day with no traffic must read as 0, not as a
+      // gap — "no visits" and "no data" have to look different.
+      days: dayWindow(today, PAGE_TRAFFIC_DAYS).map((day) => {
+        const row = pageDayRows.find((entry) => entry.day === day);
+        return { day, views: Number(row?.views ?? 0), visitors: Number(row?.visitors ?? 0) };
+      }).reverse(),
     },
     cron,
     alerts: buildAlerts(cron, at, new Map(cronSuccessRows.map(row => [row.job, row.finished_at]))),
@@ -622,6 +694,14 @@ export function renderMonitorBoard(board: MonitorBoard): HtmlEscapedString {
   const pvRows = board.views.top.map(entry => h`<tr>
     <td>${entry.domain}</td><td>${entry.views}</td><td>${entry.today}</td></tr>`);
 
+  const pageTraffic = board.pageTraffic;
+  const pageSlotRows = pageTraffic.slots.map(entry => h`<tr>
+    <td>${entry.page}</td><td>${entry.key || '—'}</td><td>${entry.views}</td><td>${entry.visitors}</td></tr>`);
+  const pageDayRows = pageTraffic.days.map(entry => h`<tr>
+    <td>${entry.day}</td><td>${entry.views}</td><td>${entry.visitors}</td></tr>`);
+  const pageByPageRows = pageTraffic.byPage.map(entry => h`<tr>
+    <td>${entry.page}</td><td>${entry.views}</td><td>${entry.visitors}</td></tr>`);
+
   const mcp = board.mcp;
   // `mcpDays` is newest first: index 0 is today's UTC row.
   const mcpToday = board.mcpDays[0];
@@ -683,6 +763,18 @@ export function renderMonitorBoard(board: MonitorBoard): HtmlEscapedString {
     </div>
       ${adminTable(['域名', '累计 PV', '今日 PV'], pvRows,
         '口径：1×1 像素 / sendBeacon，只统计已收录（sites）域名；单域单日写入上限 20,000（PV_DAILY_WRITE_CAP），超出不计，故今日 PV 为下限。')}`)}
+    ${adminPanel('页面与广告位流量', h`<div class="stats">
+      ${adminStat('近 14 日浏览', String(pageTraffic.views), 'views＝每次页面加载都计（广告曝光口径）')}
+      ${adminStat('近 14 日访客', String(pageTraffic.visitors), 'visitors＝每浏览器每 UTC 日去重一次')}
+      ${adminStat('今日浏览', String(pageTraffic.todayViews), `今日访客 ${pageTraffic.todayVisitors}`)}
+      ${adminStat('活跃版位', String(pageTraffic.slots.length), `窗口 ${pageTraffic.windowDays} 日 · 上限展示 ${pageTraffic.slots.length}`)}
+    </div>
+      ${adminTable(['页面', '浏览', '访客'], pageByPageRows,
+        '口径：page ∈ home / category / search；浏览＝原始页面加载数（报价用），访客＝浏览器按 UTC 日去重后的数量。')}
+      ${adminTable(['页面', '版位 key', '浏览', '访客'], pageSlotRows,
+        '口径：版位 = 页面 × 分类 key（home/search 的 key 为 —）；仅列近 14 日浏览量前 20 的版位。')}
+      ${adminTable(['日期（UTC）', '浏览', '访客'], pageDayRows,
+        '口径：按 UTC 日零填充分；计数来自页面 beacon，每槽位每日写入上限 5,000（PAGE_STATS_DAILY_CAP），超出不计，故均为下限；数据保留 90 天。')}`)}
     ${mcpPanel}
     ${factsPanel}
     ${adminPanel('积压每日完成量', adminTable(['日期', '完成数'], doneRows))}

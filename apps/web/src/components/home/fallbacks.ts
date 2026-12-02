@@ -18,7 +18,7 @@ export const COPY = {
   avgScore: { en: 'avg score', zh: '平均分' },
   pendingCount: { en: 'pending', zh: '待评定' },
   verifiedCount: { en: 'verified', zh: '已验证' },
-  totalViews: { en: 'total site views', zh: '站点总浏览量' },
+  totalViews: { en: 'visits', zh: '访问量' },
   statsAsOf: { en: 'stats as of', zh: '统计截至' },
   // search page
   searchTitle: { en: 'Search', zh: '搜索' },

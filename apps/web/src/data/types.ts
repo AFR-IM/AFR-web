@@ -46,8 +46,23 @@ export interface HomeData {
   pendingCount?: number;
   /** Runtime directory totals captured from the public stats API at build time. */
   verifiedCount?: number;
+  /** Detail-page visits (browser-day deduplicated) + page visits on home /
+   * category / search — the same deduplicated unit on both sides, so the two
+   * can be added into one honest headline number. */
   totalViews?: number;
   statsCapturedAt?: string;
+  /** Platform counters from the same stats snapshot; each one is published on
+   * the homepage with a plain-language口径 note (see index.astro). */
+  platform?: {
+    /** evidence rows in D1 — the raw proof behind every score */
+    evidence: number;
+    /** scans ingested since launch */
+    scans: number;
+    /** distinct hosts embedding the AFR badge in the last 7 days */
+    badgeHosts7d: number;
+    /** sites in the directory (rated + pending) */
+    listed: number;
+  };
   categories: CategoryCount[];
   /** top sites by score — natural ranking, pure AFR desc (red line) */
   leaderboard: SiteCard[];

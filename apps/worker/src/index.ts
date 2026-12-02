@@ -281,6 +281,25 @@ export const API_ORDER_DOMAIN_LIMIT = 5;
 // PV pixel: daily D1 write budget, enforced inside the count upsert
 export const PV_DAILY_WRITE_CAP = 20_000; // leave headroom for scans + sync inside the 100k/day free tier
 
+// Page beacon (home / category / search): one upsert per page view, guarded
+// per (day, page, key) row. The cap is a WRITE-BUDGET guard first and a spam
+// dampener second: observed traffic is a few hundred page views a day, so
+// 5,000 per slot per UTC day is roughly an order of magnitude of headroom,
+// while the number of slots is bounded by the categories whitelist — a
+// capped view matches no row and therefore costs zero D1 writes.
+export const PAGE_STATS_DAILY_CAP = 5_000;
+/** The only values `page` may take; anything else is never written. */
+export const PAGE_STATS_PAGES = ['home', 'category', 'search'] as const;
+/** Category slugs are `[a-z0-9-]`, ≤63 chars — the first gate before the
+ * categories lookup that actually bounds the table's key space. */
+const PAGE_STATS_KEY_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+/** Per-IP dampener for the page beacon. Deliberately MEMORY-only: a KV
+ * counter would spend two of the free tier's 1,000 daily KV writes on every
+ * page view, which the beacon must not do. The per-slot SQL cap above is the
+ * hard write-budget bound; this only blunts a single noisy client. */
+export const PAGE_STATS_RATE_LIMIT = 240; // page views per IP per minute
+export const PAGE_STATS_RATE_WINDOW_MS = 60_000;
+
 const PER_PAGE = 20;
 const LEADERBOARD_SIZE = 10;
 
@@ -485,6 +504,14 @@ function mapEvidence(row: EvidenceRow) {
 
 /** Shared fallback limiter (used only when neither an override nor KV is present) */
 const fallbackLimiter = new RateLimiter(memoryStore(), SUBMISSION_LIMIT, DAY_MS, 'subs');
+
+/** Page-beacon limiter: memory only, by design (see PAGE_STATS_RATE_LIMIT). */
+const pageStatsLimiter = new RateLimiter(
+  memoryStore(),
+  PAGE_STATS_RATE_LIMIT,
+  PAGE_STATS_RATE_WINDOW_MS,
+  'page-stats',
+);
 
 /** The three on-demand scan request tiers */
 export interface ScanRateLimits {
@@ -1006,6 +1033,21 @@ const PV_COUNT_SQL = `
     today_views = CASE WHEN counted_on <> excluded.counted_on THEN 1 ELSE today_views + 1 END,
     counted_on = CASE WHEN counted_on <> excluded.counted_on THEN excluded.counted_on ELSE counted_on END
   WHERE counted_on <> excluded.counted_on OR today_views < ?
+`;
+
+/** Page-beacon counter: raw view + browser-day visitor on one slot per UTC
+ * day. The guarded update mirrors PV_COUNT_SQL — once today's row reaches the
+ * daily cap the statement matches no row, so a capped view writes nothing.
+ * `visitors` only grows when the browser reported fresh=1 (its own
+ * localStorage dedup), which is what makes visitors a deduplicated count and
+ * views a raw one. */
+const PAGE_STATS_SQL = `
+  INSERT INTO page_stats (day, page, key, views, visitors)
+  VALUES (?, ?, ?, 1, ?)
+  ON CONFLICT(day, page, key) DO UPDATE SET
+    views = views + 1,
+    visitors = visitors + excluded.visitors
+  WHERE views < ?
 `;
 
 /** Ask GitHub Actions (scan.yml, inputs {mode:'queue'}) to drain the scan
@@ -1607,8 +1649,41 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
       )
       .all<{ grade: string; n: number }>();
     const views = await db
-      .prepare('SELECT COALESCE(SUM(views), 0) AS total_views FROM page_views')
-      .get<{ total_views: number }>();
+      .prepare(
+        'SELECT COALESCE(SUM(views), 0) AS total_views, COUNT(*) AS detail_domains FROM page_views',
+      )
+      .get<{ total_views: number; detail_domains: number }>();
+    // Page-level traffic (home / category / search) + platform counters.
+    // Additive reads, deliberately isolated: if `page_stats` is missing (a
+    // database that has not received migrations/page-stats.sql yet), the
+    // homepage build must still get its totals instead of a 500.
+    // `since` is the first UTC day page_stats holds — page-level beacons start
+    // when the table ships, so it dates the browse series, not the detail PV.
+    let browse: { browse_views: number; browse_visits: number; since: string | null } | undefined;
+    let platform: { scans: number; evidence: number; submissions: number; badge_hosts_7d: number } | undefined;
+    try {
+      [browse, platform] = await Promise.all([
+        db
+          .prepare(
+            'SELECT COALESCE(SUM(views), 0) AS browse_views, COALESCE(SUM(visitors), 0) AS browse_visits, MIN(day) AS since FROM page_stats',
+          )
+          .get<{ browse_views: number; browse_visits: number; since: string | null }>(),
+        db
+          .prepare(
+            `SELECT (SELECT COUNT(*) FROM scans) AS scans,
+                    (SELECT COUNT(*) FROM evidence) AS evidence,
+                    (SELECT COUNT(*) FROM submissions) AS submissions,
+                    (SELECT COUNT(DISTINCT host) FROM badge_referrers WHERE day >= ?) AS badge_hosts_7d`,
+          )
+          .get<{ scans: number; evidence: number; submissions: number; badge_hosts_7d: number }>(
+            new Date(Date.now() - 6 * DAY_MS).toISOString().slice(0, 10),
+          ),
+      ]);
+    } catch (err) {
+      console.warn(
+        `stats: traffic/platform unavailable (${err instanceof Error ? err.message : String(err)})`,
+      );
+    }
 
     // Grade distribution covers the five real grades only; Pending is reported
     // as its own counter (it is a scan state, not a grade — spec §3.5).
@@ -1623,6 +1698,23 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
       total_views: views?.total_views ?? 0,
       avg_score: avg === null || avg === undefined ? null : Math.round(avg * 10) / 10,
       grades,
+      // Additive fields — `total_views` keeps its original meaning (detail-page
+      // visits, browser-day deduplicated) so no existing consumer changes.
+      // Traffic is reported separately from the platform counters on purpose:
+      // page views never feed a score or a rank (SSOT neutrality).
+      traffic: {
+        detail_visits: views?.total_views ?? 0,
+        detail_domains: views?.detail_domains ?? 0,
+        browse_visits: browse?.browse_visits ?? 0,
+        browse_views: browse?.browse_views ?? 0,
+        since: browse?.since ?? null,
+      },
+      platform: {
+        scans: platform?.scans ?? 0,
+        evidence: platform?.evidence ?? 0,
+        badge_hosts_7d: platform?.badge_hosts_7d ?? 0,
+        submissions: platform?.submissions ?? 0,
+      },
     });
   });
 
@@ -4077,6 +4169,52 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
   };
   app.on(['GET', 'POST'], '/api/v1/pv', pvHandler);
 
+  // GET/POST /api/v1/pv/page?page=&key=&fresh= — the page-level beacon for
+  // the three surfaces that carry placements (home / category / search).
+  // Always answers 204 (a beacon must never fail visibly) and is best-effort:
+  // an unknown page, an unknown category, a rate-limited IP or a D1 error all
+  // end in 204 with nothing written.
+  //
+  // Integrity, in order:
+  //   1. `page` must be one of PAGE_STATS_PAGES and `key` a real category slug
+  //      (pattern first, then a categories lookup) — a client can only ever
+  //      write rows for slots that exist, which is what bounds the table;
+  //   2. `fresh=1` is decided by the browser's own localStorage dedup and only
+  //      moves `visitors`; `views` counts every load (the raw impression basis);
+  //   3. PAGE_STATS_SQL refuses to write past the per-slot daily cap, so a
+  //      flood costs zero rows once capped;
+  //   4. a per-IP memory limiter blunts a single noisy client without spending
+  //      the free tier's KV write quota.
+  const pageStatsHandler = async (c: Context) => {
+    try {
+      const decision = await pageStatsLimiter.consume(clientIp(c));
+      if (decision.allowed) {
+        const page = (c.req.query('page') ?? '').trim().toLowerCase();
+        if ((PAGE_STATS_PAGES as readonly string[]).includes(page)) {
+          const requested = page === 'category' ? (c.req.query('key') ?? '').trim().toLowerCase() : '';
+          const fresh = c.req.query('fresh') === '1' ? 1 : 0;
+          const db = dbOf(c, overrides);
+          // Pattern first (no round trip for junk), then the categories table:
+          // the whitelist is what keeps `key` — a primary-key column on a
+          // public endpoint — from becoming a table-growth vector. home and
+          // search carry no key at all (always ''), so only a category slot
+          // needs a slug that actually exists.
+          const known = page !== 'category'
+            || (PAGE_STATS_KEY_RE.test(requested)
+              && !!(await db.prepare('SELECT slug FROM categories WHERE slug = ?').get<{ slug: string }>(requested)));
+          if (known) {
+            const day = new Date().toISOString().slice(0, 10);
+            await db.prepare(PAGE_STATS_SQL).run(day, page, requested, fresh, PAGE_STATS_DAILY_CAP);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn(`pv/page: count failed (${err instanceof Error ? err.message : String(err)})`);
+    }
+    return new Response(null, { status: 204, headers: { 'content-type': 'image/gif' } });
+  };
+  app.on(['GET', 'POST'], '/api/v1/pv/page', pageStatsHandler);
+
   // GET /api/v1/sites/:domain/views — read-only counter {domain, views, today}.
   // Unknown-but-valid domains report zeros (the pixel simply never counted them).
   app.get('/api/v1/sites/:domain/views', async (c) => {
@@ -4213,10 +4351,17 @@ export default {
           const referrers = await db
             .prepare('DELETE FROM badge_referrers WHERE day < ?')
             .run(new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString().slice(0, 10));
-          if (recoveries.changes > 0 || referrers.changes > 0) {
+          // Page-level traffic (home/category/search): the board reads 14 days
+          // and advertisers quote on a quarter — 90 days is the retention, so
+          // the (day, page, key) rows cannot accumulate forever.
+          const pageStats = await db
+            .prepare('DELETE FROM page_stats WHERE day < ?')
+            .run(new Date(Date.now() - 90 * 24 * 3600 * 1000).toISOString().slice(0, 10));
+          if (recoveries.changes > 0 || referrers.changes > 0 || pageStats.changes > 0) {
             console.log(
               `housekeeping: ${recoveries.changes} expired recoveries, ` +
-                `${referrers.changes} old badge referrer rows`,
+                `${referrers.changes} old badge referrer rows, ` +
+                `${pageStats.changes} old page_stats rows`,
             );
           }
         } catch (error) {

@@ -89,6 +89,28 @@ const en: Catalog = {
     docsLabel: 'API documentation',
     dataUpdated: 'Directory data last updated',
 
+    // P1 home — "Platform numbers" block: every figure ships with a one-line
+    // plain-language口径 note, and traffic lives in its own card (red line:
+    // traffic never sits next to a score, so it cannot read as a ranking input)
+    platformTitle: 'Platform numbers',
+    platformDirTitle: 'Directory data',
+    platformTrafficTitle: 'Traffic',
+    pfEvidence: 'Evidence-chain entries',
+    pfEvidenceNote: 'Stored checks with their raw source — the proof behind every score.',
+    pfScans: 'Scans run',
+    pfScansNote: 'Automated passes over public signals since launch.',
+    pfListed: 'Sites listed',
+    pfListedNote: 'Domains in the directory, rated or still waiting to be rated.',
+    pfRated: 'Sites rated',
+    pfRatedNote: 'Sites with a score and a grade — the ones you can compare.',
+    pfBadges: 'Badges embedded (7 days)',
+    pfBadgesNote: 'Sites showing their AFR badge on their own pages.',
+    pfVisits: 'Visits',
+    pfVisitsNote: 'Detail pages plus home, category and search — one count per browser per day.',
+    pfTrafficNote: 'Traffic measures this site only. It never enters a score or a ranking.',
+    totalViews: 'visits',
+    statsAsOf: 'stats as of',
+
     // P2 category/listing page
     sortScore: 'Score',
     sortRank: 'Rank',
@@ -649,6 +671,27 @@ const zhCN: Catalog = {
     explore: '继续了解',
     docsLabel: 'API 文档',
     dataUpdated: '目录数据最后更新于',
+
+    // P1 home — 「平台数据」区块：每个数字都配一句大白话口径，流量单独成卡
+    // （红线：流量不与分数并列，避免被读成排名输入）
+    platformTitle: '平台数据',
+    platformDirTitle: '目录数据',
+    platformTrafficTitle: '流量数据',
+    pfEvidence: '证据链条目',
+    pfEvidenceNote: '每条检查都带原始来源——分数背后的证据。',
+    pfScans: '累计扫描',
+    pfScansNote: '上线以来对公开信号的自动扫描次数。',
+    pfListed: '收录站点',
+    pfListedNote: '目录中的域名，含已评级与待评级。',
+    pfRated: '已评级站点',
+    pfRatedNote: '已有分数与等级、可直接对比的站点。',
+    pfBadges: '徽章嵌入（7 日）',
+    pfBadgesNote: '在自己页面上展示 AFR 徽章的站点。',
+    pfVisits: '访问量',
+    pfVisitsNote: '详情页加首页、分类与搜索——每个浏览器每天计一次。',
+    pfTrafficNote: '流量只统计本站，不参与任何评分或排名。',
+    totalViews: '访问量',
+    statsAsOf: '统计截至',
 
     // P2 category/listing page
     sortScore: '分数',

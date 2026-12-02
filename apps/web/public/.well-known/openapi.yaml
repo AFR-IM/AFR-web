@@ -221,12 +221,24 @@ paths:
                 verified: 4
                 pending: 0
                 avg_score: 58
+                total_views: 4140
                 grades:
                   A: 1
                   B: 2
                   C: 2
                   D: 2
                   F: 1
+                traffic:
+                  detail_visits: 4140
+                  detail_domains: 2852
+                  browse_visits: 118
+                  browse_views: 372
+                  since: '2026-12-02'
+                platform:
+                  scans: 18901
+                  evidence: 214356
+                  badge_hosts_7d: 23
+                  submissions: 0
   /api/v1/categories:
     get:
       summary: Category tree with per-category site counts
@@ -3675,6 +3687,52 @@ components:
           type:
           - number
           - 'null'
+        total_views:
+          type: integer
+          description: >-
+            Detail-page visits, one per browser per domain per UTC day. Kept
+            exactly as before for backward compatibility — the merged figure
+            lives in traffic.detail_visits + traffic.browse_visits.
+        traffic:
+          type: object
+          description: >-
+            Page-visit counters. detail_* are detail-page visits; browse_* cover
+            the home, category and search pages that carry placements —
+            browse_views counts every page load (the ad-impression basis),
+            browse_visits counts browsers once per UTC day. Traffic is display
+            telemetry only: it never feeds a score or a rank.
+          properties:
+            detail_visits:
+              type: integer
+            detail_domains:
+              type: integer
+              description: Distinct domains with at least one counted detail-page visit.
+            browse_visits:
+              type: integer
+            browse_views:
+              type: integer
+            since:
+              type:
+              - string
+              - 'null'
+              description: >-
+                First UTC day (YYYY-MM-DD) held in page_stats, i.e. the start of
+                the browse series; null before the first page beacon.
+        platform:
+          type: object
+          description: >-
+            Directory counters behind the public "Platform numbers" block: how
+            much evidence and how many scans the directory actually holds.
+          properties:
+            scans:
+              type: integer
+            evidence:
+              type: integer
+            badge_hosts_7d:
+              type: integer
+              description: Distinct hosts embedding the AFR badge over the last 7 UTC days.
+            submissions:
+              type: integer
         grades:
           type: object
           properties:

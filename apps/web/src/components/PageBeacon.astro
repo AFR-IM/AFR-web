@@ -1,0 +1,49 @@
+---
+// PageViewBeacon — one line of telemetry for the three surfaces that carry
+// placements (home / category / search). Renders a hidden marker carrying the
+// slot identity, then pings POST /api/v1/pv/page once per page load.
+//
+// Two numbers come out of one ping, and the split is decided HERE:
+//   * `views`   — counted on every load (the raw impression an ad quote uses);
+//   * `visitors`— counted only when this browser had not been seen on this
+//                 slot today (localStorage `afr-pv:{page}:{key}:{day}`), which
+//                 is what makes visitors a deduplicated "people" number.
+// Storage failures (private mode, quota) degrade to `fresh=1` every time —
+// the server-side per-slot daily cap bounds the damage. The endpoint is
+// best-effort: it always answers 204 and never throws into the page.
+//
+// This is display telemetry only. Page views never feed a score or a rank.
+interface Props {
+  page: 'home' | 'category' | 'search';
+  /** Category slug for page="category"; ignored (always '') for the others.
+   *  NOT named `slot` — Astro reserves that attribute for named-slot
+   *  placement and would silently drop the component from the page. */
+  slug?: string;
+}
+const { page, slug = '' } = Astro.props;
+---
+
+<span data-page-beacon data-page={page} data-key={slug} hidden></span>
+<script is:inline>
+  (function () {
+    var el = document.querySelector('[data-page-beacon]');
+    if (!el) return;
+    var page = el.getAttribute('data-page') || '';
+    var key = el.getAttribute('data-key') || '';
+    var day = new Date().toISOString().slice(0, 10); // UTC — matches `day`
+    var storeKey = 'afr-pv:' + page + ':' + key + ':' + day;
+    var fresh = 1;
+    try {
+      if (localStorage.getItem(storeKey)) fresh = 0;
+      else localStorage.setItem(storeKey, '1');
+    } catch (err) {
+      /* storage unavailable → every view counts as fresh (capped server-side) */
+    }
+    var url =
+      '/api/v1/pv/page?page=' + encodeURIComponent(page) +
+      '&key=' + encodeURIComponent(key) +
+      '&fresh=' + fresh;
+    if (navigator.sendBeacon) navigator.sendBeacon(url);
+    else fetch(url, { method: 'POST', keepalive: true }).catch(function () {});
+  })();
+</script>

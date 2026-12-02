@@ -16,6 +16,7 @@ import Base from '../../../layouts/Base.astro';
 import DomainCard from '../../../components/home/DomainCard.astro';
 import Sorter from '../../../components/home/Sorter.astro';
 import SponsoredCard from '../../../components/home/SponsoredCard.astro';
+import PageBeacon from '../../../components/PageBeacon.astro';
 import { getCatalog, pathFor, strategyDisplayLabel, toLocale } from '../../../i18n/loader.ts';
 import { listCategories, loadCategory } from '../../../data/loader.ts';
 import { normalizeLang } from '../../../utils/lang.ts';
@@ -454,6 +455,10 @@ const categoryIndex = JSON.stringify(sites.map(({ domain, title, score, grade, s
       else matched = index;
     })();
   </script>
+
+  {/* Placement surface: counts this category page (views) and its browsers
+      (visitors, deduplicated per UTC day) for the ad slot on /c/:slug. */}
+  <PageBeacon page="category" slug={slug} />
 </Base>
 
 <style>

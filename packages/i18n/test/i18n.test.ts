@@ -94,6 +94,12 @@ describe('catalog parity', () => {
       // Migrated from apps/web inline fallbacks (fallbacks.ts COPY + page/component T())
       'explainerTitle', 'explainerScoreTitle', 'explainerFriendlyTitle', 'explore', 'docsLabel',
       'dataUpdated', 'loadMoreDone', 'loadMoreProgress', 'loadMoreError',
+      // homepage platform numbers + restored hero stats (page-traffic batch)
+      'platformTitle', 'platformDirTitle', 'platformTrafficTitle',
+      'pfEvidence', 'pfEvidenceNote', 'pfScans', 'pfScansNote',
+      'pfListed', 'pfListedNote', 'pfRated', 'pfRatedNote',
+      'pfBadges', 'pfBadgesNote', 'pfVisits', 'pfVisitsNote', 'pfTrafficNote',
+      'totalViews', 'statsAsOf',
       'scanHeading', 'scanDesc', 'scanBtn', 'scanBusy', 'scanQueued', 'scanPolling', 'scanStill',
       'scanTimeout', 'scanRate', 'scanError', 'scanNet', 'scanResultOpen',
       'rescanQueuedEta', 'rescanPolling', 'rescanUpdated', 'rescanTimeout', 'rescanThrottle',

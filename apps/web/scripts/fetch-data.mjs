@@ -95,7 +95,43 @@ async function readPublicStats() {
     if (!Number.isSafeInteger(stats.verified) || !Number.isSafeInteger(stats.total_views)) {
       throw new Error('unexpected stats payload');
     }
-    return stats;
+    // Additive fields (`traffic`, `platform`) are optional: an older Worker
+    // without them still yields a usable snapshot instead of dropping every
+    // runtime number off the homepage. The headline visits figure prefers the
+    // merged traffic unit (detail-page visits + home/category/search visits,
+    // both browser-day deduplicated) and falls back to the legacy detail-only
+    // `total_views` until the deployed Worker reports it.
+    const traffic =
+      stats.traffic &&
+      Number.isSafeInteger(stats.traffic.detail_visits) &&
+      Number.isSafeInteger(stats.traffic.browse_visits)
+        ? {
+            detailVisits: stats.traffic.detail_visits,
+            browseVisits: stats.traffic.browse_visits,
+            browseViews: Number.isSafeInteger(stats.traffic.browse_views) ? stats.traffic.browse_views : 0,
+            since: typeof stats.traffic.since === 'string' ? stats.traffic.since : null,
+          }
+        : null;
+    const raw = stats.platform;
+    const platform =
+      raw &&
+      Number.isSafeInteger(raw.evidence) &&
+      Number.isSafeInteger(raw.scans) &&
+      Number.isSafeInteger(raw.badge_hosts_7d) &&
+      Number.isSafeInteger(stats.total)
+        ? {
+            evidence: raw.evidence,
+            scans: raw.scans,
+            badgeHosts7d: raw.badge_hosts_7d,
+            listed: stats.total,
+          }
+        : null;
+    return {
+      verified: stats.verified,
+      totalViews: stats.total_views,
+      traffic,
+      platform,
+    };
   } catch (error) {
     console.warn(`Public stats snapshot unavailable; continuing without runtime stats: ${error.message}`);
     return null;
@@ -444,8 +480,13 @@ async function main() {
     pendingCount: pending.length,
     ...(stats ? {
       verifiedCount: stats.verified,
-      totalViews: stats.total_views,
+      // Merged unit (detail + browse, both browser-day deduplicated) when the
+      // Worker reports it; the legacy detail-only counter otherwise.
+      totalViews: stats.traffic
+        ? stats.traffic.detailVisits + stats.traffic.browseVisits
+        : stats.totalViews,
       statsCapturedAt: new Date().toISOString(),
+      ...(stats.platform ? { platform: stats.platform } : {}),
     } : {}),
     categories,
     leaderboard: scoredCards.slice(0, LEADERBOARD_SIZE),

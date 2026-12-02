@@ -19,6 +19,7 @@ import { getCatalog, pathFor, toLocale } from '../../i18n/loader.ts';
 import { loadHome } from '../../data/loader.ts';
 import { GRADES, gradeVar } from '../../utils/grade.ts';
 import { sitesLabel, uiText } from '../../components/home/fallbacks.ts';
+import PageBeacon from '../../components/PageBeacon.astro';
 
 export function getStaticPaths() {
   return [{ params: { locale: undefined } }, { params: { locale: 'zh-CN' } }];
@@ -29,14 +30,43 @@ const L = getCatalog(locale);
 const href = (p: string) => pathFor(locale, p);
 
 const home = loadHome();
-const parsed = new Date(home.generatedAt);
-const generated = Number.isNaN(parsed.getTime())
-  ? home.generatedAt // a raw ISO timestamp carries its own Z (UTC)
-  : `${new Intl.DateTimeFormat(locale === 'zh-CN' ? 'zh-CN' : 'en-US', {
-      dateStyle: 'medium',
-      timeStyle: 'short',
-      timeZone: 'UTC',
-    }).format(parsed)} UTC`;
+
+/** One timestamp, one plain-language stamp: `Dec 2, 2026, 5:11 AM UTC`. */
+const stamp = (value: string | undefined): string | null => {
+  if (!value) return null;
+  const parsed = new Date(value);
+  // A raw ISO timestamp carries its own Z (UTC) — render it as it arrives.
+  if (Number.isNaN(parsed.getTime())) return value;
+  return `${new Intl.DateTimeFormat(locale === 'zh-CN' ? 'zh-CN' : 'en-US', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+    timeZone: 'UTC',
+  }).format(parsed)} UTC`;
+};
+
+const generated = stamp(home.generatedAt) ?? home.generatedAt;
+const statsAsOf = stamp(home.statsCapturedAt);
+const nf = new Intl.NumberFormat(locale === 'zh-CN' ? 'zh-CN' : 'en-US');
+
+// 「平台数据 / Platform numbers」: big figures, each with one plain-language
+//口径 note (the block only renders when the build-time stats snapshot landed).
+// The two groups are physically separate cards — directory data never shares
+// one with traffic — so nothing here can read as "popularity affects the score"
+// (SSOT neutrality red line).
+const platform = home.platform;
+const dirFigures = platform
+  ? [
+      { value: nf.format(platform.evidence), label: L.ui.pfEvidence, note: L.ui.pfEvidenceNote },
+      { value: nf.format(platform.scans), label: L.ui.pfScans, note: L.ui.pfScansNote },
+      { value: nf.format(platform.listed), label: L.ui.pfListed, note: L.ui.pfListedNote },
+      { value: nf.format(home.total), label: L.ui.pfRated, note: L.ui.pfRatedNote },
+      { value: nf.format(platform.badgeHosts7d), label: L.ui.pfBadges, note: L.ui.pfBadgesNote },
+    ]
+  : [];
+const trafficFigures =
+  platform && home.totalViews !== undefined
+    ? [{ value: nf.format(home.totalViews), label: L.ui.pfVisits, note: L.ui.pfVisitsNote }]
+    : [];
 
 /* ── "How we rate" explainer: short labels are catalog keys (L.ui.*), the
       body paragraphs below stay inline EN/ZH as page content ── */
@@ -87,6 +117,7 @@ const COPY = {
 ---
 
 <Base description={L.ui.heroSub}>
+  <PageBeacon page="home" />
   <!-- Hero: slogan + real distribution data + search (no decorative art) -->
   <section class="hero container">
     <p class="hero-kicker mono">AFR.IM · AFR</p>
@@ -99,7 +130,16 @@ const COPY = {
       <p class="hero-stats mono">
         <span>{sitesLabel(L.ui, locale, home.total)}</span>
         <span>{uiText(L.ui, 'avgScore', locale)} {home.avgScore}</span>
+        {home.totalViews !== undefined && (
+          <span>{uiText(L.ui, 'totalViews', locale)} {nf.format(home.totalViews)}</span>
+        )}
         <span>{L.ui.scanTime} <time datetime={home.generatedAt}>{generated}</time></span>
+        {statsAsOf && home.statsCapturedAt && (
+          <span>
+            {uiText(L.ui, 'statsAsOf', locale)}{' '}
+            <time datetime={home.statsCapturedAt}>{statsAsOf}</time>
+          </span>
+        )}
       </p>
     </div>
 
@@ -172,6 +212,47 @@ const COPY = {
   <!-- Torch Boost leaderboard — paid boosts, separately labeled, never part
        of the AFR score (see TorchBoard). -->
   <TorchBoard locale={locale} />
+
+  <!-- Platform numbers — the honest "how big is this" block. Directory data
+       and traffic sit in separate cards, and every figure carries a
+       plain-language口径 note (rendered only when the build-time stats
+       snapshot exists). -->
+  {platform && (
+    <section class="section container" aria-labelledby="platform-h">
+      <div class="sec-head">
+        <h2 id="platform-h">{L.ui.platformTitle}</h2>
+      </div>
+      <div class="pf-groups">
+        <div class="pf-group">
+          <h3 class="pf-group-title mono">{L.ui.platformDirTitle}</h3>
+          <div class="pf-grid">
+            {dirFigures.map((f) => (
+              <div class="pf-item">
+                <span class="pf-num mono">{f.value}</span>
+                <span class="pf-label">{f.label}</span>
+                <span class="pf-note">{f.note}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+        {trafficFigures.length > 0 && (
+          <div class="pf-group pf-traffic">
+            <h3 class="pf-group-title mono">{L.ui.platformTrafficTitle}</h3>
+            <div class="pf-grid">
+              {trafficFigures.map((f) => (
+                <div class="pf-item">
+                  <span class="pf-num mono">{f.value}</span>
+                  <span class="pf-label">{f.label}</span>
+                  <span class="pf-note">{f.note}</span>
+                </div>
+              ))}
+            </div>
+            <p class="pf-neutrality">{L.ui.pfTrafficNote}</p>
+          </div>
+        )}
+      </div>
+    </section>
+  )}
 
   <!-- How we rate — product explanation: what the score measures and what
        makes a site AI-friendly (also the homepage's deep content section) -->
@@ -423,6 +504,62 @@ const COPY = {
   .muted {
     color: var(--text-2);
     font-size: 14px;
+  }
+
+  /* Platform numbers — two physically separate cards (directory | traffic) */
+  .pf-groups {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: var(--gutter);
+  }
+  .pf-group {
+    background: var(--bg-surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 20px 22px;
+  }
+  .pf-group-title {
+    margin: 0 0 14px;
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-3);
+  }
+  .pf-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 16px 18px;
+  }
+  .pf-item {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+  .pf-num {
+    font-size: 24px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    color: var(--text-1);
+    font-variant-numeric: tabular-nums;
+  }
+  .pf-label {
+    font-size: 13px;
+    color: var(--text-2);
+  }
+  .pf-note {
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--text-3);
+  }
+  .pf-neutrality {
+    margin: 16px 0 0;
+    padding-top: 12px;
+    border-top: 1px dashed var(--line);
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: var(--text-2);
   }
 
   /* How we rate explainer */

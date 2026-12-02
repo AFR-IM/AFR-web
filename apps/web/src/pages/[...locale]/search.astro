@@ -32,6 +32,7 @@ import DomainCard from '../../components/home/DomainCard.astro';
 import Sorter from '../../components/home/Sorter.astro';
 import SponsoredCard from '../../components/home/SponsoredCard.astro';
 import Turnstile from '../../components/security/Turnstile.astro';
+import PageBeacon from '../../components/PageBeacon.astro';
 import { getCatalog, pathFor, toLocale } from '../../i18n/loader.ts';
 import { listCategories, listSites } from '../../data/loader.ts';
 import { uiText } from '../../components/home/fallbacks.ts';
@@ -1279,6 +1280,10 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
       apply(initial);
     })();
   </script>
+
+  {/* Placement surface: counts the search page (views) and its browsers
+      (visitors, deduplicated per UTC day) for the search-top slot. */}
+  <PageBeacon page="search" />
 </Base>
 
 <style>
