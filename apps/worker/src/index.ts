@@ -1063,18 +1063,25 @@ const PV_COUNT_SQL = `
 `;
 
 /** Page-beacon counter: raw view + browser-day visitor on one slot per UTC
- * day. The guarded update mirrors PV_COUNT_SQL — once today's row reaches the
- * daily cap the statement matches no row, so a capped view writes nothing.
- * `visitors` only grows when the browser reported fresh=1 (its own
- * localStorage dedup), which is what makes visitors a deduplicated count and
- * views a raw one. */
+ * day, with BOTH write guards inside one statement so they cannot race: the
+ * global budget is checked by the `INSERT … SELECT … WHERE` for a new slot row
+ * and by the `DO UPDATE … WHERE` for an existing one (D1 runs a statement
+ * atomically, so no two beacons can pass a read-then-write check together and
+ * overshoot the shared quota), and the per-slot cap refuses the update once
+ * `views` reaches it. A refused statement matches no row: zero D1 writes, and
+ * the beacon still answers 204. `visitors` only grows when the browser
+ * reported fresh=1 (its own localStorage dedup), which is what makes visitors
+ * a deduplicated count and views a raw one.
+ * Params in order: day, page, key, fresh, day, budget, cap, budget. */
 const PAGE_STATS_SQL = `
   INSERT INTO page_stats (day, page, key, views, visitors)
-  VALUES (?, ?, ?, 1, ?)
+  SELECT ?, ?, ?, 1, ?
+  WHERE (SELECT COALESCE(SUM(views), 0) FROM page_stats WHERE day = ?) < ?
   ON CONFLICT(day, page, key) DO UPDATE SET
     views = views + 1,
     visitors = visitors + excluded.visitors
   WHERE views < ?
+    AND (SELECT COALESCE(SUM(views), 0) FROM page_stats WHERE day = excluded.day) < ?
 `;
 
 /** Ask GitHub Actions (scan.yml, inputs {mode:'queue'}) to drain the scan
@@ -1747,19 +1754,18 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
       // visits, browser-day deduplicated) so no existing consumer changes.
       // Traffic is reported separately from the platform counters on purpose:
       // page views never feed a score or a rank (SSOT neutrality).
-      traffic: {
-        detail_visits: views?.total_views ?? 0,
-        detail_domains: views?.detail_domains ?? 0,
-        browse_visits: browse?.browse_visits ?? 0,
-        browse_views: browse?.browse_views ?? 0,
-        since: browse?.since ?? null,
-      },
-      platform: {
-        scans: platform?.scans ?? 0,
-        evidence: platform?.evidence ?? 0,
-        badge_hosts_7d: platform?.badge_hosts_7d ?? 0,
-        submissions: platform?.submissions ?? 0,
-      },
+      traffic: browse
+        ? {
+            detail_visits: views?.total_views ?? 0,
+            detail_domains: views?.detail_domains ?? 0,
+            browse_visits: browse.browse_visits,
+            browse_views: browse.browse_views,
+            since: browse.since,
+          }
+        : null,
+      // `null` means the counter is unavailable — never a fabricated zero, so
+      // the homepage build hides the block instead of publishing "0 scans".
+      platform: platform ?? null,
     });
   });
 
@@ -4251,16 +4257,22 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
               && !!(await db.prepare('SELECT slug FROM categories WHERE slug = ?').get<{ slug: string }>(requested)));
           if (known) {
             const day = new Date().toISOString().slice(0, 10);
-            // Global daily budget first: the per-slot cap alone still allows
-            // `cap × slots` writes per day, which is most of the shared D1
-            // write quota. One SUM over the day's ≤16 rows decides — a read,
-            // never an extra write — and a refused beacon still answers 204.
-            const used = await db
-              .prepare('SELECT COALESCE(SUM(views), 0) AS views FROM page_stats WHERE day = ?')
-              .get<{ views: number }>(day);
-            if ((used?.views ?? 0) < PAGE_STATS_DAILY_BUDGET) {
-              await db.prepare(PAGE_STATS_SQL).run(day, page, requested, fresh, PAGE_STATS_DAILY_CAP);
-            }
+            // Both the global daily budget and the per-slot cap live inside
+            // the statement above — no read-then-write window, so concurrent
+            // beacons cannot overshoot the shared D1 write quota, and a
+            // refused beacon still answers 204.
+            await db
+              .prepare(PAGE_STATS_SQL)
+              .run(
+                day,
+                page,
+                requested,
+                fresh,
+                day,
+                PAGE_STATS_DAILY_BUDGET,
+                PAGE_STATS_DAILY_CAP,
+                PAGE_STATS_DAILY_BUDGET,
+              );
           }
         }
       }

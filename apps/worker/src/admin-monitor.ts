@@ -778,7 +778,7 @@ export function renderMonitorBoard(board: MonitorBoard): HtmlEscapedString {
       ${adminStat('活跃版位', String(pageTraffic.slotCount), `窗口 ${pageTraffic.windowDays} 日内有浏览的版位`)}
     </div>
       ${adminTable(['页面', '浏览', '访客'], pageByPageRows,
-        '口径：page ∈ home / category / search；浏览＝页面加载次数（版位所在页的到访量，供报价估量），访客＝浏览器按 UTC 日去重后的数量。实际广告曝光由广告系统单独计数（ad_event_days，经 /api/v1/ads/event，只在广告真的展示时计）。')}
+        '口径：page ∈ home / category / search；浏览＝页面加载次数（版位所在页的到访量，供报价估量），访客＝浏览器按 UTC 日去重后的数量。两套口径分开：广告系统另行记录它收到的曝光事件（ad_event_days，经 /api/v1/ads/event），本表不代替它。')}
       ${adminTable(['页面', '版位 key', '浏览', '访客'], pageSlotRows,
         '口径：版位 = 页面 × 分类 key（home/search 的 key 为 —）；仅列近 14 日浏览量前 20 的版位。')}
       ${adminTable(['日期（UTC）', '浏览', '访客'], pageDayRows,

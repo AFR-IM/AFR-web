@@ -5068,8 +5068,11 @@
             "description": "Detail-page visits, one per browser per domain per UTC day. Kept exactly as before for backward compatibility — the merged figure lives in traffic.detail_visits + traffic.browse_visits."
           },
           "traffic": {
-            "type": "object",
-            "description": "Page-visit counters. detail_* are detail-page visits; browse_* cover the home, category and search pages that carry placements — browse_views counts every load of the slot's page (a page-level inventory signal, NOT a visibility-verified ad impression: the ads system counts those itself via /api/v1/ads/event), browse_visits counts browsers once per UTC day. Writes are bounded by a per-slot daily cap and a global daily budget, so both figures are lower bounds. Traffic is display telemetry only: it never feeds a score or a rank.",
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Page-visit counters, or null when the counter is unavailable (never a fabricated zero). detail_* are detail-page visits; browse_* cover the home, category and search pages that carry placements — browse_views counts every load of the slot's page (a page-level inventory signal, NOT an ad impression: the ads system records the impression events it receives separately via /api/v1/ads/event), browse_visits counts browsers once per UTC day per slot. Writes are bounded by a per-slot daily cap and a global daily budget, so both figures are lower bounds. Traffic is display telemetry only: it never feeds a score or a rank.",
             "properties": {
               "detail_visits": {
                 "type": "integer"
@@ -5094,8 +5097,11 @@
             }
           },
           "platform": {
-            "type": "object",
-            "description": "Directory counters behind the public \"Platform numbers\" block: how much evidence and how many scans the directory actually holds.",
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Directory counters behind the public \"Platform numbers\" block: how much evidence and how many scans the directory actually holds. null when the aggregate is unavailable — a missing counter is never reported as a zero.",
             "properties": {
               "scans": {
                 "type": "integer"

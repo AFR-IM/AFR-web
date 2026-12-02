@@ -65,10 +65,12 @@ const { page, slug = '' } = Astro.props;
       if (fresh) mark();
     } else {
       // sendBeacon refused (queue full, no support) or threw: fall back to a
-      // keepalive POST, and only mark the day once that request is accepted.
+      // keepalive POST. The day is marked only when that POST actually
+      // succeeded — a 5xx must retry as fresh next time instead of silently
+      // losing the visitor (the view was never counted either).
       fetch(url, { method: 'POST', keepalive: true }).then(
-        function () {
-          if (fresh) mark();
+        function (res) {
+          if (fresh && res && res.ok) mark();
         },
         function () {},
       );

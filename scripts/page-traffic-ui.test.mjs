@@ -25,7 +25,7 @@ const catalog = read('packages/i18n/src/index.ts');
 const fetchdata = read('apps/web/scripts/fetch-data.mjs');
 
 /** Run the component's inline script against a controllable browser stub. */
-function runBeacon({ storageThrows = false, alreadySeen = false, beaconRefuses = false } = {}) {
+function runBeacon({ storageThrows = false, alreadySeen = false, beaconRefuses = false, fetchFails = false } = {}) {
   const script = beacon.match(/<script is:inline>\s*([\s\S]*?)<\/script>/)?.[1];
   assert.ok(script, 'the beacon keeps its inline script');
   const beacons = [];
@@ -57,7 +57,7 @@ function runBeacon({ storageThrows = false, alreadySeen = false, beaconRefuses =
     // waiting on a microtask queue the VM does not share with the test.
     fetch: (url) => {
       fetches.push(url);
-      return { then(onOk) { if (onOk) onOk(); return this; } };
+      return { then(onOk) { if (onOk) onOk({ ok: !fetchFails }); return this; } };
     },
     Date: class extends Date {
       constructor() {
@@ -94,6 +94,14 @@ test('a refused or failed ping falls back to fetch and only then marks the day',
   assert.deepEqual(refused.fetches, refused.beacons, 'the keepalive POST carries the same URL');
   assert.equal(refused.store.get('afr-pv:category:news:2026-11-25'), '1',
     'the day is marked after the fallback was accepted');
+});
+
+test('a refused ping that then FAILS must not mark the day (the visitor retries)', () => {
+  const failed = runBeacon({ beaconRefuses: true, fetchFails: true });
+  assert.deepEqual(failed.fetches, ['/api/v1/pv/page?page=category&key=news&fresh=1'],
+    'the fallback was attempted');
+  assert.equal(failed.store.get('afr-pv:category:news:2026-11-25'), undefined,
+    'an unanswered ping leaves the day unmarked, so the next load still counts as fresh');
 });
 
 test('a storage failure still pings, counting every view as a fresh visitor', () => {
