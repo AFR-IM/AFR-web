@@ -59,6 +59,10 @@ const P = {
   revealTok: T('Show token', '显示令牌'),
   hideTok: T('Hide token', '隐藏令牌'),
   loadError: T('Could not read that token — check it and try again.', '无法读取该令牌——请检查后重试。'),
+  transientText: T(
+    'Read failed: the server or network is temporarily unavailable — please retry.',
+    '读取失败：服务器或网络暂时不可用，请重试。',
+  ),
   colSite: T('Site', '站点'),
   colGrade: T('Rating', '评级'),
   colPro: T('Pro', 'Pro'),
@@ -91,7 +95,8 @@ const P = {
     data-notify-on={P.notifyOn} data-notify-off={P.notifyOff}
     data-open={P.openText} data-bind={P.bindText}
     data-delisted={P.delistedText} data-status-error={P.statusError}
-    data-msg-stale={P.staleText} data-msg-empty-input={P.emptyInput}
+    data-msg-stale={P.staleText} data-msg-transient={P.transientText}
+    data-msg-empty-input={P.emptyInput}
     data-msg-read={P.readText} data-grade-title={P.gradeTitle}>
     <header class="hero">
       <p class="eyebrow mono">AFR.IM</p>
@@ -357,6 +362,12 @@ const P = {
     pro: { active: boolean };
   }
 
+  /** Where one token read ended. `unauthorized` means the token itself was
+   *  rejected (401); `error` means the server or the network failed (5xx, an
+   *  unparsable answer, offline) and says nothing about the token — folding
+   *  the two together sent owners to the wrong counter during an outage. */
+  type LoadOutcome = 'ok' | 'unauthorized' | 'error';
+
   const page = document.querySelector<HTMLElement>('[data-owner-panel]');
   if (page) {
     const attr = (name: string) => page.getAttribute(name) ?? '';
@@ -417,24 +428,31 @@ const P = {
       }
     }
 
-    async function loadToken(token: string, remember: boolean): Promise<boolean> {
+    async function loadToken(token: string, remember: boolean): Promise<LoadOutcome> {
+      let res: Response;
       try {
-        const res = await fetch('/api/v1/owners/domains', {
+        res = await fetch('/api/v1/owners/domains', {
           headers: { accept: 'application/json', authorization: `Bearer ${token}` },
         });
-        if (!res.ok) return false;
-        const body = (await res.json()) as { primary?: string; domains?: PanelRow[] } | null;
-        if (!body || !Array.isArray(body.domains)) return false;
-        if (remember && body.primary) {
-          try { localStorage.setItem(STORAGE_PREFIX + body.primary, token); } catch { /* storage blocked */ }
-        }
-        for (const row of body.domains) {
-          if (row && typeof row.domain === 'string') rows.set(row.domain, row);
-        }
-        return true;
       } catch {
-        return false;
+        return 'error'; // offline, DNS failure, blocked request
       }
+      if (res.status === 401) return 'unauthorized';
+      if (!res.ok) return 'error'; // 5xx / 429 / … — not the token's fault
+      let body: { primary?: string; domains?: PanelRow[] } | null;
+      try {
+        body = (await res.json()) as { primary?: string; domains?: PanelRow[] } | null;
+      } catch {
+        return 'error'; // not JSON: a proxy or a broken deploy, not the token
+      }
+      if (!body || !Array.isArray(body.domains)) return 'error';
+      if (remember && body.primary) {
+        try { localStorage.setItem(STORAGE_PREFIX + body.primary, token); } catch { /* storage blocked */ }
+      }
+      for (const row of body.domains) {
+        if (row && typeof row.domain === 'string') rows.set(row.domain, row);
+      }
+      return 'ok';
     }
 
     function render() {
@@ -525,9 +543,12 @@ const P = {
       if (submit) submit.disabled = true;
       say(attr('data-msg-using'));
       const tokens = localTokens();
+      let unauthorized = 0;
       let failed = 0;
       for (const token of tokens) {
-        if (!(await loadToken(token, false))) failed += 1;
+        const outcome = await loadToken(token, false);
+        if (outcome === 'unauthorized') unauthorized += 1;
+        else if (outcome === 'error') failed += 1;
       }
       loading = false;
       if (submit) submit.disabled = false;
@@ -538,13 +559,17 @@ const P = {
       if (manualError) {
         say(manualError, 'error');
         showRetry(true);
-      } else if (failed > 0 && rows.size > 0) {
+      } else if (unauthorized + failed > 0 && rows.size > 0) {
         // some tokens answered, others did not — say so instead of quietly
         // showing a shorter list (novice owner review, P1)
         say(attr('data-status-error'), 'error');
         showRetry(true);
       } else if (rows.size === 0 && tokens.length > 0) {
-        say(attr('data-msg-stale'), 'error');
+        // Nothing to show: a rejected token and a failing server are
+        // different problems. “Tokens expired, paste/recover one” is the
+        // right move for 401 and the wrong one during an outage — so an
+        // unreadable answer says so and offers a retry instead.
+        say(failed > 0 ? attr('data-msg-transient') : attr('data-msg-stale'), 'error');
         showRetry(true);
       } else if (rows.size > 0) {
         // success used to clear the line silently — report what was read
@@ -571,12 +596,18 @@ const P = {
       if (input) input.value = '';
       say(attr('data-msg-using'));
       void loadToken(token, true)
-        .then((ok) => {
-          if (!ok) {
-            say(attr('data-msg-error'), 'error');
+        .then((outcome) => {
+          if (outcome === 'ok') {
+            void loadAll(null);
             return;
           }
-          void loadAll(null);
+          // a rejected token and a failing server need different next steps
+          say(
+            outcome === 'unauthorized'
+              ? attr('data-msg-error')
+              : attr('data-msg-transient'),
+            'error',
+          );
         })
         .catch(() => say(attr('data-msg-error'), 'error'));
     });

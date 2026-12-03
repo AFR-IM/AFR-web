@@ -204,7 +204,10 @@ type OrderListResult = { ok: true; status: 200; orders: AdOrder[] } | Failure;
  * hash against the verified owner mailbox of the domain (ownerOwnsDomain), so
  * a missing token answers 401, a bad domain string 400 and a token that does
  * not own the domain 404 — the same indistinguishable not_found as a single
- * order read. Each row returns the identical projectOrder projection. */
+ * order read. Each row returns the identical projectOrder projection.
+ * The dashboard shows the newest 50; deeper history is a follow-up. */
+const AD_ORDER_LIST_LIMIT = 50;
+
 export async function readAdOrders(db: Db, domain: string, manageToken: string | null,
   now = new Date()): Promise<OrderListResult> {
   if (!manageToken?.trim()) return fail(401, 'unauthorized');
@@ -217,8 +220,8 @@ export async function readAdOrders(db: Db, domain: string, manageToken: string |
   const subject = await resolveSiteKey(db, requested);
   const stamp = now.toISOString();
   const rows = await db.prepare(
-    'SELECT * FROM ad_checkout_state WHERE domain IN (?, ?) ORDER BY created_at DESC, id DESC',
-  ).all<CheckoutRow>(requested, subject ?? requested);
+    'SELECT * FROM ad_checkout_state WHERE domain IN (?, ?) ORDER BY created_at DESC, id DESC LIMIT ?',
+  ).all<CheckoutRow>(requested, subject ?? requested, AD_ORDER_LIST_LIMIT);
   return { ok: true, status: 200, orders: rows.map(row => projectOrder(row, stamp)) };
 }
 

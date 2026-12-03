@@ -362,6 +362,73 @@ describe('POST /api/v1/owners/email/recover', () => {
     assert.ok(token);
     assert.notEqual(row.token_hash, token, 'the token itself is not stored');
   });
+
+  // Regression: the console revokes the unused challenge *while* a public
+  // recovery is parked in its probe. The old code inserted the recovery row
+  // unconditionally after a passed probe, so the revoked request still
+  // mailed a redeemable link. The insert now takes the challenge inside the
+  // same transaction that consumes it — a revoke mid-flight must leave no
+  // row, no mail and a failed response.
+  it('refuses a recovery whose challenge was revoked while the probe was in flight', async () => {
+    const { site, impl } = fakeSite({ challenge: null });
+    // Park every challenge probe (dns/file/meta) until the test releases it;
+    // the resend endpoint is never gated. Armed only for the recover call so
+    // onboarding probes run normally.
+    let armed = false;
+    let releaseProbe!: () => void;
+    const probeGate = new Promise<void>((resolve) => { releaseProbe = resolve; });
+    let probeStarted!: () => void;
+    const started = new Promise<void>((resolve) => { probeStarted = resolve; });
+    const gated: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (armed && !url.startsWith('https://api.resend.com/emails')) {
+        probeStarted();
+        await probeGate;
+      }
+      return impl(input, init);
+    }) as unknown as typeof fetch;
+    const { app, raw } = freshApp(gated);
+    const ip = '203.0.113.94';
+    await onboardOwner(app, site, 'example.com', 'owner@example.com', ip);
+
+    const challenge = await startChallenge(app, 'example.com', 'owner@example.com', ip);
+    site.challenge = challenge;
+    const mailsBefore = site.mails.length;
+
+    armed = true;
+    const inFlight = post(
+      app,
+      '/api/v1/owners/email/recover',
+      { domain: 'example.com', email: 'owner@example.com', challenge },
+      ip,
+      envWith({ EMAIL_ENC_KEY: SECRET }),
+    );
+    await started; // the request is now parked inside the probe
+
+    // The console revokes the unused challenge through the audited view.
+    raw
+      .prepare(`INSERT INTO admin_owner_token_revoke (request_id, subject, domain, kind) VALUES (?, ?, ?, ?)`)
+      .run(crypto.randomUUID(), 'admin@test', 'example.com', 'challenge');
+
+    releaseProbe();
+    const res = await inFlight;
+
+    assert.equal(res.status, 409, 'the revoked request must not succeed');
+    assert.equal((await res.json()).error, 'registration_state_changed');
+    assert.equal(site.mails.length, mailsBefore, 'no recovery mail was sent');
+    assert.equal(
+      (raw.prepare('SELECT COUNT(*) AS n FROM owner_mailbox_recoveries').get() as { n: number }).n,
+      0,
+      'no recovery row was written',
+    );
+    assert.equal(
+      (raw
+        .prepare('SELECT COUNT(*) AS n FROM email_challenges WHERE domain = ? AND used_at IS NULL')
+        .get('example.com') as { n: number }).n,
+      0,
+      'the challenge row is gone (revoke deleted it)',
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------

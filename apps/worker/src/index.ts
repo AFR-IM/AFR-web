@@ -3031,19 +3031,45 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     const passed = results.find((result) => result.ok);
     if (passed) {
       const verifiedAt = new Date().toISOString();
-      // One write per table: consume the token, record/refresh the owner,
-      // flip sites.verified (a no-op for domains without a sites row).
-      await db
-        .prepare('UPDATE verify_tokens SET used_at = ? WHERE token = ?')
-        .run(verifiedAt, pending.token);
-      await db
-        .prepare(
-          `INSERT INTO owners (domain, verify_method, verified_at) VALUES (?, ?, ?)
-           ON CONFLICT(domain) DO UPDATE SET
-             verify_method = excluded.verify_method, verified_at = excluded.verified_at`,
-        )
-        .run(domain, ownerVerifyMethod(passed.method), verifiedAt);
-      await db.prepare('UPDATE sites SET verified = 1 WHERE domain = ?').run(domain);
+      // Consume the token and grant in one transaction (D1 batch = atomic).
+      // Both authorization writes re-check that *this* request consumed the
+      // token — used_at equals this request's verifiedAt, the exact stamp
+      // the consume statement just wrote — so a revoke that lands during
+      // the probe (the unused row is deleted) makes the consume change 0
+      // rows and gates both writes shut: the request can never authorize a
+      // token the console revoked mid-flight. A token consumed earlier has
+      // a different used_at millisecond and gates shut the same way.
+      const changes = await db.batch([
+        {
+          sql: `UPDATE verify_tokens SET used_at = ? WHERE token = ? AND used_at IS NULL AND expires_at > ?`,
+          params: [verifiedAt, pending.token, verifiedAt],
+        },
+        {
+          sql: `INSERT INTO owners (domain, verify_method, verified_at)
+             SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM verify_tokens WHERE token = ? AND used_at = ?)
+             ON CONFLICT(domain) DO UPDATE SET
+               verify_method = excluded.verify_method, verified_at = excluded.verified_at
+             WHERE EXISTS (SELECT 1 FROM verify_tokens WHERE token = ? AND used_at = ?)`,
+          params: [
+            domain,
+            ownerVerifyMethod(passed.method),
+            verifiedAt,
+            pending.token,
+            verifiedAt,
+            pending.token,
+            verifiedAt,
+          ],
+        },
+        {
+          sql: `UPDATE sites SET verified = 1 WHERE domain = ?
+             AND EXISTS (SELECT 1 FROM verify_tokens WHERE token = ? AND used_at = ?)`,
+          params: [domain, pending.token, verifiedAt],
+        },
+      ]);
+      // The consume changed nothing: the token was revoked (or already
+      // spent) between the probe and here. Same answer as "no pending
+      // token" above — and no owner/site write went through either.
+      if (changes[0] === 0) return c.json({ error: 'no_pending_verification' }, 400);
       return c.json({ verified: true, method: passed.method });
     }
     return c.json({ verified: false, checks: results });
@@ -3867,16 +3893,55 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     const resendKey = c.env?.RESEND_API_KEY;
     if (!resendKey) return c.json({ error: 'email_not_configured', retryable: true }, 503);
 
-    // The quota is spent by a sent mail: a rejected request (or a failed
-    // delivery) never writes a recovery row the owner could not use.
+    // The quota is spent by the attempt: a rejected request (or a failed
+    // delivery) never leaves behind a recovery row the owner could not use.
     for (const [key, limiter] of tiers) await limiter.consume(key);
 
     const token = buildMagicToken();
+    const recoveryHash = await mailboxRecoveryHash(token);
     const expiresAt = new Date(now.getTime() + EMAIL_RECOVERY_TTL_MS).toISOString();
     const mail = renderRecoveryEmail({
       domain: canonical,
       url: recoveryLinkUrl(baseUrlOf(c), token),
     });
+
+    // Issue in one transaction, mirroring the registration path's guarded
+    // batch: the insert only takes the challenge while it is still unused
+    // and unexpired, and the consume only lands when this request's recovery
+    // row did. A revoke that lands during the probe therefore changes
+    // nothing — no row, no mail, no authorization. Only the hashes are
+    // stored — never the token, never the address.
+    const issuedAt = new Date().toISOString();
+    let changes: number[] = [];
+    try {
+      changes = await withRecoveryTable(db, () =>
+        db.batch([
+          {
+            sql: `INSERT INTO owner_mailbox_recoveries
+                   (domain, email_hash, token_hash, expires_at, used_at, created_at)
+                 SELECT ?, ?, ?, ?, NULL, ?
+                 FROM email_challenges
+                 WHERE id = ? AND used_at IS NULL AND expires_at > ?`,
+            params: [canonical, requestHash, recoveryHash, expiresAt, issuedAt, pending.id, issuedAt],
+          },
+          {
+            sql: `UPDATE email_challenges SET used_at = ? WHERE id = ? AND used_at IS NULL
+                  AND EXISTS (SELECT 1 FROM owner_mailbox_recoveries
+                              WHERE domain = ? AND token_hash = ?)`,
+            params: [issuedAt, pending.id, canonical, recoveryHash],
+          },
+        ]),
+      );
+    } catch (err) {
+      console.warn(
+        `owner recovery: cannot store the recovery row (${err instanceof Error ? err.message : String(err)})`,
+      );
+      return c.json({ error: 'recovery_unavailable', retryable: true }, 503);
+    }
+    // The challenge was revoked (or spent) while the probe was in flight:
+    // the registration path's own refusal code — nothing was issued.
+    if (!changes[0]) return c.json({ error: 'registration_state_changed' }, 409);
+
     const sent = await sendEmailViaResend({
       apiKey: resendKey,
       from: fromOf(c),
@@ -3886,31 +3951,39 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
       html: mail.html,
       idempotencyKey: `owner-recovery:${canonical}:${await hashToken(token)}`,
     }, overrides.fetchImpl ?? fetch);
-    if (!sent.ok) return c.json({ error: 'email_delivery_failed', retryable: true }, 502);
-
-    // Only the hashes are stored — never the token, never the address.
-    try {
-      const recoveryHash = await mailboxRecoveryHash(token);
-      await withRecoveryTable(db, () =>
-        db
-          .prepare(
-            `INSERT INTO owner_mailbox_recoveries
-               (domain, email_hash, token_hash, expires_at, used_at, created_at)
-             VALUES (?, ?, ?, ?, NULL, ?)`,
-          )
-          .run(canonical, requestHash, recoveryHash, expiresAt, stamp),
-      );
-    } catch (err) {
-      console.warn(
-        `owner recovery: cannot store the recovery row (${err instanceof Error ? err.message : String(err)})`,
-      );
-      return c.json({ error: 'recovery_unavailable', retryable: true }, 503);
+    if (!sent.ok) {
+      // Undo the issuance so a failed delivery persists nothing — the exact
+      // contract of the registration path, which mails *before* its batch
+      // and therefore leaves the challenge unused and the same request
+      // retryable on a delivery failure. This route must batch first (a
+      // revoke landing during the probe has to stop the mail), so the
+      // rollback restores both writes: the undelivered row (nobody ever
+      // learned its token) and the challenge's used_at, but only while it
+      // still carries this request's stamp.
+      try {
+        await db.batch([
+          {
+            sql: `DELETE FROM owner_mailbox_recoveries WHERE token_hash = ? AND used_at IS NULL`,
+            params: [recoveryHash],
+          },
+          {
+            sql: `UPDATE email_challenges SET used_at = NULL WHERE id = ? AND used_at = ?`,
+            params: [pending.id, issuedAt],
+          },
+        ]);
+      } catch (err) {
+        console.warn(
+          `owner recovery: cannot undo a failed delivery (${err instanceof Error ? err.message : String(err)})`,
+        );
+        return c.json({ error: 'email_delivery_failed', retryable: false }, 502);
+      }
+      return c.json({ error: 'email_delivery_failed', retryable: true }, 502);
     }
 
-    // Owner trail (P2-25), best effort: the reset mail has already been
-    // handed to the provider and the row lives inside the recovery-table
-    // helper's own transaction — a trail failure must not turn a sent mail
-    // into an error the owner would retry (and pay quota for).
+    // Owner trail (P2-25), best effort: the issuance batch above already
+    // committed and the reset mail has been handed to the provider — a
+    // trail failure must not turn a sent mail into an error the owner
+    // would retry (and pay quota for).
     await recordOwnerOps(db, {
       action: 'owner.email.recover',
       subject: maskEmail(email),

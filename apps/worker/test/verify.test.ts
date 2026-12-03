@@ -395,4 +395,63 @@ describe('GET /api/v1/verify/check', () => {
     const otherIp = await check(app, 'probe.example', '203.0.113.71');
     assert.equal(otherIp.status, 400, 'another IP still gets the normal 400');
   });
+
+  // Regression: the console revokes the unused token *while* a public check
+  // is parked in its probe. The old code consumed the token and wrote the
+  // owner + site unconditionally after the probe, so the revoked request
+  // still came back verified:true with no used token left as evidence. The
+  // consume and both authorization writes now share one transaction, gated
+  // on this request's own consume — a revoke mid-flight must change nothing.
+  it('refuses a check whose token was revoked while the probe was in flight', async () => {
+    const token = `av-${'a'.repeat(32)}`;
+    let releaseProbe!: () => void;
+    const probeGate = new Promise<void>((resolve) => { releaseProbe = resolve; });
+    let probeStarted!: () => void;
+    const started = new Promise<void>((resolve) => { probeStarted = resolve; });
+    // Park the file probe (the one that will pass) until the revoke lands;
+    // the other two probes fail fast so only the gate holds the request.
+    const impl = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/.well-known/afr-verify.txt')) {
+        probeStarted();
+        await probeGate;
+        return new Response(token, { status: 200 });
+      }
+      if (url.includes('cloudflare-dns.com')) return Response.json({ Status: 0, Answer: [] });
+      return new Response('not found', { status: 404 });
+    }) as unknown as typeof fetch;
+    const { app, raw } = freshApp(impl);
+    seedToken(raw, 'coolsite.io', token);
+
+    const inFlight = check(app, 'coolsite.io');
+    await started; // the request is now parked inside the probe
+
+    // The console revokes the unused token through the audited view.
+    raw
+      .prepare(`INSERT INTO admin_owner_token_revoke (request_id, subject, domain, kind) VALUES (?, ?, ?, ?)`)
+      .run(crypto.randomUUID(), 'admin@test', 'coolsite.io', 'verify');
+
+    releaseProbe();
+    const res = await inFlight;
+
+    assert.equal(res.status, 400, 'the revoked request must not succeed');
+    assert.equal((await res.json()).error, 'no_pending_verification');
+    // No authorization landed …
+    assert.equal(
+      (raw.prepare('SELECT COUNT(*) AS n FROM owners').get() as { n: number }).n,
+      0,
+      'no owner row was written',
+    );
+    const site = raw.prepare('SELECT verified FROM sites WHERE domain = ?').get('coolsite.io') as {
+      verified: number;
+    };
+    assert.equal(site.verified, 0, 'sites.verified stays 0');
+    // … and no consumed token was left behind either (the revoke deleted
+    // the row before the consume could touch it).
+    assert.equal(
+      (raw.prepare('SELECT COUNT(*) AS n FROM verify_tokens WHERE used_at IS NOT NULL').get() as { n: number }).n,
+      0,
+      'no used token row',
+    );
+  });
 });

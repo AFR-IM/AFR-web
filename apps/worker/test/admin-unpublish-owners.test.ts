@@ -1011,6 +1011,8 @@ test('the lifecycle panel renders forms only for writers', async t => {
   t.after(() => raw.close());
   raw.exec(lifecycleMigration);
   insertLifecycleRow(raw, 'verify', 'example.com', { marker: 'render' });
+  // a *used* verify row of the same domain: it must never get a revoke form
+  insertLifecycleRow(raw, 'verify', 'example.com', { marker: 'render-used', used: true });
   insertLifecycleRow(raw, 'challenge', 'example.com', { marker: 'render' });
   insertLifecycleRow(raw, 'recovery', 'example.com', { marker: 'render' });
   await addMailbox(raw, 'example.com', 'owner-token');
@@ -1036,4 +1038,35 @@ test('the lifecycle panel renders forms only for writers', async t => {
   assert.ok(writable.includes('撤销换绑'), 'the pending segment has its own form');
   assert.ok(!writable.includes('&lt;form'), 'forms must not be escaped');
   assert.ok(!writable.includes('av-token-render'), 'never render token material');
+
+  // Scope honesty (audit P2): the form deletes *every unused row of the
+  // domain + kind*, so it may only sit on a row that is itself unused, and
+  // its label must say "all unused" rather than implying "this record".
+  const rowCells = (html: string) =>
+    html.split('<tr>').slice(1).map((chunk) => chunk.split('</tr>')[0] ?? '');
+  const cells = rowCells(writable);
+  const usedRows = cells.filter((row) => row.includes('<td>已使用</td>'));
+  assert.ok(usedRows.length >= 1, 'the used row is on the board');
+  for (const row of usedRows) {
+    assert.ok(!row.includes('<form'), 'a used row offers no revoke button');
+  }
+  const unusedWithForm = cells.filter(
+    (row) => row.includes('<td>未使用</td>') && row.includes('<form'),
+  );
+  assert.ok(unusedWithForm.length >= 1, 'an unused row keeps its button');
+  for (const row of unusedWithForm) {
+    assert.ok(row.includes('全部未使用'), 'the button states the real scope');
+  }
+  assert.ok(
+    writable.includes('撤销该域全部未使用记录'),
+    'the label names the domain-wide scope',
+  );
+  assert.ok(
+    writable.includes('Revoke all unused verification token records for this domain'),
+    'the legend spells the scope out in English too',
+  );
+  assert.ok(
+    writable.includes('一次撤销该域该类全部未使用记录'),
+    'the table caption repeats the scope',
+  );
 });

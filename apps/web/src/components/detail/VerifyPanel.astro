@@ -592,7 +592,13 @@ const detailCopy = {
     const checksList = result?.querySelector<HTMLElement>('[data-v-checks]') ?? null;
 
     const attr = (name: string) => root.getAttribute(name) ?? '';
-    let waitTimer = 0;
+    /** One 429 countdown per button: restart and check rate-limit
+     *  independently, so a shared timer let the second 429 clear the first
+     *  button's unlock and leave it disabled for good (audit P2). */
+    const waitTimers = new Map<Element, number>();
+    /** Bumped by every successful start (a fresh token). A check still in
+     *  flight for the previous token must not repaint the UI it just reset. */
+    let generation = 0;
 
     /** probe detail → plain language; unknown codes pass through unchanged */
     const detailMap: Record<string, string> = (() => {
@@ -655,7 +661,13 @@ const detailCopy = {
       else delete status.dataset.tone;
     }
 
-    function rateCountdown(r: Response, body: any, onDone: () => void, tpl?: string) {
+    /**
+     * The 429 window of exactly one button (`owner`). Every button owns its
+     * own timer, so two interleaved 429s each unlock their own button on
+     * time; the shared status line is cleared only when the last window
+     * closes.
+     */
+    function rateCountdown(r: Response, body: any, owner: Element, onDone: () => void, tpl?: string) {
       const template = tpl || attr('data-tpl-rate');
       const until =
         toMs(body && body.nextAllowedAt) ||
@@ -664,20 +676,30 @@ const detailCopy = {
           const h = Number(r.headers.get('Retry-After'));
           return h > 0 ? Date.now() + h * 1000 : Date.now() + 60000;
         })();
-      if (waitTimer) clearInterval(waitTimer);
-      const paint = () => {
-        const left = until - Date.now();
-        if (left <= 0) {
-          if (waitTimer) clearInterval(waitTimer);
-          waitTimer = 0;
-          say('');
-          onDone();
-          return;
-        }
-        say(template.replace('{t}', fmtClock(left)));
+      const previous = waitTimers.get(owner);
+      if (previous) clearInterval(previous);
+      waitTimers.delete(owner);
+      const finish = () => {
+        const current = waitTimers.get(owner);
+        if (current) clearInterval(current);
+        waitTimers.delete(owner);
+        if (waitTimers.size === 0) say('');
+        onDone();
       };
-      paint();
-      waitTimer = window.setInterval(paint, 1000);
+      const open = until - Date.now();
+      if (open <= 0) {
+        finish();
+        return;
+      }
+      say(template.replace('{t}', fmtClock(open)));
+      waitTimers.set(
+        owner,
+        window.setInterval(() => {
+          const left = until - Date.now();
+          if (left <= 0) finish();
+          else say(template.replace('{t}', fmtClock(left)));
+        }, 1000),
+      );
     }
 
     /* ── copy rows: "Copy" → "Copied ✓" → revert after 1.5s (no toast) ── */
@@ -783,6 +805,8 @@ const detailCopy = {
         .then((r) => readJson(r).then((body) => ({ r, body })))
         .then(({ r, body }) => {
           if (r.status >= 200 && r.status < 300 && body && body.methods) {
+            // a fresh token: any check still in flight belongs to the old one
+            generation += 1;
             fillMethods(body.methods);
             if (steps) steps.hidden = false;
             if (startBtn) startBtn.hidden = true;
@@ -816,10 +840,15 @@ const detailCopy = {
           }
           if (r.status === 429) {
             btn.textContent = idleLabel;
-            rateCountdown(r, body, () => {
-              btn.disabled = false;
-              btn.textContent = idleLabel;
-            });
+            rateCountdown(
+              r,
+              body,
+              btn,
+              () => {
+                btn.disabled = false;
+                btn.textContent = idleLabel;
+              },
+            );
             return;
           }
           btn.disabled = false;
@@ -883,6 +912,7 @@ const detailCopy = {
 
     checkBtn?.addEventListener('click', () => {
       if (checkBtn.disabled) return;
+      const sentAt = generation;
       checkBtn.disabled = true;
       checkBtn.textContent = attr('data-label-checking');
       say('');
@@ -892,6 +922,9 @@ const detailCopy = {
       })
         .then((r) => readJson(r).then((body) => ({ r, body })))
         .then(({ r, body }) => {
+          // a restart minted a new token while this answer was on the wire:
+          // the old checklist must not overwrite the reset UI
+          if (sentAt !== generation) return;
           if (r.status >= 200 && r.status < 300 && body && body.verified === true) {
             showVerified();
             return;
@@ -913,6 +946,7 @@ const detailCopy = {
             rateCountdown(
               r,
               body,
+              checkBtn,
               () => {
                 checkBtn.disabled = false;
                 checkBtn.textContent = attr('data-label-check');
@@ -936,7 +970,9 @@ const detailCopy = {
           say(attr('data-msg-unexpected'), 'error');
         })
         .catch(() => {
-          // only a genuine network failure lands here
+          // only a genuine network failure lands here — and never for an
+          // answer that a restart already superseded
+          if (sentAt !== generation) return;
           checkBtn.disabled = false;
           checkBtn.textContent = attr('data-label-check');
           say(attr('data-msg-error'), 'error');

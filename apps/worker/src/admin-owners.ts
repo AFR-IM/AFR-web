@@ -571,15 +571,37 @@ function notifyForm(entry: OwnerMailboxRow): HtmlEscapedString {
   );
 }
 
-/** The revoke form of one token row: domain + kind as hidden fields. */
-function lifecycleRevokeForm(domain: string, kind: OwnerLifecycleKind, label: string): HtmlEscapedString {
+/** The English half of the revoke legend: the console copy is zh-first, but
+ * the scope of a destructive action must read in both languages. */
+const LIFECYCLE_KIND_EN: Record<OwnerLifecycleKind, string> = {
+  verify: 'verification token',
+  challenge: 'email challenge',
+  recovery: 'recovery token',
+  pending_change: 'pending mailbox change',
+};
+
+/**
+ * The revoke form of one token row: domain + kind as hidden fields.
+ *
+ * The server-side action is scoped to *domain + kind*, never to the row the
+ * operator clicked: it deletes every unused row of that pair. So the label
+ * says exactly that ("all unused records for this domain"), and `legend`
+ * repeats the scope for the fieldset. Callers must only pass a row whose
+ * `used_at` is empty — a used row has nothing of its own to revoke.
+ */
+function lifecycleRevokeForm(
+  domain: string,
+  kind: OwnerLifecycleKind,
+  label: string,
+  legend?: string,
+): HtmlEscapedString {
   return adminForm(
     '/admin/content/owners/lifecycle',
     crypto.randomUUID(),
     h`<input type="hidden" name="domain" value="${domain}">
       <input type="hidden" name="kind" value="${kind}">`,
     label,
-    undefined,
+    legend,
     'danger',
   );
 }
@@ -596,13 +618,29 @@ export function renderOwnerLifecycle(board: OwnerLifecycleBoard, canWrite: boole
     kind: 'verify' | 'challenge' | 'recovery',
     section: OwnerLifecycleSection,
   ): HtmlEscapedString => {
-    const rows = section.rows.map(entry => h`<tr>
+    const rows = section.rows.map(entry => {
+      // A used row carries nothing revocable of its own: the form would
+      // delete the domain's *other* (unused) rows while the operator reads
+      // it as "revoke this record". The button therefore only appears on
+      // rows the action can honestly stand for (audit P2).
+      const action = !canWrite
+        ? ''
+        : entry.used_at
+          ? h`<td>—</td>`
+          : h`<td>${lifecycleRevokeForm(
+              entry.domain,
+              kind,
+              '撤销该域全部未使用记录',
+              `撤销会删除该域该类全部未使用的记录（本表其他行也一并删除）；已使用的记录保留。 / Revoke all unused ${LIFECYCLE_KIND_EN[kind]} records for this domain; used records stay.`,
+            )}</td>`;
+      return h`<tr>
       <th scope="row">${entry.domain}</th>
       <td>${entry.created_at ?? ''}</td>
       <td>${entry.expires_at ?? ''}</td>
       <td>${entry.used_at ? '已使用' : '未使用'}</td>
-      ${canWrite ? h`<td>${lifecycleRevokeForm(entry.domain, kind, '撤销')}</td>` : ''}
-    </tr>`);
+      ${action}
+    </tr>`;
+    });
     const headers = canWrite
       ? ['域名', '创建', '过期', '状态', '处置']
       : ['域名', '创建', '过期', '状态'];
@@ -612,7 +650,7 @@ export function renderOwnerLifecycle(board: OwnerLifecycleBoard, canWrite: boole
         ${adminTable(
           headers,
           rows,
-          `最近 ${LIFECYCLE_LIMIT} 条（按创建时间倒序）；只撤销未使用的；已使用的记录保留。`,
+          `最近 ${LIFECYCLE_LIMIT} 条（按创建时间倒序）；撤销按钮只出现在未使用的行上，一次撤销该域该类全部未使用记录；已使用的行只留档、不提供撤销。`,
         )}`,
     );
   };
@@ -632,7 +670,7 @@ export function renderOwnerLifecycle(board: OwnerLifecycleBoard, canWrite: boole
       )}`,
   );
 
-  return h`${adminAlert('warn', '只撤销未使用的；已使用的记录保留。撤销是收权限的操作：站主要重新验证/找回，已走过的验证不会被抹掉。')}
+  return h`${adminAlert('warn', '只撤销未使用的；已使用的记录保留。撤销按「域名 + 类别」执行：点一次会删除该域该类全部未使用记录（本表其他行也一并删除）。撤销是收权限的操作：站主要重新验证/找回，已走过的验证不会被抹掉。')}
     ${tokenSection('域名验证令牌（verify）', 'verify', board.verify)}
     ${tokenSection('邮箱挑战（challenge）', 'challenge', board.challenge)}
     ${tokenSection('令牌找回（recovery）', 'recovery', board.recovery)}

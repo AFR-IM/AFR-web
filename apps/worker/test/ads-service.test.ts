@@ -325,3 +325,40 @@ it('refuses a domain list without a token, a valid domain string or an owning to
   assert.ok(ownedEmpty.ok, JSON.stringify(ownedEmpty));
   assert.deepEqual(ownedEmpty.orders, []);
 });
+
+it('caps the order list at the newest 50 rows', async () => {
+  const { db, raw } = await fixture();
+  const base = Date.parse(now.toISOString());
+  // 55 orders, one per minute — the view needs ad_checkouts rows whose
+  // amount matches unit_amount * (term_days / offer term_days).
+  const ids: string[] = [];
+  for (let i = 0; i < 55; i++) {
+    const orderId = `ad-${crypto.randomUUID()}`;
+    ids.push(orderId);
+    const ad = raw
+      .prepare(
+        `INSERT INTO ads (domain, slot, slot_key, headline, body, starts_at, ends_at, status, impressions, clicks, created_at)
+         VALUES ('example.com', 'category-top', 'dev-tools', ?, 'Body', '2000-01-01', '2099-01-01', 'pending', 0, 0, ?)`,
+      )
+      .run(`Ad ${i}`, new Date(base + i * 60_000).toISOString());
+    raw
+      .prepare(
+        `INSERT INTO ad_checkouts (ad_id, merchant_order_id, amount, asset, chain_key, term_days, unit_amount)
+         VALUES (?, ?, '49', 'USDC', 'base', 30, 49)`,
+      )
+      .run(Number(ad.lastInsertRowid), orderId);
+  }
+
+  const list = await readAdOrders(db, 'example.com', token, new Date(base + 55 * 60_000));
+  assert.ok(list.ok, JSON.stringify(list));
+  assert.equal(list.orders.length, 50, 'the dashboard list is capped at the newest 50');
+  // Newest first: orders 54 … 5 — the five oldest fell off the end.
+  assert.deepEqual(
+    list.orders.map((order) => order.orderId),
+    ids.slice(5).reverse(),
+    'the 50 newest orders, newest first',
+  );
+  for (const dropped of ids.slice(0, 5)) {
+    assert.ok(!list.orders.some((order) => order.orderId === dropped), `${dropped} is older than the cap`);
+  }
+});

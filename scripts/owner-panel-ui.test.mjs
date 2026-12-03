@@ -103,7 +103,7 @@ function makeStorage(entries = {}) {
 // The multi-domain panel (owner/index.astro)
 // ---------------------------------------------------------------------------
 
-function setupPanel({ storage = {}, domainsResponse, status = 200 }) {
+function setupPanel({ storage = {}, domainsResponse, status = 200, networkDown = false }) {
   const source = read('../apps/web/src/pages/[...locale]/owner/index.astro');
   const script = scriptOf(source);
 
@@ -115,6 +115,7 @@ function setupPanel({ storage = {}, domainsResponse, status = 200 }) {
     'data-msg-empty': 'No token yet',
     'data-msg-error': 'Could not read that token',
     'data-msg-stale': 'Stored tokens no longer work',
+    'data-msg-transient': 'Read failed: the server or network is temporarily unavailable',
     'data-col-site': 'Site',
     'data-col-grade': 'Rating',
     'data-col-pro': 'Pro',
@@ -178,6 +179,7 @@ function setupPanel({ storage = {}, domainsResponse, status = 200 }) {
     clearTimeout,
     fetch: (url, init) => {
       calls.push({ url: String(url), init: init ?? {} });
+      if (networkDown) return Promise.reject(new TypeError('network down'));
       const token = String(init?.headers?.authorization ?? '');
       const st = typeof status === 'function' ? status(token) : status;
       return Promise.resolve(jsonResponse(st, domainsResponse));
@@ -320,6 +322,48 @@ test('a partially readable token list says so and the retry re-runs the read', a
   // the retried read hits the same dead token — the partial-read line returns
   assert.match(statusEl.textContent, /could not be read/i);
   assert.equal(retry.hidden, false, 'the error state keeps offering the retry');
+});
+
+test('a 5xx answer is reported as an outage, never as a dead token', async () => {
+  let reads = 0;
+  const { statusEl, retry } = setupPanel({
+    storage: { [`afr-owner-mail-${DOMAIN}`]: TOKEN },
+    // the first read fails, the retry lands on a healthy server
+    status: () => (reads++ === 0 ? 503 : 200),
+    domainsResponse: PANEL_ANSWER,
+  });
+  await flush();
+
+  assert.match(
+    statusEl.textContent,
+    /server or network is temporarily unavailable/i,
+    'the owner is told what actually broke',
+  );
+  assert.doesNotMatch(
+    statusEl.textContent,
+    /no longer work/i,
+    'an outage must not send the owner hunting for a new token',
+  );
+  assert.equal(statusEl.dataset.tone, 'error');
+  assert.equal(retry.hidden, false, 'the outage offers a retry');
+
+  retry.dispatch('click');
+  await flush();
+  assert.match(statusEl.textContent, /Read 2 sites/i, 'a recovered server reads normally');
+  assert.equal(retry.hidden, true, 'success hides the retry again');
+});
+
+test('a dropped connection is an outage too, not a dead token', async () => {
+  const { statusEl, retry } = setupPanel({
+    storage: { [`afr-owner-mail-${DOMAIN}`]: TOKEN },
+    networkDown: true,
+  });
+  await flush();
+
+  assert.match(statusEl.textContent, /server or network is temporarily unavailable/i);
+  assert.doesNotMatch(statusEl.textContent, /no longer work/i);
+  assert.equal(statusEl.dataset.tone, 'error');
+  assert.equal(retry.hidden, false, 'the retry stays on offer');
 });
 
 // ---------------------------------------------------------------------------
@@ -483,4 +527,183 @@ test('403 (term expired mid-session) falls back to the benefit description', asy
   assert.equal(btn.hidden, true, 'the button withdraws');
   assert.equal(tableBox.hidden, true);
   assert.equal(status.textContent, '', '403 is not an error — the term simply lapsed');
+});
+
+// ---------------------------------------------------------------------------
+// The verification panel (VerifyPanel.astro) — 429 windows and late answers
+// ---------------------------------------------------------------------------
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function makeVerifyElement(selector = 'v-el') {
+  const el = makeElement(selector);
+  // the script clears the checklist with replaceChildren()
+  el.replaceChildren = (...kids) => {
+    el.children = kids;
+  };
+  return el;
+}
+
+const VERIFY_ATTRS = {
+  'data-label-idle': 'Verify this site',
+  'data-label-restart': 'Restart verification',
+  'data-label-busy': 'Verifying…',
+  'data-label-check': 'Run check',
+  'data-label-checking': 'Checking…',
+  'data-tpl-rate': 'Too many attempts — try again in {t}.',
+  'data-tpl-rate-check': 'Too many attempts — checks, {t}.',
+  'data-tpl-expiry': 'Valid until {t}.',
+  'data-msg-error': 'Network error',
+  'data-msg-expired': 'The code has expired',
+  'data-msg-http': 'Server error ({n})',
+  'data-msg-unexpected': 'Unexpected response',
+  'data-detail-map': '{}',
+  'data-method-file': 'File',
+  'data-method-meta': 'Meta',
+  'data-method-dns': 'DNS',
+};
+
+/** Minimal but honest DOM for the panel: one root, the buttons and boxes the
+ *  script drives, no tabs / copy buttons / method fields (the tests below
+ *  never reach them). `responder(url)` answers each fetch. */
+function setupVerify(responder) {
+  const source = read('../apps/web/src/components/detail/VerifyPanel.astro');
+  const script = scriptOf(source);
+
+  const root = makeElement('[data-verify]');
+  root.dataset.domain = DOMAIN;
+  root.dataset.verified = '0';
+  for (const [name, value] of Object.entries(VERIFY_ATTRS)) root.attrs[name] = value;
+
+  const startBtn = makeVerifyElement('[data-v-start]');
+  const restartBtn = makeVerifyElement('[data-v-restart]');
+  const checkBtn = makeVerifyElement('[data-v-check]');
+  const status = makeVerifyElement('[data-v-status]');
+  const steps = makeVerifyElement('[data-v-steps]');
+  const expiryEl = makeVerifyElement('[data-v-expiry]');
+  const result = makeVerifyElement('[data-v-result]');
+  const okBox = makeVerifyElement('[data-v-ok]');
+  const failBox = makeVerifyElement('[data-v-fail]');
+  const checksList = makeVerifyElement('[data-v-checks]');
+
+  const bySelector = new Map([
+    ['[data-v-start]', startBtn],
+    ['[data-v-restart]', restartBtn],
+    ['[data-v-check]', checkBtn],
+    ['[data-v-status]', status],
+    ['[data-v-steps]', steps],
+    ['[data-v-expiry]', expiryEl],
+    ['[data-v-result]', result],
+  ]);
+  root.querySelector = (sel) => bySelector.get(sel) ?? null;
+  root.querySelectorAll = () => []; // no copy buttons, no tabs in this harness
+  result.querySelector = (sel) =>
+    ({ '[data-v-ok]': okBox, '[data-v-fail]': failBox, '[data-v-checks]': checksList })[sel] ?? null;
+
+  const context = {
+    console,
+    Promise,
+    Object,
+    Array,
+    String,
+    Number,
+    Boolean,
+    Math,
+    Error,
+    Map,
+    Set,
+    WeakMap,
+    isFinite,
+    isNaN,
+    encodeURIComponent,
+    Date,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    fetch: (url, init) => responder(String(url), init ?? {}),
+    navigator: { clipboard: { writeText: async () => {} } },
+    document: {
+      querySelectorAll: (sel) => (sel === '[data-verify]' ? [root] : []),
+      querySelector: () => null,
+      createElement: () => makeVerifyElement('created'),
+    },
+    window: {
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      getSelection: () => ({ removeAllRanges() {} }),
+    },
+  };
+  context.globalThis = context;
+  runInNewContext(stripTypeScriptTypes(script, { mode: 'strip' }), context);
+  return { root, startBtn, restartBtn, checkBtn, status, steps, expiryEl, result, okBox, failBox, checksList };
+}
+
+test('two interleaved 429s each unlock their own button', async () => {
+  // Two windows opened almost together: restart's is the shorter one. The
+  // check countdown used to clear the *shared* timer, so restart's unlock
+  // callback never ran and the button stayed disabled forever.
+  const now = Date.now();
+  const { restartBtn, checkBtn, status } = setupVerify((url) =>
+    Promise.resolve(
+      url.includes('/verify/check')
+        ? jsonResponse(429, { nextAllowedAt: now + 900 })
+        : jsonResponse(429, { nextAllowedAt: now + 400 }),
+    ),
+  );
+
+  restartBtn.dispatch('click');
+  await flush();
+  assert.equal(restartBtn.disabled, true, 'restart is locked while its window runs');
+  assert.match(status.textContent, /try again in/i, 'the countdown is announced');
+
+  checkBtn.dispatch('click');
+  await flush();
+  assert.match(status.textContent, /checks/i, 'the second window takes over the line');
+  assert.equal(restartBtn.disabled, true, 'restart is still waiting');
+
+  // one interval tick (1s) is past both windows
+  await sleep(1100);
+  assert.equal(restartBtn.disabled, false, 'restart recovered on its own timer');
+  assert.equal(restartBtn.textContent, 'Restart verification', 'and got its label back');
+  assert.equal(checkBtn.disabled, false, 'check recovered too');
+  assert.equal(checkBtn.textContent, 'Run check');
+  assert.equal(status.textContent, '', 'the line clears once the last window closes');
+});
+
+test('a check answer that lands after a restart cannot repaint the fresh UI', async () => {
+  let pendingCheck = null;
+  const { restartBtn, checkBtn, result, failBox } = setupVerify((url) => {
+    if (url.includes('/verify/check')) {
+      return new Promise((resolve) => {
+        pendingCheck = resolve;
+      });
+    }
+    return Promise.resolve(
+      jsonResponse(200, {
+        methods: { file: { url: 'https://example.com/.well-known/afr-verify.txt', content: 'av-1' } },
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      }),
+    );
+  });
+
+  checkBtn.dispatch('click');
+  await flush();
+  assert.equal(checkBtn.disabled, true, 'the check is on the wire');
+
+  restartBtn.dispatch('click');
+  await flush();
+  assert.equal(result.hidden, true, 'the restart reset the result box');
+
+  // the stale answer finally arrives: a failing checklist for the OLD token
+  pendingCheck(
+    jsonResponse(200, { checks: [{ method: 'file', ok: false, detail: 'file: HTTP 404' }] }),
+  );
+  await flush();
+
+  assert.equal(result.hidden, true, 'the stale checklist never lands');
+  assert.equal(failBox.hidden, true, 'nor does its failure box');
+  assert.equal(checkBtn.disabled, false, 'the restart handed the button back');
 });
