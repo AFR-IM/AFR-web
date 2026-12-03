@@ -501,3 +501,211 @@ describe('cross-round evidence diff (T8b)', () => {
     assert.equal(body.evidence[2]!.status, 'pass', 'endpoint serves the new round, not the pointed one');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Monitoring trace for the release caller's paging endpoint (gap ❌5):
+// POST /api/v1/_internal/sync used to leave no row at all, so the board
+// could not tell "did not run" from "ran and broke". The truth table is
+// board-poll's: failure always records, a clean run at most a 6 h heartbeat,
+// recovery from failed → ok records immediately, detail is fixed codes only.
+// ---------------------------------------------------------------------------
+
+describe('sync endpoint monitoring trace (ops_cron_runs)', () => {
+  const SHA = 'a'.repeat(40);
+  const env = { QUEUE_TOKEN: 'fixture' } as WorkerEnv;
+
+  /** POST one sync page; payload fields override the valid defaults. */
+  const postSync = (app: ReturnType<typeof createApp>, payload: Record<string, unknown> = {}) =>
+    app.request('/api/v1/_internal/sync', {
+      method: 'POST',
+      headers: { 'x-queue-token': 'fixture', 'content-type': 'application/json' },
+      body: JSON.stringify({ date: DATE, dataSha: SHA, ...payload }),
+    }, env);
+
+  type CronRow = { job: string; status: string; detail: string | null; started_at: string; finished_at: string };
+  const syncRows = (raw: ReturnType<typeof openSeededDb>['raw']): CronRow[] =>
+    raw
+      .prepare(`SELECT job, status, detail, started_at, finished_at FROM ops_cron_runs
+                WHERE job = 'd1-sync' ORDER BY id`)
+      .all() as CronRow[];
+
+  /** A listing that always succeeds, raw fetches that always 503 with a body. */
+  const partialFailFetch = async (input: RequestInfo | URL): Promise<Response> => {
+    const url = String(input);
+    if (url.includes('/git/trees/')) {
+      return Response.json({ tree: [{ type: 'blob', path: 'acme.dev.json', sha: 'blob' }] });
+    }
+    return new Response('UPSTREAM_SECRET_BODY', { status: 503 });
+  };
+
+  // The endpoint validates dataSha, so every URL is pinned to the release
+  // commit — the module-level fakeFetch only matches the `main:` ref and
+  // would 404 here. Same fixture, dataSha-agnostic matching.
+  const CLEAN_SNAPSHOT = makeSnapshot(87, 'B');
+  const cleanFetch = (async (input: RequestInfo | URL): Promise<Response> => {
+    const url = String(input);
+    if (url.includes('/git/trees/')) {
+      return Response.json({
+        tree: [{ type: 'blob', path: 'acme.dev.json', sha: fakeSha(CLEAN_SNAPSHOT) }],
+      });
+    }
+    if (url.includes('raw.githubusercontent.com/AFR-IM/AFR-data/')) {
+      return Response.json(CLEAN_SNAPSHOT);
+    }
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+
+  it('records an ok row (fixed offset detail) on a clean sync', async () => {
+    const { db, raw } = openSeededDb();
+    const app = createApp({ db, fetchImpl: cleanFetch });
+
+    const res = await postSync(app);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.errors, 0);
+
+    const rs = syncRows(raw);
+    assert.equal(rs.length, 1, 'first clean run must record a heartbeat row');
+    assert.equal(rs[0]!.job, 'd1-sync');
+    assert.equal(rs[0]!.status, 'ok');
+    assert.equal(rs[0]!.detail, 'offset=0');
+    assert.ok(rs[0]!.started_at, 'started_at must be set');
+    assert.ok(rs[0]!.finished_at, 'finished_at must be set');
+  });
+
+  it('skips a second clean success inside the 6h heartbeat window', async () => {
+    const { db, raw } = openSeededDb();
+    const app = createApp({ db, fetchImpl: cleanFetch });
+
+    const first = await postSync(app);
+    assert.equal(first.status, 200);
+    const second = await postSync(app);
+    assert.equal(second.status, 200);
+    assert.equal((await second.json()).ok, true);
+
+    assert.equal(syncRows(raw).length, 1, 'fresh prior ok → skip, no second row');
+  });
+
+  it('records ok immediately after a failed run (recovery)', async () => {
+    const { db, raw } = openSeededDb();
+    raw
+      .prepare(`INSERT INTO ops_cron_runs (job, status, detail, started_at, finished_at)
+                VALUES ('d1-sync', 'failed', 'error=Error', '2026-11-10T00:00:00.000Z', '2026-11-10T00:00:00.000Z')`)
+      .run();
+    const app = createApp({ db, fetchImpl: cleanFetch });
+
+    const res = await postSync(app);
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).ok, true);
+
+    const rs = syncRows(raw);
+    assert.equal(rs.length, 2, 'prior failed + new recovery row');
+    assert.equal(rs[0]!.status, 'failed');
+    assert.equal(rs[1]!.status, 'ok', 'recovery clears the alert immediately');
+    assert.equal(rs[1]!.detail, 'offset=0');
+  });
+
+  it('records a failed row with a fixed errors= detail on partial failure', async () => {
+    const { db, raw } = openSeededDb();
+    const app = createApp({ db, fetchImpl: partialFailFetch });
+
+    const res = await postSync(app);
+    assert.equal(res.status, 200, 'partial failure is still a 200 with ok:false');
+    const body = await res.json();
+    assert.equal(body.ok, false);
+    assert.equal(body.errors, 1);
+
+    const rs = syncRows(raw);
+    assert.equal(rs.length, 1, 'any failure records, no de-dup');
+    assert.equal(rs[0]!.status, 'failed');
+    assert.equal(rs[0]!.detail, 'offset=0 errors=1');
+    assert.ok(!rs[0]!.detail!.includes('503'), 'detail must not carry the raw HTTP status');
+    assert.ok(!rs[0]!.detail!.includes('UPSTREAM_SECRET_BODY'), 'detail must not carry the response body');
+    assert.ok(!rs[0]!.detail!.includes('HTTP'), 'detail must not carry the raw error message');
+  });
+
+  it('records error=<name> on a thrown run and keeps the 500 response', async () => {
+    const { db, raw } = openSeededDb();
+    const app = createApp({ db, async fetchImpl() {
+      throw new Error('listing exploded: SUPER_SECRET_MARKER');
+    } });
+
+    const res = await postSync(app);
+    assert.equal(res.status, 500);
+    const body = await res.json();
+    assert.equal(body.error, 'sync_failed');
+
+    const rs = syncRows(raw);
+    assert.equal(rs.length, 1, 'a thrown run always leaves a trace');
+    assert.equal(rs[0]!.status, 'failed');
+    assert.match(rs[0]!.detail ?? '', /^error=\w+$/, 'only the fixed Error name goes to the board');
+    assert.ok(!rs[0]!.detail!.includes('SUPER_SECRET_MARKER'), 'detail must not carry the raw message');
+    assert.ok(!rs[0]!.detail!.includes('exploded'), 'detail must not carry the raw message');
+  });
+
+  it('leaves no trace when validation rejects the request', async () => {
+    const { db, raw } = openSeededDb();
+    const app = createApp({ db, fetchImpl: fakeFetch().impl });
+
+    const badSha = await postSync(app, { dataSha: 'not-a-sha' });
+    assert.equal(badSha.status, 400);
+    assert.equal((await badSha.json()).error, 'invalid_data_sha');
+
+    const badDate = await postSync(app, { date: '2026-11-10' });
+    assert.equal(badDate.status, 400);
+    assert.equal((await badDate.json()).error, 'invalid_date');
+
+    const badPage = await postSync(app, { offset: -1 });
+    assert.equal(badPage.status, 400);
+    assert.equal((await badPage.json()).error, 'invalid_pagination');
+
+    const unauthorized = app.request('/api/v1/_internal/sync', {
+      method: 'POST',
+      headers: { 'x-queue-token': 'wrong', 'content-type': 'application/json' },
+      body: JSON.stringify({ date: DATE, dataSha: SHA }),
+    }, env);
+    assert.equal((await unauthorized).status, 401);
+
+    assert.equal(syncRows(raw).length, 0, 'no sync ran → no monitoring row');
+  });
+
+  it('a broken monitoring table never changes the sync response', async () => {
+    const { db, raw } = openSeededDb();
+    raw.exec('DROP TABLE ops_cron_runs');
+
+    // Success path: the last-row read and the record write both fail.
+    const okApp = createApp({ db, fetchImpl: cleanFetch });
+    const okRes = await postSync(okApp);
+    assert.equal(okRes.status, 200, 'a lost monitor row must not change the 200');
+    assert.equal((await okRes.json()).ok, true);
+
+    // Failure path: the catch's record write fails too.
+    const failApp = createApp({ db, async fetchImpl() {
+      throw new Error('upstream down');
+    } });
+    const failRes = await postSync(failApp);
+    assert.equal(failRes.status, 500, 'a lost monitor row must not change the 500');
+    assert.equal((await failRes.json()).error, 'sync_failed');
+  });
+
+  it('every recorded detail is a fixed code, never raw error text', async () => {
+    const { db, raw } = openSeededDb();
+
+    // 1) clean ok → 2) partial failure → 3) thrown run
+    await postSync(createApp({ db, fetchImpl: cleanFetch }));
+    await postSync(createApp({ db, fetchImpl: partialFailFetch }));
+    await postSync(createApp({ db, async fetchImpl() {
+      throw new Error('listing exploded: SUPER_SECRET_MARKER');
+    } }));
+
+    const rs = syncRows(raw);
+    assert.deepEqual(rs.map((r) => r.status), ['ok', 'failed', 'failed']);
+    for (const row of rs) {
+      assert.match(row.detail ?? '', /^(offset=\d+( errors=\d+)?|error=\w+)$/);
+      for (const secret of ['UPSTREAM_SECRET_BODY', 'SUPER_SECRET_MARKER', 'HTTP', 'exploded', '503']) {
+        assert.ok(!(row.detail ?? '').includes(secret), `detail leaked "${secret}": ${row.detail}`);
+      }
+    }
+  });
+});

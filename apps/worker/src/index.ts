@@ -2441,6 +2441,12 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
 
   // POST /api/v1/_internal/sync — run one page of the D1 sync immediately.
   // Release caller supplies an immutable data commit and pages by offset.
+  // Monitoring trace (coverage gap ❌5), same truth table as board-poll:
+  // a failure always records, a clean run records at most a 6 h heartbeat
+  // (fresh prior ok → skip), recovery from failed → ok records immediately.
+  // detail carries fixed codes only (offset=/errors=/error=<Error name>) —
+  // never raw error text — and a failed monitoring write never changes the
+  // response. Validation rejects (401/400) run no sync → no trace.
   app.post('/api/v1/_internal/sync', async (c) => {
     const token = c.env?.QUEUE_TOKEN;
     if (!token || c.req.header('x-queue-token') !== token) {
@@ -2461,6 +2467,23 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
     if ((body.offset !== undefined && (!Number.isSafeInteger(body.offset) || body.offset < 0)) ||
         (body.limit !== undefined && (!Number.isSafeInteger(body.limit) || body.limit < 1))) {
       return c.json({ error: 'invalid_pagination' }, 400);
+    }
+    // The run starts here: validation passed, so whatever happens next is a
+    // real sync run and must leave a trace (either the record/heartbeat
+    // below or the failure record in the catch).
+    const startedAt = new Date().toISOString();
+    // Last row of ANY status decides the action (board-poll truth table,
+    // read through idx_ops_cron_runs_job). A broken monitoring table must
+    // not block the sync: a read failure → treat as "no prior row" (the
+    // write itself is swallowed separately).
+    let last: { status: string; finished_at: string } | undefined;
+    try {
+      last = await dbOf(c, overrides)
+        .prepare(`SELECT status, finished_at FROM ops_cron_runs WHERE job = 'd1-sync'
+                  ORDER BY finished_at DESC LIMIT 1`)
+        .get<{ status: string; finished_at: string }>();
+    } catch {
+      last = undefined;
     }
     try {
       const result = await runDailySync(
@@ -2495,6 +2518,23 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
       }
       await enqueueOwnerNotifications(db, c.env);
       scheduleOwnerNotificationDrain(c, db, c.env, overrides.fetchImpl ?? fetch);
+      // Record before responding: any page with errors (errors > 0) is a
+      // failure and always records; a clean page records only when the
+      // truth table says so (first heartbeat, recovery, or 6 h heartbeat).
+      // detail is a fixed code — the raw per-file messages never reach
+      // the monitoring board.
+      const action = boardPollRecordAction(last, { failed: result.errors.length }, Date.now());
+      if (action !== 'skip') {
+        const detail = result.errors.length === 0
+          ? `offset=${body.offset ?? 0}`
+          : `offset=${body.offset ?? 0} errors=${result.errors.length}`;
+        await recordCronRun(db, {
+          job: 'd1-sync',
+          status: action === 'record-failed' ? 'failed' : 'ok',
+          detail,
+          startedAt,
+        }).catch(() => {});
+      }
       return c.json({
         ok: result.errors.length === 0,
         date: result.date,
@@ -2511,7 +2551,23 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
         failedPaths: result.errors.map((error) => error.path),
       });
     } catch (err) {
+      // The run threw: always leave a trace — no 6 h de-dup, a dead sync
+      // must never read as "did not run". Only the fixed Error name goes
+      // to the board; the raw message stays in the console (and in the
+      // response body, which the caller already sees).
       console.error('internal sync failed:', err);
+      try {
+        const code = err instanceof Error && err.name ? err.name : 'Unknown';
+        await recordCronRun(dbOf(c, overrides), {
+          job: 'd1-sync',
+          status: 'failed',
+          detail: `error=${code}`,
+          startedAt,
+        });
+      } catch {
+        // The monitoring write itself failed (e.g. quota): never rethrow —
+        // a lost monitor row must not change the endpoint's response.
+      }
       return c.json(
         { error: 'sync_failed', message: err instanceof Error ? err.message : String(err) },
         500,

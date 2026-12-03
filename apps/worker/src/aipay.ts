@@ -390,6 +390,16 @@ async function recordCanonicalOrder(db: Db, local: Record<string, unknown>, orde
 async function persistBillingTransition(db: Db, local: Record<string, unknown>, after: string, eventType: string,
   eventKey: string, hash: string, source: 'webhook' | 'reconcile', now: number,
   paidAt: string | null, tx: string | null): Promise<RecordResult> {
+  // 人工处置过的订单不再自动回到 review：后台 billing.review.resolve 的决定为准。
+  // 已知权衡（notebook afr-review-disposition §1）：处置之后 AIPAY 侧的真回退/真
+  // 退款不会再自动浮出，需要人工发现。
+  if (after === 'review') {
+    const decided = await db.prepare(
+      `SELECT 1 AS seen FROM admin_audit
+        WHERE action = 'billing.review.resolve' AND target = ? LIMIT 1`,
+    ).get<{ seen: number }>('billing:' + String(local.merchant_order_id));
+    if (decided) return 'ignored';
+  }
   const before = String(local.status);
   const id = String(local.merchant_order_id);
   const reference = String(local.aipay_reference);

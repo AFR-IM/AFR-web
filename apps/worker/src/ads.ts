@@ -61,6 +61,8 @@ export interface AdOrder {
   /** Counters from the ads row (COALESCE to 0): the advertiser's own stats. */
   impressions: number;
   clicks: number;
+  /** Operator review note (ad_checkouts.review_note); visible to the advertiser when rejected. */
+  reviewNote: string | null;
 }
 
 export interface AdOffer {
@@ -182,6 +184,7 @@ function projectOrder(row: CheckoutRow, stamp: string): AdOrder {
     expiresAt: row.checkout_expires_at, amount: row.amount, asset: row.asset, chainKey: row.chain_key,
     termDays: row.term_days, paid: !!row.paid, status, startsAt: row.starts_at, endsAt: row.ends_at,
     impressions: Number(row.impressions ?? 0), clicks: Number(row.clicks ?? 0),
+    reviewNote: row.review_note ?? null,
   };
 }
 

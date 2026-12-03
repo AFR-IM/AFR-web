@@ -468,6 +468,16 @@ export async function readTorchDetail(db: Db, { domain, salesOpen }: {
  * after 30 minutes, and `torch_totals` is rebuilt from the paid rows. Run
  * after every webhook application, every ten-minute poll and the daily
  * reconcile — whichever channel confirmed first, the result is the same.
+ *
+ * A row parked in `review` follows a *manual* disposition too (the console's
+ * billing.review.resolve): review → paid when the operator confirmed the
+ * billing order, review → cancelled when they cancelled it. Those two
+ * statements deliberately never write `source`: torch_purchases.source is
+ * CHECKed against ('webhook','scan','reconcile') and a human disposition has
+ * no legal source value — the original value is kept as is. The promotion
+ * rows (`detail_promos`) need no such clause: promo has no review status, it
+ * sits in `pending` while billing is in review, and the pending → paid /
+ * pending → cancelled statements below already cover the flip either way.
  */
 export async function syncBoardLedgers(db: Db, source: 'webhook' | 'scan' | 'reconcile', now = new Date()): Promise<void> {
   const stamp = now.toISOString();
@@ -492,6 +502,27 @@ export async function syncBoardLedgers(db: Db, source: 'webhook' | 'scan' | 'rec
             WHERE status = 'pending'
               AND merchant_order_id IN (SELECT merchant_order_id FROM billing_orders
                                          WHERE purpose = 'torch' AND status = 'review')`,
+      params: [stamp],
+    },
+    {
+      // Manual disposition of a review order: billing confirmed → paid.
+      sql: `UPDATE torch_purchases SET status = 'paid',
+              tx_hash = COALESCE((SELECT b.tx_hash FROM billing_orders b
+                                   WHERE b.merchant_order_id = torch_purchases.merchant_order_id), tx_hash),
+              paid_at = COALESCE((SELECT b.aipay_confirmed_at FROM billing_orders b
+                                   WHERE b.merchant_order_id = torch_purchases.merchant_order_id), paid_at),
+              updated_at = ?
+            WHERE status = 'review'
+              AND merchant_order_id IN (SELECT merchant_order_id FROM billing_orders
+                                         WHERE purpose = 'torch' AND status = 'confirmed')`,
+      params: [stamp],
+    },
+    {
+      // Manual disposition of a review order: billing expired/cancelled → cancelled.
+      sql: `UPDATE torch_purchases SET status = 'cancelled', updated_at = ?
+            WHERE status = 'review'
+              AND merchant_order_id IN (SELECT merchant_order_id FROM billing_orders
+                                         WHERE purpose = 'torch' AND status IN ('expired', 'cancelled'))`,
       params: [stamp],
     },
     {

@@ -32,15 +32,16 @@ import {
   adminTable,
 } from './admin-ui.ts';
 import { apiKeyUsageBucket, hashApiKey, readApiKeyMonthUsage, API_KEY_MONTHLY_QUOTA_LIMITS, effectiveApiKeyTier, type ApiKeyTier } from './api-key.ts';
-import { newApiKeyPlaintext, resolveSiteKey } from './commercial.ts';
+import { newApiKeyPlaintext, resolveSiteKey, grantProForConfirmedOrders } from './commercial.ts';
 import { listProEntitlements, computeProEntitlement, type ProTermSummary } from './entitlements.ts';
 import {
   computeApiEntitlement,
+  grantApiForConfirmedOrders,
   listApiEntitlements,
   type ApiTermSummary,
 } from './api-entitlements.ts';
 import { readSettings, type Beneficiary } from './admin-settings.ts';
-import { readTorchPool, type TorchPool } from './torch.ts';
+import { readTorchPool, syncBoardLedgers, type TorchPool } from './torch.ts';
 import {
   adminPager,
   ADMIN_EXPORT_CAP,
@@ -388,6 +389,86 @@ export async function revokeProForDomain(db: Db, input: {
     throw error;
   }
   if ((await landedCount(db, requestId, 'pro.revoke')) !== 1) return { result: 'conflict' };
+  return { result: 'applied' };
+}
+
+/** The hexadecimal SHA-256 of the disposition's content (same shape as the
+ * ledger event digests in commercial.ts, which keeps its own copy private). */
+async function dispositionSha256(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Dispose of one billing order parked in `review` (money semantics).
+ *
+ * `confirm` means AIPAY really collected: the order becomes `confirmed` and
+ * the entitlements are granted straight after. `cancel` means it did not: the
+ * order becomes `cancelled` and grants nothing. The write itself lives in the
+ * `admin_billing_review_resolve` view (migrations/admin-billing-resolve.sql):
+ * the audit row and the status flip are one statement, fail-closed on a
+ * missing / non-review order or an illegal decision.
+ *
+ * Four red lines, same as every other write of the console: request id
+ * normalised, reserved in the same atomic batch, read back through
+ * `landedCount` (a view write always reports 0 changes), replay detected
+ * rather than re-applied.
+ *
+ * After a `applied` disposition the follow-up sweeps run best-effort — the
+ * disposition itself is already committed, so a sweep failure must never
+ * turn into a 500 (the daily reconcile and the ten-minute board poll are the
+ * backstops).
+ */
+export async function resolveReviewOrder(db: Db, input: {
+  requestId: string;
+  subject: string;
+  orderId: string;
+  decision: 'confirm' | 'cancel';
+}): Promise<{ result: 'applied' | 'replayed' | 'conflict' }> {
+  const requestId = normalizeRequestId(input.requestId);
+  const subject = normalizeSubject(input.subject);
+  const decision = input.decision;
+  const orderId = String(input.orderId ?? '').trim();
+  if (!requestId || !subject) return { result: 'conflict' };
+  if (decision !== 'confirm' && decision !== 'cancel') return { result: 'conflict' };
+  if (!orderId || orderId.length > 256) return { result: 'conflict' };
+  if (await requestReserved(db, requestId)) return { result: 'replayed' };
+
+  const payloadSha256 = await dispositionSha256(`${requestId}:${orderId}:${decision}`);
+  const writes: { sql: string; params: SqlParam[] }[] = [
+    reserveRequestStatement({ requestId, action: 'billing.review.resolve', subject }),
+    {
+      sql: `INSERT INTO admin_billing_review_resolve
+              (request_id, subject, order_id, decision, payload_sha256)
+            VALUES (?, ?, ?, ?, ?)`,
+      params: [requestId, subject, orderId, decision, payloadSha256],
+    },
+  ];
+  try {
+    await db.batch(writes);
+  } catch (error) {
+    if (isReplayViolation(error) && (await requestReserved(db, requestId))) {
+      return { result: 'replayed' };
+    }
+    throw error;
+  }
+  if ((await landedCount(db, requestId, 'billing.review.resolve')) !== 1) return { result: 'conflict' };
+
+  // The disposition is committed from here on: every sweep below is
+  // best-effort (idempotent anyway) and must not fail the request.
+  try {
+    if (decision === 'confirm') {
+      await grantProForConfirmedOrders(db);
+      await grantApiForConfirmedOrders(db);
+    }
+    // Source has to be a value torch_purchases.source accepts: the follow-up
+    // statements write no source column, so 'reconcile' is only the label of
+    // this sweep, never a value stored on a purchase row.
+    await syncBoardLedgers(db, 'reconcile');
+  } catch (error) {
+    console.error(`billing.review.resolve follow-up failed (${orderId}):`,
+      error instanceof Error ? error.message : String(error));
+  }
   return { result: 'applied' };
 }
 
@@ -852,10 +933,12 @@ function ordersSection(board: CommercialBoard): HtmlEscapedString {
 }
 
 /** The AIPAY reconciliation checkpoint, the stuck `review` orders and the
- * recent billing events — all read-only. */
+ * recent billing events. The tables are pure reads; the review rows carry the
+ * disposition form, which walks the full red-line path (request id, audit,
+ * replay detection). */
 function reconcileSection(board: CommercialBoard): HtmlEscapedString {
   const reviewWarning = board.reviewOrders.length
-    ? adminAlert('warn', `有 ${board.reviewOrders.length} 笔订单停在 review（AIPAY 标记需人工复核）：这些单子不会发放权益，也不会计入权益表。请到 AIPAY 商户后台核实后再决定退款或重试。`)
+    ? adminAlert('warn', `有 ${board.reviewOrders.length} 笔订单停在 review（AIPAY 标记需人工复核）：这些单子不会发放权益，也不会计入权益表。请到 AIPAY 商户后台核实后再决定退款或重试。可用下方处置表单确认入账或取消（操作前请先在 AIPAY 商户后台核对）。`)
     : adminAlert('ok', '没有停在 review 的订单。');
   const reviewRows = board.reviewOrders.map(order => h`<tr>
       <th scope="row">${order.merchant_order_id}</th>
@@ -864,9 +947,10 @@ function reconcileSection(board: CommercialBoard): HtmlEscapedString {
       <td>${order.amount} ${order.asset}</td>
       <td>${order.aipay_reference ?? ''}</td>
       <td>${order.created_at}</td>
+      <td>${reviewDispositionForm(order)}</td>
     </tr>`);
   const reviewTable = adminTable(
-    ['订单号', '商品', '域名', '金额', 'AIPAY 参考', '创建时间'],
+    ['订单号', '商品', '域名', '金额', 'AIPAY 参考', '创建时间', '处置'],
     reviewRows,
     'status = review 的订单（最多 50 条）。',
   );
@@ -899,7 +983,19 @@ function reconcileSection(board: CommercialBoard): HtmlEscapedString {
   return h`${reviewWarning}${reviewTable}
     ${checkpoint}${cursorCode}
     ${eventTable}
-    <p class="muted">本小节纯读：不写审计、不占请求号。对账游标由每日 reconcile 推进；游标长时间不变说明没有新的 AIPAY 订单需要同步。</p>`;
+    <p class="muted">上方订单表与事件表是纯读；「处置」列的表单走完整红线（请求号、审计、防重放）。对账游标由每日 reconcile 推进；游标长时间不变说明没有新的 AIPAY 订单需要同步。</p>`;
+}
+
+/** The disposition form of one review order: confirm the money or void it.
+ * A money state flip — always `danger`, always with the check-first warning. */
+function reviewDispositionForm(order: LedgerOrderRow): HtmlEscapedString {
+  return adminForm('/admin/commercial/order/resolve', crypto.randomUUID(),
+    h`<input type="hidden" name="order_id" value="${order.merchant_order_id}">
+      ${adminField('处置', h`<select name="decision">
+        <option value="confirm">确认入账</option><option value="cancel">取消作废</option></select>`)}`,
+    '执行处置',
+    '确认入账 = AIPAY 已收款，补发对应权益；取消 = AIPAY 未收款，订单作废。操作前请先在 AIPAY 后台核对本单。',
+    'danger');
 }
 
 /** The machine keys and the form that revokes one. */

@@ -282,6 +282,15 @@ it('projects impressions and clicks on a read order and lists one domain newest 
   assert.ok(single.ok, JSON.stringify(single));
   assert.equal(single.order.impressions, 7);
   assert.equal(single.order.clicks, 2);
+  // reviewNote is always projected: an explicit null without a note, the
+  // operator's own text once moderation wrote one (shown to the advertiser).
+  assert.ok('reviewNote' in single.order);
+  assert.equal(single.order.reviewNote, null);
+  raw.prepare('UPDATE ad_checkouts SET review_note = ? WHERE merchant_order_id = ?')
+    .run('Headline needs a source link', first.orderId);
+  const noted = await readAdOrder(db, first.orderId, token, now);
+  assert.ok(noted.ok, JSON.stringify(noted));
+  assert.equal(noted.order.reviewNote, 'Headline needs a source link');
 
   // A second order on another slot, created one minute later: it has to be
   // listed first, and a NULL counter must read back as 0, never as null.
@@ -300,6 +309,8 @@ it('projects impressions and clicks on a read order and lists one domain newest 
   assert.ok(list.ok, JSON.stringify(list));
   assert.deepEqual(list.orders.map(order => order.orderId), [second.order.orderId, first.orderId]);
   assert.deepEqual(list.orders.map(order => [order.impressions, order.clicks]), [[0, 0], [7, 2]]);
+  // Same projection on the list: the noted order carries the text, the other one null.
+  assert.deepEqual(list.orders.map(order => order.reviewNote), [null, 'Headline needs a source link']);
   for (const order of list.orders) {
     assert.equal(order.domain, 'example.com');
     assert.equal(typeof order.amount, 'string');

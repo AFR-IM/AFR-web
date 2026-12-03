@@ -84,6 +84,7 @@ import {
   readCommercialBoard,
   readOrdersExport,
   renderCommercialBoard,
+  resolveReviewOrder,
   revokeApiKeyForDomain,
   revokeApiPlanForDomain,
   revokeProForDomain,
@@ -156,6 +157,8 @@ const NOTICES: Record<string, string> = {
   ad_report_closed: '广告举报已处理。',
   promo_moderated: '推广状态已更新。',
   donation_recorded: '捐赠已登记（台账只追加，不可修改）。',
+  billing_review_confirmed: '订单已确认入账：状态转为 confirmed，对应权益已补发，台账已同步。',
+  billing_review_cancelled: '订单已取消作废：状态转为 cancelled，不发放权益；若 AIPAY 实际已收款请人工跟进退款。',
   scoring_published: '评分版本说明已发布。',
   settings_updated: '设置已保存。',
   sales_switches_saved: '售卖开关已保存（D1 设置优先，下单闸门立即生效）。',
@@ -988,6 +991,24 @@ export async function handleAdmin(
       });
       if (result.result === 'conflict') return errorPage('举报结案未执行', result.error, '/admin/commercial');
       return back('/admin/commercial', result.result === 'replayed' ? 'replayed' : 'ad_report_closed');
+    }
+
+    if (url.pathname === '/admin/commercial/order/resolve') {
+      const decision = (form.get('decision') ?? '').trim();
+      if (decision !== 'confirm' && decision !== 'cancel') {
+        return errorPage('处置未执行', '没有选择处置决定。', '/admin/commercial');
+      }
+      const result = await resolveReviewOrder(db, {
+        requestId,
+        subject: actor.subject,
+        orderId: (form.get('order_id') ?? '').trim(),
+        decision,
+      });
+      if (result.result === 'conflict') {
+        return errorPage('处置未执行', '订单不存在，或它当前不是待复核（review）状态。', '/admin/commercial');
+      }
+      return back('/admin/commercial', result.result === 'replayed' ? 'replayed'
+        : decision === 'confirm' ? 'billing_review_confirmed' : 'billing_review_cancelled');
     }
 
     if (url.pathname === '/admin/commercial/promo/decide') {

@@ -33,7 +33,7 @@ const makeOrder = (patch = {}) => ({ order: {
   orderId: ORDER_ID, adId: 1, domain: DOMAIN, reference: 'test-reference', checkoutUrl: CHECKOUT_URL,
   amount: '49', asset: 'USDC', chainKey: 'base', termDays: 30,
   expiresAt: '2026-11-26T11:15:00.000Z', status: 'pending', paid: false,
-  startsAt: null, endsAt: null, ...patch,
+  startsAt: null, endsAt: null, reviewNote: null, ...patch,
 } });
 
 function element(attrs = '') {
@@ -543,18 +543,48 @@ test('worker error codes and the new guidance all ship bilingual copy', () => {
   assert.match(source, /我的广告订单/);
 });
 
-test('a rejected order points at the report entry while reviewNote is not projected yet', async () => {
-  const serve = (status) => ({ path }) =>
+test('a rejected order shows the operator review note as plain text on the order card', async () => {
+  const NOTE = 'Headline needs a source link';
+  const serve = (patch) => ({ path }) =>
     path === '/offers' ? response({ salesOpen: false, items: [] }) :
-    path.startsWith('/orders?') ? response({ orders: [] }) : response(makeOrder({ status, paid: true }));
-  const rejected = setup({ storage: { ...OWNER, [ORDER_KEY]: ORDER_ID }, serve: serve('rejected') });
+    path.startsWith('/orders?') ? response({ orders: [] }) : response(makeOrder({ status: 'rejected', paid: true, ...patch }));
+  const rejected = setup({ storage: { ...OWNER, [ORDER_KEY]: ORDER_ID }, serve: serve({ reviewNote: NOTE }) });
   await flush();
   assert.equal(rejected.at('appeal').hidden, false);
   assert.match(rejected.at('appeal').textContent, /report entry on this page/);
-  // The worker projection carries no reviewNote field yet — nothing else renders.
-  assert.ok(!('reviewNote' in makeOrder({ status: 'rejected' }).order));
-  assert.ok(!('review_note' in makeOrder({ status: 'rejected' }).order));
-  const active = setup({ storage: { ...OWNER, [ORDER_KEY]: ORDER_ID }, serve: serve('active') });
+  // Rejected with a note: the label and the note both show, as text.
+  assert.equal(rejected.at('review-label').hidden, false);
+  assert.equal(rejected.at('review-label').textContent, 'Review note');
+  assert.equal(rejected.at('review-note').hidden, false);
+  assert.equal(rejected.at('review-note').textContent, NOTE);
+
+  // Rejected without a note: the row stays out of the card.
+  const silent = setup({ storage: { ...OWNER, [ORDER_KEY]: ORDER_ID }, serve: serve({ reviewNote: null }) });
+  await flush();
+  assert.equal(silent.at('review-label').hidden, true);
+  assert.equal(silent.at('review-note').hidden, true);
+  assert.equal(silent.at('review-note').textContent, '');
+
+  // Approved orders never surface a note, even when one exists in storage.
+  const active = setup({ storage: { ...OWNER, [ORDER_KEY]: ORDER_ID }, serve: serve({ status: 'active', reviewNote: NOTE }) });
   await flush();
   assert.equal(active.at('appeal').hidden, true);
+  assert.equal(active.at('review-label').hidden, true);
+  assert.equal(active.at('review-note').hidden, true);
+  assert.equal(active.at('review-note').textContent, '');
+
+  // The note is operator-authored: it must reach the advertiser as plain text
+  // (textContent), never as markup.
+  const XSS = '<img src=x onerror=alert(1)>';
+  const hostile = setup({ storage: { ...OWNER, [ORDER_KEY]: ORDER_ID }, serve: serve({ reviewNote: XSS }) });
+  await flush();
+  assert.equal(hostile.at('review-note').hidden, false);
+  assert.equal(hostile.at('review-note').textContent, XSS);
+  assert.ok(!('innerHTML' in hostile.at('review-note')), 'the note must never be assigned through innerHTML');
+  assert.equal(hostile.at('review-note').children.length, 0);
+
+  const zh = setup({ storage: { ...OWNER, [ORDER_KEY]: ORDER_ID }, lang: 'zh-CN', serve: serve({ reviewNote: NOTE }) });
+  await flush();
+  assert.equal(zh.at('review-label').textContent, '审核意见');
+  assert.equal(zh.at('review-note').textContent, NOTE);
 });

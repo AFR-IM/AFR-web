@@ -45,6 +45,12 @@ const TOKEN = 'verified-test-owner';
 
 const adsMigration = readFileSync(new URL('../migrations/ads.sql', import.meta.url), 'utf8');
 const priceMigration = readFileSync(new URL('../migrations/ad-prices.sql', import.meta.url), 'utf8');
+// The chain's last word on `ad_checkout_state`: manual dispositions count as
+// a billing source, so the rebuilt view ships 'local' alongside webhook and
+// reconcile (migrations/admin-billing-resolve.sql).
+const resolveMigration = readFileSync(
+  new URL('../migrations/admin-billing-resolve.sql', import.meta.url), 'utf8',
+);
 
 function setSetting(raw: DatabaseSync, key: string, value: string): void {
   raw
@@ -505,18 +511,20 @@ function dropAdObjects(raw: DatabaseSync): void {
   }
 }
 
-test('schema.sql and migrations/ads.sql + ad-prices.sql build the same ad objects', () => {
+test('schema.sql and the ad migration chain build the same ad objects', () => {
   const fromSchema = new DatabaseSync(':memory:');
   const fromMigration = new DatabaseSync(':memory:');
   try {
     fromSchema.exec(SCHEMA_SQL);
     fromMigration.exec(SCHEMA_SQL);
     // The shape before the price ledger: the old ads.sql objects, no
-    // unit_amount column.
+    // unit_amount column — then the chain forward: price freeze, then the
+    // billing-disposition source list.
     dropAdObjects(fromMigration);
     fromMigration.exec('DROP TABLE ad_checkouts');
     fromMigration.exec(adsMigration);
     fromMigration.exec(priceMigration);
+    fromMigration.exec(resolveMigration);
 
     const sqlOf = (db: DatabaseSync) => db
       .prepare(`SELECT name, sql FROM sqlite_master WHERE name IN (${AD_OBJECTS.map(() => '?').join(',')}) ORDER BY name`)

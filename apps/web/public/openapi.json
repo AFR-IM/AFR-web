@@ -1417,6 +1417,37 @@
         }
       }
     },
+    "/api/v1/ads/orders": {
+      "get": {
+        "summary": "List sponsorship orders of one site (owner only)",
+        "description": "Owner-authenticated: Authorization: Bearer <manage token>, domain passed as a query parameter. Checked in the code's order: a missing token answers 401 first, then a missing or unnormalizable domain 400 invalid_domain, then 404 not_found when the token does not own the domain (indistinguishable from an unknown domain). Answers 200 with { \"orders\": [...] } — the site's orders newest first, up to 50, empty array when there are none.",
+        "parameters": [
+          {
+            "name": "domain",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The site domain, e.g. example.com"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The site's orders, newest first (up to 50)"
+          },
+          "400": {
+            "description": "invalid_domain"
+          },
+          "401": {
+            "description": "unauthorized"
+          },
+          "404": {
+            "description": "not_found"
+          }
+        }
+      }
+    },
     "/api/v1/ads/event": {
       "post": {
         "summary": "Count an impression (once per placement per UTC day, browser-side)",

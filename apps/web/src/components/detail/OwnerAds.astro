@@ -26,6 +26,7 @@ const copy = {
   created: t('Order created ({id}). ① Click the button below to pay with USDC; ② After payment it goes to manual review and goes live on schedule once approved. Save this order number to check it later.', '订单已创建（{id}）。① 点下方按钮用 USDC 完成付款；② 付款后进入人工审核，通过即按排期上线；请保存此单号以便查询'),
   salesClosed: t('Ad sales are not open yet. Existing order numbers can still be checked here.', '广告销售暂未开放，已有单号仍可在此查询。'),
   appeal: t('To appeal a rejection, contact us through the report entry on this page.', '审核未通过如需申诉，请通过本页的举报入口联系我们。'),
+  reviewNote: t('Review note', '审核意见'),
   priceHint: t('Fixed 30-day price for this placement; extra months are priced as ×N. Delivery counts actual exposure and never changes organic rankings.', '此为该版位 30 天固定价，购买月数按 ×N 计价；展示期间按实际曝光计次，不影响自然排名'),
   statsLine: t('Exposure {impressions} · Clicks {clicks} · CTR {ctr}', '曝光 {impressions} 次 · 点击 {clicks} 次 · 点击率 {ctr}'),
   statsNote: t('Cumulative since the ad went live, recorded by the system per UTC day; CTR = clicks ÷ exposure.', '自广告上线起累计，由系统按 UTC 日记录；点击率 = 点击 ÷ 曝光'),
@@ -147,6 +148,7 @@ const copy = {
       <dt>{t('Payment', '付款')}</dt><dd data-oa-paid></dd>
       <dt>{t('Placement starts', '排期开始')}</dt><dd data-oa-starts></dd>
       <dt>{t('Placement ends', '排期到期')}</dt><dd data-oa-ends></dd>
+      <dt data-oa-review-label hidden></dt><dd data-oa-review-note hidden></dd>
     </dl>
     <p class="oa-stats" data-oa-stats hidden>
       <span data-oa-stats-line></span>
@@ -231,6 +233,8 @@ const copy = {
     orderId: string; status: string; paid: boolean; checkoutUrl?: string; expiresAt: string | null;
     startsAt: string | null; endsAt: string | null; amount: string; asset: string; chainKey: string; termDays: number;
     impressions?: number; clicks?: number;
+    /** Operator review note; only shown on a rejected order. */
+    reviewNote?: string | null;
   };
 
   // Relative path: the page is always served from the afr.im origin.
@@ -456,6 +460,14 @@ const copy = {
       get('stats-note').textContent = stats ? copy.statsNote : '';
       get('appeal').hidden = current?.status !== 'rejected';
       get('appeal').textContent = current?.status === 'rejected' ? copy.appeal : '';
+      // Operator review note: rejected orders only, and always as text — the
+      // note is operator-authored copy shown to the advertiser.
+      const reviewNote = current?.status === 'rejected' && typeof current.reviewNote === 'string' &&
+        current.reviewNote.trim() !== '' ? current.reviewNote : null;
+      get('review-label').hidden = !reviewNote;
+      get('review-label').textContent = reviewNote ? copy.reviewNote : '';
+      get('review-note').hidden = !reviewNote;
+      get('review-note').textContent = reviewNote ?? '';
       const link = salesOpen && !submitting ? checkoutFor(current) : '';
       get('pay').hidden = !link;
       get('pay-missing').hidden = !salesOpen || current?.status !== 'pending' || current.paid || !!link;

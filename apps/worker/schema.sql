@@ -1042,13 +1042,13 @@ CREATE VIEW IF NOT EXISTS ad_checkout_state AS
                    AND EXISTS (
                      SELECT 1 FROM billing_events e
                      WHERE e.merchant_order_id = b.merchant_order_id
-                       AND e.source IN ('webhook', 'reconcile')
+                       AND e.source IN ('webhook', 'reconcile', 'local')
                        AND e.event_type = 'order.confirmed' AND e.after_status = 'confirmed'
                    ) THEN 1 ELSE 0 END AS paid,
          CASE WHEN b.status IN ('cancelled', 'expired') AND EXISTS (
                      SELECT 1 FROM billing_events e
                      WHERE e.merchant_order_id = b.merchant_order_id
-                       AND e.source IN ('webhook', 'reconcile')
+                       AND e.source IN ('webhook', 'reconcile', 'local')
                        AND e.event_type = 'order.' || b.status AND e.after_status = b.status
                    ) THEN 1 ELSE 0 END AS checkout_closed,
          CASE WHEN EXISTS (
@@ -2118,4 +2118,63 @@ INSTEAD OF INSERT ON admin_owner_change_cancel BEGIN
          verify_token_hash = NULL,
          verify_expires_at = NULL
    WHERE domain = NEW.domain AND pending_email_cipher IS NOT NULL;
+END;
+
+-- ---------------------------------------------------------------------------
+-- Billing review disposition (SSOT Batch 3, notebook afr-review-disposition
+-- §1) — inlined from migrations/admin-billing-resolve.sql.
+--
+-- A review order is a manual terminal state: the AIPAY automatic chain never
+-- heals it, and the console used to show it read-only. This write-only view
+-- gives the operations board the audited disposition path: `confirm` (AIPAY
+-- really collected; the caller grants the entitlements) or `cancel` (it did
+-- not; the order dies). Same shape as `admin_ticket_close`: the INSTEAD OF
+-- INSERT trigger writes the `admin_audit` row first, RAISE(IGNORE)s when the
+-- guard matched nothing (unknown order, not in review, illegal decision), and
+-- only then performs the business write; the caller puts the `admin_requests`
+-- claim into the same db.batch, so a disposition, its receipt and its replay
+-- key land together or not at all.
+--
+-- The disposition also enters `billing_events` (source 'local'): the
+-- advertising views derive `paid` / `checkout_closed` from that stream, so
+-- without the event a manually confirmed ad order would stay stuck. The
+-- matching source-list widening lives in `ad_checkout_state` above. The
+-- content fingerprint (`payload_sha256`) is computed by the TypeScript layer
+-- and passed in — SQLite has no sha256() function.
+-- ---------------------------------------------------------------------------
+
+CREATE VIEW IF NOT EXISTS admin_billing_review_resolve
+  (request_id, subject, order_id, decision, payload_sha256) AS
+  SELECT request_id, subject, '' AS order_id, '' AS decision, '' AS payload_sha256
+  FROM admin_audit WHERE 0;
+
+CREATE TRIGGER IF NOT EXISTS admin_billing_review_resolve_insert
+INSTEAD OF INSERT ON admin_billing_review_resolve BEGIN
+  -- Audit first: the order must exist AND still be in 'review' AND the decision
+  -- must be one of the two legal values, otherwise this inserts 0 rows.
+  INSERT INTO admin_audit (request_id, action, subject, target, before_json, after_json, created_at)
+  SELECT NEW.request_id, 'billing.review.resolve', NEW.subject, 'billing:' || NEW.order_id,
+         json_object('status', o.status),
+         json_object('status', CASE NEW.decision WHEN 'confirm' THEN 'confirmed' ELSE 'cancelled' END),
+         strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  FROM billing_orders o
+  WHERE o.merchant_order_id = NEW.order_id AND o.status = 'review'
+    AND NEW.decision IN ('confirm', 'cancel');
+  SELECT RAISE(IGNORE) WHERE changes() = 0;
+
+  UPDATE billing_orders
+     SET status = CASE NEW.decision WHEN 'confirm' THEN 'confirmed' ELSE 'cancelled' END,
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+   WHERE merchant_order_id = NEW.order_id AND status = 'review';
+
+  -- A manual disposition also enters the state-machine event stream: the
+  -- advertising views derive `paid` / `checkout_closed` from billing_events,
+  -- so without this row a confirmed ad order would stay stuck in review there.
+  INSERT INTO billing_events (merchant_order_id, event_key, source, event_type,
+                              payload_sha256, before_status, after_status, created_at)
+  VALUES (NEW.order_id, 'admin:resolve:' || NEW.request_id, 'local',
+          CASE NEW.decision WHEN 'confirm' THEN 'order.confirmed' ELSE 'order.cancelled' END,
+          NEW.payload_sha256, 'review',
+          CASE NEW.decision WHEN 'confirm' THEN 'confirmed' ELSE 'cancelled' END,
+          strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
 END;

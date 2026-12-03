@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { createApp } from '../src/index.ts';
+import { createApp, type WorkerEnv } from '../src/index.ts';
 import {
   moderateClaims,
   readContentBoard,
@@ -1069,4 +1069,195 @@ test('the lifecycle panel renders forms only for writers', async t => {
     writable.includes('一次撤销该域该类全部未使用记录'),
     'the table caption repeats the scope',
   );
+});
+
+// ---------------------------------------------------------------------------
+// 4. The lifecycle console write over HTTP — the whole chain
+//    (anonymous 401 → reader 403 → cross-origin 403 → bad form 400 →
+//     conflict 400 → 303 + notice page → replay 303), each with its audit
+//    receipts checked. Module 3 already covers the typed functions; this is
+//    only the route.
+// ---------------------------------------------------------------------------
+
+/** Cloudflare Access mode (no ADMIN_LOGIN_*): the reader may read the page,
+ * but `actor.canWrite` is false and every POST dies at the write gate. */
+const ACCESS = {
+  issuer: 'https://afr.cloudflareaccess.com',
+  aud: 'admin-application-audience',
+  reader: 'access-reader-subject',
+  operator: 'access-operator-subject',
+};
+const ASSERTION_HEADER = 'Cf-Access-Jwt-Assertion';
+const RSA = 'RSASSA-PKCS1-v1_5';
+const encoder = new TextEncoder();
+
+async function accessKey(kid: string) {
+  const { publicKey, privateKey } = await crypto.subtle.generateKey(
+    { name: RSA, modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+    true,
+    ['sign', 'verify'],
+  );
+  const jwk = { ...await crypto.subtle.exportKey('jwk', publicKey), kid, use: 'sig' };
+  return { kid, jwk, privateKey };
+}
+
+function jsonPart(value: unknown): string {
+  return Buffer.from(JSON.stringify(value)).toString('base64url');
+}
+
+async function accessToken(
+  claims: Record<string, unknown>,
+  signingKey: { kid: string; privateKey: CryptoKey },
+): Promise<string> {
+  const payload = `${jsonPart({ alg: 'RS256', kid: signingKey.kid })}.${jsonPart({
+    iss: ACCESS.issuer,
+    aud: [ACCESS.aud],
+    exp: Math.floor(Date.now() / 1000) + 3600,
+    type: 'app',
+    email: 'admin@example.com',
+    ...claims,
+  })}`;
+  const signature = await crypto.subtle.sign(RSA, signingKey.privateKey, encoder.encode(payload));
+  return `${payload}.${Buffer.from(signature).toString('base64url')}`;
+}
+
+test('the lifecycle POST refuses anonymous, cross-origin and empty-form requests', async t => {
+  const { db, raw } = openSeededDb();
+  t.after(() => raw.close());
+  raw.exec(lifecycleMigration);
+  const app = createApp({ db });
+  const auditTotal = () => countRows(raw, 'SELECT COUNT(*) n FROM admin_audit');
+  const post = (body: Record<string, string>, options: { cookie?: string; origin?: string } = {}) =>
+    app.request(base + '/admin/content/owners/lifecycle', {
+      method: 'POST',
+      headers: {
+        Origin: options.origin ?? base,
+        ...(options.cookie ? { Cookie: options.cookie } : {}),
+      },
+      body: form(body),
+    }, env);
+
+  // 1. Anonymous: 401 before any parsing, no receipt at all.
+  const anonymous = await post({ request_id: crypto.randomUUID(), domain: 'example.com', kind: 'verify' });
+  assert.equal(anonymous.status, 401);
+  assert.deepEqual(await anonymous.json(), { error: 'unauthorized' });
+  assert.equal(auditTotal(), 0);
+
+  const cookie = await login(app);
+
+  // 2. A foreign Origin with a valid cookie: the write gate, JSON 403.
+  const cross = await post(
+    { request_id: crypto.randomUUID(), domain: 'example.com', kind: 'verify' },
+    { cookie, origin: 'https://evil.example' },
+  );
+  assert.equal(cross.status, 403);
+  assert.deepEqual(await cross.json(), { error: 'forbidden' });
+  assert.equal(auditTotal(), 0);
+
+  // 3. Same-origin but no request id: the form is rejected as not ours.
+  const unnumbered = await post({ domain: 'example.com', kind: 'verify' }, { cookie });
+  assert.equal(unnumbered.status, 400);
+  assert.equal(auditTotal(), 0);
+
+  // 4. A well-formed form for a domain with nothing to revoke: conflict,
+  //    error page 400, no audit row (the request id is claimed as a receipt).
+  const conflictId = crypto.randomUUID();
+  const conflict = await post({ request_id: conflictId, domain: 'ghost.test', kind: 'verify' }, { cookie });
+  assert.equal(conflict.status, 400);
+  assert.equal(auditTotal(), 0);
+
+  // An illegal kind conflicts the same way.
+  const badKind = await post(
+    { request_id: crypto.randomUUID(), domain: 'example.com', kind: 'bogus' },
+    { cookie },
+  );
+  assert.equal(badKind.status, 400);
+  assert.equal(auditTotal(), 0);
+
+  // 5. The real revoke: fixture = an owner binding + one unused and one used
+  //    verify token of the same domain.
+  await addMailbox(raw, 'example.com', 'owner-token');
+  insertLifecycleRow(raw, 'verify', 'example.com', { marker: 'http-unused' });
+  insertLifecycleRow(raw, 'verify', 'example.com', { marker: 'http-used', used: true });
+
+  const requestId = crypto.randomUUID();
+  const ok = await post({ request_id: requestId, domain: 'example.com', kind: 'verify' }, { cookie });
+  assert.equal(ok.status, 303);
+  const location = String(ok.headers.get('location'));
+  assert.match(location, /notice=owner_lifecycle_revoked$/);
+
+  // The redirect target renders the notice copy for the same cookie.
+  const page = await app.request(base + location, { headers: { Cookie: cookie } }, env);
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  assert.ok(html.includes('已撤销'), 'the notice copy is rendered on the owners page');
+
+  // State: unused rows gone, the used row (evidence of a real verification)
+  // survives, exactly one audit row carrying this request id, one receipt.
+  assert.equal(countRows(raw, `SELECT COUNT(*) n FROM verify_tokens WHERE domain = 'example.com' AND used_at IS NULL`), 0);
+  assert.equal(countRows(raw, `SELECT COUNT(*) n FROM verify_tokens WHERE domain = 'example.com'`), 1);
+  assert.equal(auditTotal(), 1);
+  const audit = auditRows(raw, 'owner.token.revoke');
+  assert.equal(audit.length, 1);
+  assert.equal(audit[0]!.request_id, requestId);
+  assert.equal(audit[0]!.target, 'owner-token:example.com:verify');
+  assert.equal(requestRow(raw, requestId)?.action, 'owner.token.revoke');
+
+  // 6. Replay: the same request id redirects with the replayed notice and
+  //    leaves the single audit row untouched.
+  const replay = await post({ request_id: requestId, domain: 'example.com', kind: 'verify' }, { cookie });
+  assert.equal(replay.status, 303);
+  assert.match(String(replay.headers.get('location')), /notice=replayed$/);
+  assert.equal(auditTotal(), 1);
+  assert.equal(countRows(raw, `SELECT COUNT(*) n FROM admin_requests WHERE request_id = '${requestId}'`), 1);
+});
+
+test('an Access reader may open the lifecycle page but never POST to it', async t => {
+  // A separate app + env: no ADMIN_LOGIN_* anywhere, so handleAdmin takes the
+  // Cloudflare Access branch (reader = canRead, canWrite = false).
+  const accessEnv = {
+    ADMIN_ACCESS_ISSUER: ACCESS.issuer,
+    ADMIN_ACCESS_AUD: ACCESS.aud,
+    ADMIN_ACCESS_READERS: ACCESS.reader,
+    ADMIN_ACCESS_OPERATORS: ACCESS.operator,
+    EMAIL_ENC_KEY: env.EMAIL_ENC_KEY,
+  } as WorkerEnv;
+  const key = await accessKey('lifecycle-test-key');
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ keys: [key.jwk] }));
+
+  const { db, raw } = openSeededDb();
+  t.after(() => raw.close());
+  raw.exec(lifecycleMigration);
+  const app = createApp({ db });
+  const readerJwt = await accessToken({ sub: ACCESS.reader }, key);
+  const auditTotal = () => countRows(raw, 'SELECT COUNT(*) n FROM admin_audit');
+
+  // Reading is the reader's right: the page renders behind the JWT.
+  const view = await app.request(base + '/admin/content/owners', {
+    headers: { [ASSERTION_HEADER]: readerJwt },
+  }, accessEnv);
+  assert.equal(view.status, 200);
+  assert.ok((await view.text()).includes('站主邮箱处置'));
+
+  // Without any identity the Access branch still answers 401.
+  const anonymous = await app.request(base + '/admin/content/owners/lifecycle', {
+    method: 'POST',
+    headers: { Origin: base },
+    body: form({ request_id: crypto.randomUUID(), domain: 'example.com', kind: 'verify' }),
+  }, accessEnv);
+  assert.equal(anonymous.status, 401);
+  assert.deepEqual(await anonymous.json(), { error: 'unauthorized' });
+  assert.equal(auditTotal(), 0);
+
+  // The write gate runs before the form is parsed: same origin, well-formed
+  // body, reader identity → JSON 403, no receipt, no state change.
+  const post = await app.request(base + '/admin/content/owners/lifecycle', {
+    method: 'POST',
+    headers: { [ASSERTION_HEADER]: readerJwt, Origin: base },
+    body: form({ request_id: crypto.randomUUID(), domain: 'example.com', kind: 'verify' }),
+  }, accessEnv);
+  assert.equal(post.status, 403);
+  assert.deepEqual(await post.json(), { error: 'forbidden' });
+  assert.equal(auditTotal(), 0);
+  assert.equal(countRows(raw, 'SELECT COUNT(*) n FROM admin_requests'), 0);
 });
