@@ -40,7 +40,7 @@ const t = (key: string, en: string, zh: string): string => L.ui[key] ?? (isZh ? 
 /** The Turnstile action of the owner-mail endpoints (worker: TURNSTILE_ACTIONS.ownerEmail). */
 const ACTION = 'afr_owner_email';
 
-const title = t('ownerMailTitle', 'Owner notifications', '站主通知');
+const title = t('ownerMailTitle', 'Step 2 · Owner mailbox (notifications & claims)', '第 2 步 · 站主邮箱（用于通知与声明）');
 const desc = t(
   'ownerMailDesc',
   'Register the mailbox that should receive score-change notices for this site. The address is stored encrypted and never shown in full.',
@@ -56,7 +56,33 @@ const publishDesc = t(
   '三种方式任选其一即可——AFR 会亲自到你的域名上读取挑战码。',
 );
 const challengeLabel = t('ownerMailChallengeLabel', 'Challenge', '挑战码');
+// the mailbox challenge is a *second* code — never the domain-verify one
+const challengeNote = t(
+  'ownerMailChallengeNote',
+  'This is a different code (afr-mail) from the domain-verification code above (afr-verify) — do not mix them up.',
+  '这是另一串码（afr-mail），与上面域名验证的码（afr-verify）不同，请勿混用',
+);
 const expiresText = t('ownerMailExpires', 'The challenge is valid for 24 hours.', '挑战码 24 小时内有效。');
+// three ways to publish it — one tab each, the file method being the easiest
+const methodsLabel = t('ownerMailMethodsLabel', 'How to publish the challenge', '挑战码发布方式');
+const tabFile = t('ownerMailTabFile', 'File (recommended)', '文件（推荐）');
+const tabMeta = t('ownerMailTabMeta', 'Meta', 'Meta');
+const tabDns = t('ownerMailTabDns', 'DNS', 'DNS');
+const guideFile = t(
+  'ownerMailGuideFile',
+  'Create this file in your site’s root directory (path below) and paste only this code as its content.',
+  '在你网站的根目录新建这个文件（路径见下），内容只粘贴这串码',
+);
+const guideMeta = t(
+  'ownerMailGuideMeta',
+  'Add this <meta> tag into the <head> of your site’s homepage HTML.',
+  '把这行 <meta> 标签加到网站首页 HTML 的 <head> 里',
+);
+const guideDns = t(
+  'ownerMailGuideDns',
+  'Log in to your domain registrar → DNS records → add a TXT record, then paste this value into it.',
+  '登录域名注册商后台 → DNS 解析 → 新增 TXT 记录，记录值粘贴下面这串',
+);
 const dnsTypeLabel = t('ownerMailDnsType', 'Record type', '记录类型');
 const dnsNameLabel = t('ownerMailDnsName', 'Record name', '记录名称');
 const dnsValueLabel = t('ownerMailDnsValue', 'Record value', '记录值');
@@ -100,14 +126,20 @@ const tokenUseText = t('ownerMailTokenUse', 'Use this token', '使用该令牌')
 const tokenSavedText = t('ownerMailTokenSaved', 'Management token saved in this browser.', '管理令牌已保存在本机浏览器。');
 const tokenInvalidText = t(
   'ownerMailTokenInvalid',
-  'This management token is not valid — confirm the mailbox again.',
-  '该管理令牌无效——请重新确认邮箱。',
+  'This management token is not valid — the mailbox itself stays confirmed. Paste your saved management token below, or click “I lost my management token” to get a new recovery mail.',
+  '该管理令牌无效——邮箱本身仍然有效。请粘贴你保存的管理令牌，或点『我弄丢了管理令牌』重新收一封找回信',
 );
 const verifiedTitle = t('ownerMailVerifiedTitle', 'Notifications are on', '通知已开启');
 const maskedLabel = t('ownerMailMaskedLabel', 'Registered mailbox', '已登记邮箱');
 const notifyLabel = t('ownerMailNotifyLabel', 'Email me when the AFR score changes', 'AFR 分数变化时给我发邮件');
 const notifySavedText = t('ownerMailNotifySaved', 'Notification preference saved.', '通知偏好已保存。');
-const signOutText = t('ownerMailSignOut', 'Sign out / register again', '退出 / 重新登记');
+const signOutText = t(
+  'ownerMailSignOut',
+  'Sign out (removes the management token from this browser only)',
+  '退出（仅从本浏览器移除管理令牌）',
+);
+// a separate, plain entry for the novice path: sign out and start over
+const reRegisterText = t('ownerMailReRegister', 'Register a mailbox again', '重新登记邮箱');
 const signedOutText = t('ownerMailSignedOut', 'Signed out — the token was removed from this browser.', '已退出——令牌已从本机浏览器移除。');
 const restoreTitle = t('ownerMailRestoreTitle', 'I saved my management token', '我保存的管理令牌');
 // ── recovery of a lost management token (POST /owners/email/recover) ───────
@@ -135,10 +167,16 @@ const recoverTokenSavedText = t(
 const deleteTitle = t('ownerMailDeleteTitle', 'Unregister the mailbox', '注销本站邮箱');
 const deleteDesc = t(
   'ownerMailDeleteDesc',
-  'Removes the registered mailbox and stops the score-change mails. The score history stays — it is AFR’s own record.',
-  '删除已登记的邮箱并停止评分变化通知。评分记录会保留——那是 AFR 自己的记录。',
+  'Removes the registered mailbox and stops the score-change mails. Restoring the notifications later requires the full verification flow again. The score history is unaffected — it is AFR’s own record.',
+  '删除已登记的邮箱并停止评分变化通知。注销后需重新走完整验证流程才能恢复通知；评分记录不受影响——那是 AFR 自己的记录。',
 );
 const deleteConfirmText = t('ownerMailDeleteConfirm', 'Delete the mailbox', '确认注销邮箱');
+// the first click only arms the button; the second one (within 3s) deletes
+const deleteArmText = t(
+  'ownerMailDeleteArm',
+  'Click again to confirm the unregistration (it cannot be undone)',
+  '再点一次确认注销（不可撤销）',
+);
 const deleteBusyText = t('ownerMailDeleteBusy', 'Deleting…', '正在删除…');
 const deleteDoneText = t(
   'ownerMailDeleteDone',
@@ -161,10 +199,18 @@ const errChallengeNotFound = t('ownerMailErrChallengeNotFound', 'Unknown or alre
 const errChallengeMismatch = t('ownerMailErrChallengeMismatch', 'This challenge belongs to another address — start a new one.', '该挑战码属于另一个邮箱——请重新开始。');
 const errDomainControl = t('ownerMailErrDomainControl', 'AFR does not see the challenge on your domain yet — publish it and try again.', 'AFR 还没在你的域名上看到挑战码——发布后再试。');
 const errUnknownDomain = t('ownerMailErrUnknownDomain', 'This domain is not listed in AFR yet.', '该域名尚未被 AFR 收录。');
-const errMailboxVerified = t('ownerMailErrMailboxVerified', 'This domain already has a confirmed mailbox.', '该域名已有确认过的邮箱。');
+const errMailboxVerified = t(
+  'ownerMailErrMailboxVerified',
+  'This domain already has a confirmed mailbox. If you are the owner: expand “I saved my management token” below and paste your management token; or click “I lost my management token” to get a new recovery mail.',
+  '这个域名已经确认过邮箱。如果你是站主：请展开下方『我保存的管理令牌』粘贴你的管理令牌；或点『我弄丢了管理令牌』重新收一封找回信',
+);
 const errSameEmail = t('ownerMailErrSameEmail', 'This is already the registered mailbox.', '这已经是当前登记的邮箱。');
 const errRateLimited = t('ownerMailErrRateLimited', 'Too many attempts — try again later.', '尝试次数过多——请稍后再试。');
-const errUnauthorized = t('ownerMailErrUnauthorized', 'The management token is not valid — confirm the mailbox again.', '管理令牌无效——请重新确认邮箱。');
+const errUnauthorized = t(
+  'ownerMailErrUnauthorized',
+  'The management token is not valid — paste your saved one below, or ask for a new recovery mail.',
+  '管理令牌无效——请粘贴你保存的管理令牌，或重新申请一封找回信',
+);
 const errTurnstile = t('ownerMailErrTurnstile', 'Human verification failed — please try again.', '人机验证失败——请重试。');
 const errTurnstileRequired = t('ownerMailErrTurnstileRequired', 'Please complete the human verification, then try again.', '请先完成人机验证，然后重试。');
 const errTurnstileUnavailable = t('ownerMailErrTurnstileUnavailable', 'The human check could not be loaded — check your connection and try again.', '人机验证组件加载失败——请检查网络后重试。');
@@ -198,6 +244,7 @@ const errRecoveryToken = t(
   data-sent-body-recover={recoverSentBody}
   data-label-delete-busy={deleteBusyText}
   data-label-delete={deleteConfirmText}
+  data-label-delete-confirm={deleteArmText}
   data-label-change-submit={changeSubmitText}
   data-label-change-busy={changeBusyText}
   data-label-check={checkText}
@@ -280,76 +327,101 @@ const errRecoveryToken = t(
       <textarea class="mono" readonly rows="1" spellcheck="false" aria-label={challengeLabel} data-om-f="challenge"></textarea>
     </div>
 
-    <div class="snippet">
-      <div class="snippet-top">
-        <span class="kind mono">{dnsTypeLabel}</span>
-      </div>
-      <p class="om-plain mono" data-om-f="dns-type"></p>
-    </div>
-    <div class="snippet">
-      <div class="snippet-top">
-        <span class="kind mono">{dnsNameLabel}</span>
-        <button class="copy mono" type="button" data-om-copy data-label={copyLabel} data-done={copiedLabel}>
-          {copyLabel}
-        </button>
-      </div>
-      <textarea class="mono" readonly rows="1" spellcheck="false" aria-label={dnsNameLabel} data-om-f="dns-name"></textarea>
-    </div>
-    <div class="snippet">
-      <div class="snippet-top">
-        <span class="kind mono">{dnsValueLabel}</span>
-        <button class="copy mono" type="button" data-om-copy data-label={copyLabel} data-done={copiedLabel}>
-          {copyLabel}
-        </button>
-      </div>
-      <textarea class="mono" readonly rows="2" spellcheck="false" aria-label={dnsValueLabel} data-om-f="dns-value"></textarea>
+    <p class="om-note om-challenge-note">{challengeNote}</p>
+
+    {/* three ways to publish it — one tab each (File recommended / Meta /
+        DNS); same tab pattern as VerifyPanel, plain button + section swap */}
+    <div class="om-tabs" role="tablist" aria-label={methodsLabel}>
+      <button class="om-tab mono" type="button" role="tab" id="omtab-file" aria-controls="ompanel-file" aria-selected="true" data-omtab="file">
+        {tabFile}
+      </button>
+      <button class="om-tab mono" type="button" role="tab" id="omtab-meta" aria-controls="ompanel-meta" aria-selected="false" tabindex="-1" data-omtab="meta">
+        {tabMeta}
+      </button>
+      <button class="om-tab mono" type="button" role="tab" id="omtab-dns" aria-controls="ompanel-dns" aria-selected="false" tabindex="-1" data-omtab="dns">
+        {tabDns}
+      </button>
     </div>
 
-    <div class="snippet">
-      <div class="snippet-top">
-        <span class="kind mono">{fileUrlLabel}</span>
-        <button class="copy mono" type="button" data-om-copy data-label={copyLabel} data-done={copiedLabel}>
-          {copyLabel}
-        </button>
+    <div class="om-panel" role="tabpanel" id="ompanel-file" aria-labelledby="omtab-file" data-ompanel="file">
+      <p class="om-note">{guideFile}</p>
+      <div class="snippet">
+        <div class="snippet-top">
+          <span class="kind mono">{fileUrlLabel}</span>
+          <button class="copy mono" type="button" data-om-copy data-label={copyLabel} data-done={copiedLabel}>
+            {copyLabel}
+          </button>
+        </div>
+        <textarea class="mono" readonly rows="2" spellcheck="false" aria-label={fileUrlLabel} data-om-f="file-url"></textarea>
       </div>
-      <textarea class="mono" readonly rows="2" spellcheck="false" aria-label={fileUrlLabel} data-om-f="file-url"></textarea>
-    </div>
-    <div class="snippet">
-      <div class="snippet-top">
-        <span class="kind mono">{fileContentLabel}</span>
-        <button class="copy mono" type="button" data-om-copy data-label={copyLabel} data-done={copiedLabel}>
-          {copyLabel}
-        </button>
+      <div class="snippet">
+        <div class="snippet-top">
+          <span class="kind mono">{fileContentLabel}</span>
+          <button class="copy mono" type="button" data-om-copy data-label={copyLabel} data-done={copiedLabel}>
+            {copyLabel}
+          </button>
+        </div>
+        <textarea class="mono" readonly rows="2" spellcheck="false" aria-label={fileContentLabel} data-om-f="file-content"></textarea>
       </div>
-      <textarea class="mono" readonly rows="2" spellcheck="false" aria-label={fileContentLabel} data-om-f="file-content"></textarea>
     </div>
 
-    <div class="snippet">
-      <div class="snippet-top">
-        <span class="kind mono">{metaNameLabel}</span>
-        <button class="copy mono" type="button" data-om-copy data-label={copyLabel} data-done={copiedLabel}>
-          {copyLabel}
-        </button>
+    <div class="om-panel" role="tabpanel" id="ompanel-meta" aria-labelledby="omtab-meta" data-ompanel="meta" hidden>
+      <p class="om-note">{guideMeta}</p>
+      <div class="snippet">
+        <div class="snippet-top">
+          <span class="kind mono">{metaTagLabel}</span>
+          <button class="copy mono" type="button" data-om-copy data-label={copyLabel} data-done={copiedLabel}>
+            {copyLabel}
+          </button>
+        </div>
+        <textarea class="mono" readonly rows="2" spellcheck="false" aria-label={metaTagLabel} data-om-f="meta-tag"></textarea>
       </div>
-      <textarea class="mono" readonly rows="1" spellcheck="false" aria-label={metaNameLabel} data-om-f="meta-name"></textarea>
+      <div class="snippet">
+        <div class="snippet-top">
+          <span class="kind mono">{metaNameLabel}</span>
+          <button class="copy mono" type="button" data-om-copy data-label={copyLabel} data-done={copiedLabel}>
+            {copyLabel}
+          </button>
+        </div>
+        <textarea class="mono" readonly rows="1" spellcheck="false" aria-label={metaNameLabel} data-om-f="meta-name"></textarea>
+      </div>
+      <div class="snippet">
+        <div class="snippet-top">
+          <span class="kind mono">{metaContentLabel}</span>
+          <button class="copy mono" type="button" data-om-copy data-label={copyLabel} data-done={copiedLabel}>
+            {copyLabel}
+          </button>
+        </div>
+        <textarea class="mono" readonly rows="2" spellcheck="false" aria-label={metaContentLabel} data-om-f="meta-content"></textarea>
+      </div>
     </div>
-    <div class="snippet">
-      <div class="snippet-top">
-        <span class="kind mono">{metaContentLabel}</span>
-        <button class="copy mono" type="button" data-om-copy data-label={copyLabel} data-done={copiedLabel}>
-          {copyLabel}
-        </button>
+
+    <div class="om-panel" role="tabpanel" id="ompanel-dns" aria-labelledby="omtab-dns" data-ompanel="dns" hidden>
+      <p class="om-note">{guideDns}</p>
+      <div class="snippet">
+        <div class="snippet-top">
+          <span class="kind mono">{dnsTypeLabel}</span>
+        </div>
+        <p class="om-plain mono" data-om-f="dns-type"></p>
       </div>
-      <textarea class="mono" readonly rows="2" spellcheck="false" aria-label={metaContentLabel} data-om-f="meta-content"></textarea>
-    </div>
-    <div class="snippet">
-      <div class="snippet-top">
-        <span class="kind mono">{metaTagLabel}</span>
-        <button class="copy mono" type="button" data-om-copy data-label={copyLabel} data-done={copiedLabel}>
-          {copyLabel}
-        </button>
+      <div class="snippet">
+        <div class="snippet-top">
+          <span class="kind mono">{dnsNameLabel}</span>
+          <button class="copy mono" type="button" data-om-copy data-label={copyLabel} data-done={copiedLabel}>
+            {copyLabel}
+          </button>
+        </div>
+        <textarea class="mono" readonly rows="1" spellcheck="false" aria-label={dnsNameLabel} data-om-f="dns-name"></textarea>
       </div>
-      <textarea class="mono" readonly rows="2" spellcheck="false" aria-label={metaTagLabel} data-om-f="meta-tag"></textarea>
+      <div class="snippet">
+        <div class="snippet-top">
+          <span class="kind mono">{dnsValueLabel}</span>
+          <button class="copy mono" type="button" data-om-copy data-label={copyLabel} data-done={copiedLabel}>
+            {copyLabel}
+          </button>
+        </div>
+        <textarea class="mono" readonly rows="2" spellcheck="false" aria-label={dnsValueLabel} data-om-f="dns-value"></textarea>
+      </div>
     </div>
 
     <div class="om-actions">
@@ -403,6 +475,7 @@ const errRecoveryToken = t(
       </form>
     </details>
     <button class="btn btn-ghost om-btn" type="button" data-om-signout>{signOutText}</button>
+    <button class="btn btn-ghost om-btn" type="button" data-om-re-register>{reRegisterText}</button>
     {/* ── unregistering the mailbox (DELETE /api/v1/owners/email) ── */}
     <details class="om-delete" data-om-delete-box>
       <summary class="om-summary">{deleteTitle}</summary>
@@ -417,7 +490,7 @@ const errRecoveryToken = t(
   </div>
 
   {/* ── recovery: paste a management token saved elsewhere ─────── */}
-  <details class="om-restore">
+  <details class="om-restore" data-om-restore-box>
     <summary class="om-summary">{restoreTitle}</summary>
     <p class="om-note">{tokenHelp}</p>
     <label class="om-label" for="om-token">{tokenLabel}</label>
@@ -593,6 +666,50 @@ const errRecoveryToken = t(
     flex-wrap: wrap;
   }
 
+  /* the mailbox challenge is a second code — never the verify one */
+  .om-challenge-note {
+    margin-top: -2px;
+    color: var(--text-2);
+  }
+
+  /* publish-method tabs (File recommended / Meta / DNS) — VerifyPanel's
+     shape, scoped names (Astro styles are per component) */
+  .om-tabs {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    align-items: center;
+    border-bottom: 1px solid var(--line);
+  }
+  .om-tab {
+    padding: 6px 10px;
+    font-size: 12px;
+    color: var(--text-3);
+    border-bottom: 2px solid transparent;
+    margin-bottom: -1px;
+    transition:
+      color var(--t-micro) var(--ease),
+      border-color var(--t-micro) var(--ease);
+  }
+  .om-tab:hover {
+    color: var(--text-1);
+  }
+  .om-tab[aria-selected='true'] {
+    color: var(--text-1);
+    border-bottom-color: var(--brand);
+  }
+  .om-tab:focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: 2px;
+  }
+  .om-panel {
+    display: grid;
+    gap: 8px;
+  }
+  .om-panel[hidden] {
+    display: none;
+  }
+
   /* per-method report of the last check */
   .om-checks {
     display: grid;
@@ -701,6 +818,17 @@ const errRecoveryToken = t(
   .om-delete .om-btn {
     margin-top: 8px;
   }
+  /* armed state of the two-step unregister (first click = confirm) */
+  .om-delete .om-btn[data-armed='1'] {
+    background: color-mix(in srgb, var(--grade-f) 80%, #000);
+    border-color: color-mix(in srgb, var(--grade-f) 80%, #000);
+    color: #fff;
+  }
+  .om-delete .om-btn[data-armed='1']:hover {
+    filter: brightness(1.08);
+    border-color: color-mix(in srgb, var(--grade-f) 80%, #000);
+    color: #fff;
+  }
 
   /* replacing the mailbox of a confirmed domain */
   .om-change {
@@ -808,6 +936,7 @@ const errRecoveryToken = t(
     const checkBtn = root.querySelector<HTMLButtonElement>('[data-om-check]');
     const resetBtn = root.querySelector<HTMLButtonElement>('[data-om-reset]');
     const signOutBtn = root.querySelector<HTMLButtonElement>('[data-om-signout]');
+    const reRegisterBtn = root.querySelector<HTMLButtonElement>('[data-om-re-register]');
     const tokenUseBtn = root.querySelector<HTMLButtonElement>('[data-om-token-use]');
     const tokenInput = root.querySelector<HTMLInputElement>('[data-om-token]');
     const lostBtn = root.querySelector<HTMLButtonElement>('[data-om-lost]');
@@ -869,7 +998,25 @@ const errRecoveryToken = t(
       }
     }
 
+    /* A few errors are dead ends unless the token area is in view: a
+     * mailbox this browser cannot claim (`mailbox_already_verified`), a
+     * stale management token, a missing one. Every one of those copies
+     * points "below", so whenever one is displayed the token details
+     * opens itself — no endpoint/state can leave the owner stranded. */
+    function openRestore() {
+      const box = root.querySelector<HTMLDetailsElement>('[data-om-restore-box]');
+      if (box && !box.open) box.open = true;
+    }
+    function isTokenDeadEnd(msg: string): boolean {
+      return (
+        msg === attr('data-err-mailbox-verified') ||
+        msg === attr('data-msg-token-invalid') ||
+        msg === attr('data-err-unauthorized')
+      );
+    }
+
     function say(msg: string, tone?: string) {
+      if (tone === 'error' && msg && isTokenDeadEnd(msg)) openRestore();
       if (!status) return;
       status.textContent = msg;
       if (tone) status.dataset.tone = tone;
@@ -995,6 +1142,36 @@ const errRecoveryToken = t(
       });
     }
 
+    /* ── tabs: File (recommended) / Meta / DNS — click + arrow keys, the
+     * same pattern as VerifyPanel (vanilla button/section swap, no JS
+     * dependency beyond this script). Every snippet keeps its data-om-f
+     * key, so fillMethods and the copy buttons are untouched. ── */
+    const omTabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-omtab]'));
+    const omPanels = Array.from(root.querySelectorAll<HTMLElement>('[data-ompanel]'));
+    function selectOmTab(name: string) {
+      for (const tab of omTabs) {
+        const on = tab.dataset.omtab === name;
+        tab.setAttribute('aria-selected', String(on));
+        tab.tabIndex = on ? 0 : -1;
+      }
+      for (const panel of omPanels) panel.hidden = panel.dataset.ompanel !== name;
+    }
+    omTabs.forEach((tab, i) => {
+      tab.addEventListener('click', () => selectOmTab(tab.dataset.omtab ?? 'file'));
+      tab.addEventListener('keydown', (e) => {
+        let next = -1;
+        if (e.key === 'ArrowRight') next = (i + 1) % omTabs.length;
+        else if (e.key === 'ArrowLeft') next = (i - 1 + omTabs.length) % omTabs.length;
+        else if (e.key === 'Home') next = 0;
+        else if (e.key === 'End') next = omTabs.length - 1;
+        if (next < 0) return;
+        e.preventDefault();
+        const target = omTabs[next]!;
+        selectOmTab(target.dataset.omtab ?? 'file');
+        target.focus();
+      });
+    });
+
     function fillMethods(m: any) {
       const set = (key: string, v: string) => {
         const box = root.querySelector<HTMLTextAreaElement>(`[data-om-f="${key}"]`);
@@ -1116,6 +1293,11 @@ const errRecoveryToken = t(
           if (r.status >= 200 && r.status < 300 && body && body.challenge) {
             challenge = String(body.challenge);
             email = value;
+            /* the top "Challenge" box shows the one code that sits behind
+               all three methods (the API returns it at the top level, not
+               inside `methods`) */
+            const challengeBox = root.querySelector<HTMLTextAreaElement>('[data-om-f="challenge"]');
+            if (challengeBox) challengeBox.value = challenge;
             fillMethods(body.methods);
             if (checksBox) checksBox.hidden = true;
             setState('challenge');
@@ -1359,7 +1541,8 @@ const errRecoveryToken = t(
         });
     });
 
-    /* ── sign out: the token leaves this browser ── */
+    /* ── sign out: the token leaves this browser (the mailbox itself
+     * stays confirmed — only this browser forgets it) ── */
     signOutBtn?.addEventListener('click', () => {
       dropToken();
       challenge = '';
@@ -1368,6 +1551,27 @@ const errRecoveryToken = t(
       if (maskedOut) maskedOut.textContent = '';
       setState('idle');
       say(attr('data-msg-signed-out'), 'ok');
+    });
+
+    /* ── register a mailbox again: sign out and jump straight to the
+     * registration form (a confirmed domain answers
+     * `mailbox_already_verified`, which opens the token area) ── */
+    reRegisterBtn?.addEventListener('click', () => {
+      dropToken();
+      challenge = '';
+      email = '';
+      mode = 'register';
+      if (notifyBox) notifyBox.checked = false;
+      if (maskedOut) maskedOut.textContent = '';
+      if (checksBox) checksBox.hidden = true;
+      if (startBtn) {
+        startBtn.disabled = false;
+        startBtn.textContent = attr('data-label-idle');
+      }
+      applyMode();
+      setState('idle');
+      say(attr('data-msg-signed-out'), 'ok');
+      emailInput?.focus();
     });
 
     /* ── recovery: paste a management token saved elsewhere ── */
@@ -1388,8 +1592,43 @@ const errRecoveryToken = t(
      *
      * The management token is the lock (the endpoint deletes the row only
      * when the token matches). The score history is AFR's own record and
-     * stays untouched. */
+     * stays untouched. The action is irreversible, so the first click only
+     * arms the button (it turns red and says so); a second click within 3
+     * seconds performs the delete, otherwise the button disarms itself. */
+    let deleteArmed = false;
+    let deleteArmTimer = 0;
+    function resetDeleteBtn() {
+      deleteArmed = false;
+      if (deleteArmTimer) {
+        window.clearTimeout(deleteArmTimer);
+        deleteArmTimer = 0;
+      }
+      if (!deleteBtn) return;
+      deleteBtn.disabled = false;
+      deleteBtn.setAttribute('data-armed', '0');
+      deleteBtn.textContent = attr('data-label-delete');
+    }
+    function armDeleteBtn() {
+      deleteArmed = true;
+      deleteBtn!.setAttribute('data-armed', '1');
+      deleteBtn!.textContent = attr('data-label-delete-confirm');
+      say(attr('data-label-delete-confirm'), 'error');
+      if (deleteArmTimer) window.clearTimeout(deleteArmTimer);
+      deleteArmTimer = window.setTimeout(() => {
+        deleteArmTimer = 0;
+        if (!deleteArmed) return;
+        const pending = attr('data-label-delete-confirm');
+        resetDeleteBtn();
+        if (status && status.textContent === pending) say('');
+      }, 3000);
+    }
+
     deleteBtn?.addEventListener('click', () => {
+      if (!deleteBtn || deleteBtn.disabled) return;
+      if (!deleteArmed) {
+        armDeleteBtn();
+        return;
+      }
       const token = loadToken();
       if (!token) {
         say(attr('data-err-unauthorized'), 'error');
@@ -1407,10 +1646,7 @@ const errRecoveryToken = t(
       })
         .then((r) => readJson(r).then((body) => ({ r, body })))
         .then(({ r, body }) => {
-          if (deleteBtn) {
-            deleteBtn.disabled = false;
-            deleteBtn.textContent = attr('data-label-delete');
-          }
+          resetDeleteBtn();
           if (r.ok && body?.deleted === true) {
             dropToken();
             challenge = '';
@@ -1430,10 +1666,7 @@ const errRecoveryToken = t(
           say(errorFor(String((body && body.error) || '')), 'error');
         })
         .catch(() => {
-          if (deleteBtn) {
-            deleteBtn.disabled = false;
-            deleteBtn.textContent = attr('data-label-delete');
-          }
+          resetDeleteBtn();
           say(attr('data-msg-error'), 'error');
         });
     });

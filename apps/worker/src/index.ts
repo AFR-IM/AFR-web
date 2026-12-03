@@ -16,7 +16,7 @@ import { badgeSvg } from './badge.ts';
 import { handleAdmin } from './admin.ts';
 import { dispatchScanQueue } from './scan-dispatch.ts';
 import { readScoringRelease } from './admin-scoring.ts';
-import { clickAd, createAdOrder, expireAds, listActiveAds, readAdOffers, readAdOrder, trackAdImpression } from './ads.ts';
+import { clickAd, createAdOrder, expireAds, listActiveAds, readAdOffers, readAdOrder, readAdOrders, trackAdImpression } from './ads.ts';
 import { readSalesSwitch } from './sales-switch.ts';
 import { handleAdReport } from './ad-report-page.ts';
 import { recordBadgeReferrer, recordCronRun } from './admin-monitor.ts';
@@ -2661,6 +2661,12 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
   app.get('/api/v1/ads/orders/:orderId', async (c) => {
     const result = await readAdOrder(dbOf(c, overrides), c.req.param('orderId'), bearerToken(c));
     return result.ok ? c.json({ order: result.order }) : c.json({ error: result.error }, result.status);
+  });
+  // The advertiser's own list: one domain, newest first, same token rule as
+  // the single-order read (hashed manage token vs. the verified mailbox).
+  app.get('/api/v1/ads/orders', async (c) => {
+    const result = await readAdOrders(dbOf(c, overrides), c.req.query('domain') ?? '', bearerToken(c));
+    return result.ok ? c.json({ orders: result.orders }) : c.json({ error: result.error }, result.status);
   });
   app.post('/api/v1/ads/event', smallBody, async (c) => {
     const input = await c.req.json<{ id?: unknown } | null>().catch(() => null);

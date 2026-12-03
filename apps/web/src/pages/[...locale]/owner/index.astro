@@ -49,8 +49,8 @@ const P = {
   useText: T('Open panel', '打开面板'),
   usingText: T('Reading…', '读取中……'),
   staleText: T(
-    'Stored tokens no longer work — re-confirm the mailbox on one of your sites.',
-    '本机保存的令牌已失效——请在任一站点重新确认站主邮箱。',
+    'The management tokens saved on this device no longer work. Choose either option: ① paste a management token you saved below; ② open “Site owner → I lost my management token” on any of your sites to receive a recovery email.',
+    '本机保存的管理令牌已失效。请任选其一：① 在下方粘贴你保存过的管理令牌；② 在任一站点打开「站主管理 → 我弄丢了管理令牌」收一封找回信。',
   ),
   emptyText: T('No management token on this device yet.', '本机还没有管理令牌。'),
   emptyFind: T('Find my site →', '查找我的站点 →'),
@@ -71,6 +71,13 @@ const P = {
   bindText: T('Bind this site', '绑定此站'),
   delistedText: T('retired', '已下线'),
   statusError: T('Some sites could not be read.', '部分站点未能读取。'),
+  retryText: T('Retry', '重试'),
+  readText: T('Read {n} sites', '已读取 {n} 个站点'),
+  gradeTitle: T('Grade {g}, score {s} out of 100', '等级 {g}，分数 {s}/100'),
+  legend: T(
+    'Pro = paid plan · Alerts = score-change emails · Rating = grade · score (out of 100)',
+    'Pro = 付费版 · 通知 = 评分变化邮件 · 评级 = 等级·分数（满分 100）',
+  ),
 };
 ---
 
@@ -84,7 +91,8 @@ const P = {
     data-notify-on={P.notifyOn} data-notify-off={P.notifyOff}
     data-open={P.openText} data-bind={P.bindText}
     data-delisted={P.delistedText} data-status-error={P.statusError}
-    data-msg-stale={P.staleText} data-msg-empty-input={P.emptyInput}>
+    data-msg-stale={P.staleText} data-msg-empty-input={P.emptyInput}
+    data-msg-read={P.readText} data-grade-title={P.gradeTitle}>
     <header class="hero">
       <p class="eyebrow mono">AFR.IM</p>
       <h1>{P.title}</h1>
@@ -109,9 +117,11 @@ const P = {
         </div>
       </form>
       <p class="status" id="tok-status" data-panel-status role="status" aria-live="polite"></p>
+      <button class="btn btn-ghost panel-retry" type="button" data-panel-retry hidden>{P.retryText}</button>
     </section>
 
     <section class="sec">
+      <p class="legend" data-panel-legend hidden>{P.legend}</p>
       <div class="table-wrap" data-panel-table hidden>
         <table>
           <thead>
@@ -227,6 +237,17 @@ const P = {
   .status[data-tone='error'] {
     color: var(--grade-f-text);
   }
+  .panel-retry {
+    margin-top: 8px;
+    font-size: 12.5px;
+    padding: 7px 12px;
+  }
+  .legend {
+    margin: 0 0 8px;
+    font-size: 11.5px;
+    color: var(--text-3);
+    line-height: 1.6;
+  }
   .table-wrap {
     overflow-x: auto;
     border: 1px solid var(--line);
@@ -340,6 +361,8 @@ const P = {
   if (page) {
     const attr = (name: string) => page.getAttribute(name) ?? '';
     const statusEl = page.querySelector<HTMLElement>('[data-panel-status]');
+    const retry = page.querySelector<HTMLButtonElement>('[data-panel-retry]');
+    const legend = page.querySelector<HTMLElement>('[data-panel-legend]');
     const tableWrap = page.querySelector<HTMLElement>('[data-panel-table]');
     const tbody = page.querySelector<HTMLElement>('[data-panel-body]');
     const emptyEl = page.querySelector<HTMLElement>('[data-panel-empty]');
@@ -419,11 +442,13 @@ const P = {
       tbody.textContent = '';
       if (rows.size === 0) {
         tableWrap.hidden = true;
+        if (legend) legend.hidden = true;
         if (emptyEl) emptyEl.hidden = false;
         return;
       }
       if (emptyEl) emptyEl.hidden = true;
       tableWrap.hidden = false;
+      if (legend) legend.hidden = false;
 
       const sorted = [...rows.values()].sort((a, b) => a.domain.localeCompare(b.domain));
       for (const row of sorted) {
@@ -453,10 +478,19 @@ const P = {
 
         const grade = document.createElement('td');
         grade.className = 'num mono';
-        grade.textContent =
-          row.grade && row.score !== null && row.score !== undefined
-            ? `${row.grade} · ${row.score}`
-            : (row.grade ?? '—');
+        const scored = Boolean(row.grade) && row.score !== null && row.score !== undefined;
+        grade.textContent = scored ? `${row.grade} · ${row.score}` : (row.grade ?? '—');
+        // "A · 87" is jargon until it is spelled out — a title explains both
+        // halves to anyone who hovers (novice owner review, P1).
+        if (scored) {
+          const tpl = attr('data-grade-title');
+          if (tpl) {
+            grade.setAttribute(
+              'title',
+              tpl.replace('{g}', String(row.grade)).replace('{s}', String(row.score)),
+            );
+          }
+        }
         tr.appendChild(grade);
 
         const pro = document.createElement('td');
@@ -491,16 +525,40 @@ const P = {
       if (submit) submit.disabled = true;
       say(attr('data-msg-using'));
       const tokens = localTokens();
+      let failed = 0;
       for (const token of tokens) {
-        await loadToken(token, false);
+        if (!(await loadToken(token, false))) failed += 1;
       }
       loading = false;
       if (submit) submit.disabled = false;
       render();
-      if (manualError) say(manualError, 'error');
-      else if (rows.size === 0 && tokens.length > 0) say(attr('data-msg-stale'), 'error');
-      else say('');
+      const showRetry = (show: boolean) => {
+        if (retry) retry.hidden = !show;
+      };
+      if (manualError) {
+        say(manualError, 'error');
+        showRetry(true);
+      } else if (failed > 0 && rows.size > 0) {
+        // some tokens answered, others did not — say so instead of quietly
+        // showing a shorter list (novice owner review, P1)
+        say(attr('data-status-error'), 'error');
+        showRetry(true);
+      } else if (rows.size === 0 && tokens.length > 0) {
+        say(attr('data-msg-stale'), 'error');
+        showRetry(true);
+      } else if (rows.size > 0) {
+        // success used to clear the line silently — report what was read
+        say(attr('data-msg-read').replace('{n}', String(rows.size)));
+        showRetry(false);
+      } else {
+        say('');
+        showRetry(false);
+      }
     }
+
+    retry?.addEventListener('click', () => {
+      void loadAll(null);
+    });
 
     form?.addEventListener('submit', (e) => {
       e.preventDefault();

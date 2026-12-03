@@ -40,6 +40,7 @@ const ATTRS = {
   'data-label-check': 'I published it — check now',
   'data-label-checking': 'Checking…',
   'data-label-delete': 'Delete the mailbox',
+  'data-label-delete-confirm': 'Click again to confirm the unregistration',
   'data-label-delete-busy': 'Deleting…',
   'data-desc-register': 'Register the mailbox',
   'data-desc-recover': 'Recover a lost management token',
@@ -147,6 +148,7 @@ function setup({ fetchImpl, storage = {} }) {
     '[data-om-delete]',
     '[data-om-recover-token-use]',
     '[data-om-recover-token]',
+    '[data-om-restore-box]',
   ];
   for (const sel of selectors) registry.set(sel, makeElement(sel));
 
@@ -297,7 +299,19 @@ test('unregistering the mailbox presents the management token and drops it', asy
   assert.equal(calls[0].url, `/api/v1/owners/email?domain=${DOMAIN}`);
   assert.equal(calls[0].init.headers.authorization, 'Bearer manage-test-token');
 
-  registry.get('[data-om-delete]').dispatch('click');
+  /* the first click only arms the button — unregistering is irreversible,
+     so the panel asks for a second click within 3 seconds */
+  const deleteBtn = registry.get('[data-om-delete]');
+  deleteBtn.dispatch('click');
+  assert.equal(
+    deleteBtn.textContent,
+    'Click again to confirm the unregistration',
+    'the first click must arm the button instead of deleting',
+  );
+  assert.equal(deleteBtn.attrs['data-armed'], '1', 'the armed button must be marked');
+  assert.equal(calls.some((c) => c.init.method === 'DELETE'), false, 'no delete before the confirmation');
+
+  deleteBtn.dispatch('click');
   await flush();
 
   const del = calls.find((c) => c.init.method === 'DELETE');
@@ -326,4 +340,66 @@ test('the token of a recovery mail is redeemed for a new management token', asyn
   assert.equal(calls[0].url, '/api/v1/owners/email/recover/verify?token=recovery-token');
   assert.equal(store.get(tokenKey), 'manage-new-token');
   assert.equal(registry.get('[data-om-status]').textContent, 'The new management token is saved in this browser.');
+});
+
+test('a confirmed mailbox the browser cannot claim opens the token paste area', async () => {
+  const { registry } = setup({
+    fetchImpl: async (url) => {
+      if (url === '/api/v1/owners/email/start') {
+        return jsonResponse(200, { challenge: 'ch-test', methods: {} });
+      }
+      /* the domain already has a confirmed mailbox and this browser holds
+         no management token for it — a dead end unless the paste area
+         below opens itself */
+      return jsonResponse(409, { error: 'mailbox_already_verified' });
+    },
+  });
+
+  registry.get('[data-om-email]').value = 'owner@example.com';
+  registry.get('[data-om-form]').dispatch('submit');
+  await flush();
+  registry.get('[data-om-check]').dispatch('click');
+  await flush();
+
+  assert.equal(
+    registry.get('[data-om-status]').textContent,
+    'This domain already has a confirmed mailbox.',
+    'the stale-mailbox copy must be shown',
+  );
+  assert.equal(
+    registry.get('[data-om-restore-box]').open,
+    true,
+    'the "I saved my management token" details must expand with the error',
+  );
+});
+
+test('the challenge snippets live in three method tabs with plain-language guides', () => {
+  /* the seven copyable fields used to be laid out flat in one column; they
+     now sit behind File (recommended) / Meta / DNS tabs. Keep the data-om-f
+     keys (fillMethods and the copy buttons address them) and the guides. */
+  for (const tab of ['file', 'meta', 'dns']) {
+    assert.ok(source.includes(`data-omtab="${tab}"`), `tab ${tab} must exist`);
+    assert.ok(source.includes(`data-ompanel="${tab}"`), `panel ${tab} must exist`);
+  }
+  assert.ok(
+    /data-ompanel="file"[^>]*>\s*\n\s*<p class="om-note">/.test(source),
+    'the file panel must open with a plain-language guide',
+  );
+  assert.ok(source.includes('hidden>\n      <p class="om-note">{guideMeta}'), 'the meta guide must be in the meta panel');
+  assert.ok(source.includes('hidden>\n      <p class="om-note">{guideDns}'), 'the dns guide must be in the dns panel');
+  for (const key of [
+    'challenge',
+    'file-url',
+    'file-content',
+    'meta-tag',
+    'meta-name',
+    'meta-content',
+    'dns-type',
+    'dns-name',
+    'dns-value',
+  ]) {
+    assert.ok(source.includes(`data-om-f="${key}"`), `the ${key} field must survive the re-layout`);
+  }
+  /* the challenge box itself stays above the tabs, next to its warning */
+  assert.ok(source.includes('om-challenge-note'), 'the afr-mail / afr-verify warning must be rendered');
 });

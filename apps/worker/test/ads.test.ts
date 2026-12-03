@@ -7,6 +7,7 @@
 
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { hashToken } from '../src/email.ts';
 import { createApp } from '../src/index.ts';
 import { openSeededDb } from './helpers.ts';
 
@@ -235,5 +236,75 @@ describe('closing an ad report from the console', () => {
     assert.equal(raw.prepare('SELECT status FROM ad_reports WHERE id = ?').get(reportId)?.status, 'dismissed');
     const after = await (await application.request(base + '/admin/commercial', { headers: { Cookie: cookie } }, env)).text();
     assert.doesNotMatch(after, /action="\/admin\/commercial\/ad-report\/close"/);
+  });
+});
+
+describe('GET /api/v1/ads/orders', () => {
+  const newerOrderId = 'ad-22222222-2222-4222-8222-222222222222';
+  const olderOrderId = 'ad-11111111-1111-4111-8111-111111111111';
+
+  /** The advertiser's own list: only the presenting token's domain, newest
+   * first, with the per-ad counters — and nobody else's orders. */
+  async function listFixture() {
+    const { db, raw } = openSeededDb();
+    const token = 'route-owner-token';
+    raw.prepare(`INSERT INTO owner_emails (domain, email_cipher, email_hash, verified_at, manage_token_hash)
+      VALUES ('example.com', 'cipher', 'hash', ?, ?)`)
+      .run('2026-11-01T00:00:00.000Z', await hashToken(token));
+    // Seed ad 1 (example.com) gains a checkout; a newer home-supporter order
+    // is filed after it; seed ad 4 (coolsite.io) gets its own untouched order.
+    raw.prepare(`INSERT INTO ad_checkouts (ad_id, merchant_order_id, amount, asset, chain_key, term_days, unit_amount)
+      VALUES (1, ?, '49', 'USDC', 'base', 30, 49)`).run(olderOrderId);
+    raw.prepare(`INSERT INTO ads (domain, slot, slot_key, headline, body, status, impressions, clicks, created_at)
+      VALUES ('example.com', 'home-supporter', NULL, 'Newer ad', 'Second order copy.', 'pending', NULL, NULL, '2026-11-15T00:00:00.000Z')`).run();
+    const newer = Number((raw.prepare(`SELECT id FROM ads WHERE headline = 'Newer ad'`).get() as { id: number }).id);
+    raw.prepare(`INSERT INTO ad_checkouts (ad_id, merchant_order_id, amount, asset, chain_key, term_days, unit_amount)
+      VALUES (?, ?, '199', 'USDC', 'base', 30, 199)`).run(newer, newerOrderId);
+    raw.prepare(`INSERT INTO ad_checkouts (ad_id, merchant_order_id, amount, asset, chain_key, term_days, unit_amount)
+      VALUES (4, 'ad-33333333-3333-4333-8333-333333333333', '49', 'USDC', 'base', 30, 49)`).run();
+    raw.prepare('UPDATE ads SET impressions = 5, clicks = 1 WHERE id = 1').run();
+    const application = createApp({ db });
+    const get = (query: string, bearer = '') => application.request(`/api/v1/ads/orders${query}`, {
+      headers: bearer ? { Authorization: `Bearer ${bearer}` } : {},
+    });
+    return { get, raw };
+  }
+
+  it('answers only for the owning token and lists that domain newest first', async () => {
+    const { get, raw } = await listFixture();
+
+    const anonymous = await get('?domain=example.com');
+    assert.equal(anonymous.status, 401);
+    assert.deepEqual(await anonymous.json(), { error: 'unauthorized' });
+
+    const noDomain = await get('', 'route-owner-token');
+    assert.equal(noDomain.status, 400);
+    assert.deepEqual(await noDomain.json(), { error: 'invalid_domain' });
+
+    const badDomain = await get('?domain=not-a-domain', 'route-owner-token');
+    assert.equal(badDomain.status, 400);
+    assert.deepEqual(await badDomain.json(), { error: 'invalid_domain' });
+
+    // A wrong token and an unowned domain are the same 404 as a single read.
+    const stranger = await get('?domain=example.com', 'wrong-token');
+    assert.equal(stranger.status, 404);
+    assert.deepEqual(await stranger.json(), { error: 'not_found' });
+    const unowned = await get('?domain=coolsite.io', 'route-owner-token');
+    assert.equal(unowned.status, 404);
+    assert.deepEqual(await unowned.json(), { error: 'not_found' });
+
+    const ok = await get('?domain=example.com', 'route-owner-token');
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get('cache-control'), 'no-store');
+    const body = await ok.json() as { orders: Record<string, unknown>[] };
+    assert.deepEqual(body.orders.map(order => order.orderId), [newerOrderId, olderOrderId]);
+    assert.deepEqual(body.orders.map(order => [order.impressions, order.clicks]), [[0, 0], [5, 1]]);
+    assert.ok(body.orders.every(order => order.domain === 'example.com'));
+    for (const key of ['orderId', 'adId', 'domain', 'reference', 'expiresAt', 'amount', 'asset',
+      'chainKey', 'termDays', 'status', 'paid', 'startsAt', 'endsAt', 'impressions', 'clicks']) {
+      assert.ok(key in body.orders[0]!, `missing field ${key}`);
+    }
+    // The other domain's order exists, but only its own owner could ask for it.
+    assert.equal(raw.prepare(`SELECT count(*) AS n FROM ad_checkouts`).get()?.n, 3);
   });
 });

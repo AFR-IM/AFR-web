@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { it } from 'node:test';
 import {
-  clickAd, createAdOrder, expireAds, listActiveAds, moderateAd, readAdOrder, readAdsBoard,
+  clickAd, createAdOrder, expireAds, listActiveAds, moderateAd, readAdOrder, readAdOrders, readAdsBoard,
   renderAdsBoard, reportAd, trackAdImpression, type AdDecision, type AdOrder,
 } from '../src/ads.ts';
 import { hashToken } from '../src/email.ts';
@@ -272,4 +272,56 @@ it('accepts reports for a known placement within the day limit and escapes dashb
   assert.match(markup, /&lt;img src=x&gt;/);
   assert.match(markup, /&lt;b&gt;广告&lt;\/b&gt;/);
   assert.doesNotMatch(markup, /<img src=x>/);
+});
+
+it('projects impressions and clicks on a read order and lists one domain newest first', async () => {
+  const { db, raw, create, buy, fetchImpl } = await fixture();
+  const first = await buy();
+  raw.prepare('UPDATE ads SET impressions = 7, clicks = 2 WHERE id = ?').run(first.adId);
+  const single = await readAdOrder(db, first.orderId, token, now);
+  assert.ok(single.ok, JSON.stringify(single));
+  assert.equal(single.order.impressions, 7);
+  assert.equal(single.order.clicks, 2);
+
+  // A second order on another slot, created one minute later: it has to be
+  // listed first, and a NULL counter must read back as 0, never as null.
+  const later = new Date(+now + 60_000);
+  const second = await createAdOrder(db, {
+    input: application({ slot: 'home-supporter', slot_key: null }), env, manageToken: token, fetchImpl, now: later,
+  });
+  assert.ok(second.ok, JSON.stringify(second));
+  raw.prepare('UPDATE ads SET impressions = NULL, clicks = NULL WHERE id = ?').run(second.order.adId);
+  const nullRead = await readAdOrder(db, second.order.orderId, token, later);
+  assert.ok(nullRead.ok, JSON.stringify(nullRead));
+  assert.equal(nullRead.order.impressions, 0);
+  assert.equal(nullRead.order.clicks, 0);
+
+  const list = await readAdOrders(db, 'example.com', token, new Date(+now + 120_000));
+  assert.ok(list.ok, JSON.stringify(list));
+  assert.deepEqual(list.orders.map(order => order.orderId), [second.order.orderId, first.orderId]);
+  assert.deepEqual(list.orders.map(order => [order.impressions, order.clicks]), [[0, 0], [7, 2]]);
+  for (const order of list.orders) {
+    assert.equal(order.domain, 'example.com');
+    assert.equal(typeof order.amount, 'string');
+    assert.equal(typeof order.paid, 'boolean');
+    assert.equal(typeof order.status, 'string');
+  }
+  // The same token owns coolsite.io, but no order was ever filed there.
+  const other = await readAdOrders(db, 'coolsite.io', token, now);
+  assert.ok(other.ok, JSON.stringify(other));
+  assert.deepEqual(other.orders, []);
+});
+
+it('refuses a domain list without a token, a valid domain string or an owning token', async () => {
+  const { db } = await fixture();
+  assert.deepEqual(await readAdOrders(db, 'example.com', null, now), { ok: false, status: 401, error: 'unauthorized' });
+  assert.deepEqual(await readAdOrders(db, 'example.com', '   ', now), { ok: false, status: 401, error: 'unauthorized' });
+  assert.deepEqual(await readAdOrders(db, '', token, now), { ok: false, status: 400, error: 'invalid_domain' });
+  assert.deepEqual(await readAdOrders(db, 'not-a-domain', token, now), { ok: false, status: 400, error: 'invalid_domain' });
+  assert.deepEqual(await readAdOrders(db, 'unknown-site.com', token, now), { ok: false, status: 404, error: 'not_found' });
+  assert.deepEqual(await readAdOrders(db, 'example.com', 'wrong', now), { ok: false, status: 404, error: 'not_found' });
+  // An owned domain with no orders is an empty list, not an error.
+  const ownedEmpty = await readAdOrders(db, 'closed.org', token, now);
+  assert.ok(ownedEmpty.ok, JSON.stringify(ownedEmpty));
+  assert.deepEqual(ownedEmpty.orders, []);
 });

@@ -10,7 +10,7 @@ const source = read('components/detail/OwnerAds.astro');
 const markup = source.split('---')[2].split('<style>')[0];
 const script = stripTypeScriptTypes(source.match(/<script>([\s\S]*?)<\/script>/)[1]);
 const translations = source.match(/const copy = \{[\s\S]*?\n\};/)[0];
-const API = 'https://afr.im/api/v1/ads';
+const API = '/api/v1/ads';
 const DOMAIN = 'example.com';
 const TOKEN = 'test-owner-token';
 const TOKEN_KEY = `afr-owner-mail-${DOMAIN}`;
@@ -43,8 +43,15 @@ function element(attrs = '') {
     disabled: /\sdisabled(?:\s|>)/.test(attrs),
     value: '',
     textContent: '',
+    className: '',
+    type: '',
+    children: [],
     focus() {},
     removeAttribute(name) { delete this[name]; },
+    setAttribute(name, value) { this[name] = String(value); },
+    getAttribute(name) { return this[name] ?? null; },
+    appendChild(child) { this.children.push(child); return child; },
+    replaceChildren(...nodes) { this.children = nodes; },
   });
 }
 
@@ -78,9 +85,9 @@ function setup({ serve, storage = OWNER, path = '', lang = 'en', uuid = REQUEST_
   });
   const calls = [];
   const fetch = (url, init) => {
-    const endpoint = new URL(url);
-    assert.ok(url.startsWith(`${API}/`));
-    const call = { path: endpoint.pathname.slice('/api/v1/ads'.length) + endpoint.search, ...init };
+    const endpoint = new URL(url, 'https://www.afr.im');
+    assert.ok(url.startsWith(`${API}/`), `unexpected ad request: ${url}`);
+    const call = { path: endpoint.pathname.slice(API.length) + endpoint.search, ...init };
     if (init.body) call.data = JSON.parse(init.body);
     calls.push(call);
     return Promise.resolve(serve(call, store));
@@ -94,7 +101,8 @@ function setup({ serve, storage = OWNER, path = '', lang = 'en', uuid = REQUEST_
   runInNewContext(script, {
     URL, URLSearchParams, AbortSignal, Date: Clock, fetch, window,
     crypto: { randomUUID: () => count++ === 0 ? uuid : '00000000-0000-4000-8000-000000000002' },
-    document: { querySelectorAll: () => [root], querySelector: () => observeMailbox ? {} : null },
+    document: { querySelectorAll: () => [root], querySelector: () => observeMailbox ? {} : null,
+      createElement: (tag) => element(`<${tag}>`) },
     MutationObserver: class {
       constructor(callback) { onMutation = callback; }
       observe() {}
@@ -122,10 +130,16 @@ function setup({ serve, storage = OWNER, path = '', lang = 'en', uuid = REQUEST_
   };
 }
 
-test('owner workspace mounts a hidden panel with an AIPAY return anchor', () => {
+test('owner workspace mounts an always-visible shell with an AIPAY return anchor', () => {
   assert.match(read('pages/[...locale]/owner/[domain].astro'), /<OwnerAds domain=\{site\.domain\} locale=\{locale\}/);
-  assert.match(markup, /<section\s+id="owner-ads"[^>]*\shidden\b/);
-  assert.match(markup, /<form[^>]*data-oa-apply hidden/);
+  // The shell (title + intro) never hides; the purchase form is disabled,
+  // not removed, so an owner still sees why ordering is unavailable.
+  assert.doesNotMatch(markup, /<section\s+id="owner-ads"[^>]*\shidden\b/);
+  assert.match(markup, /<p class="oa-intro">/);
+  assert.match(markup, /<p class="oa-note" data-oa-sales-note hidden>/);
+  assert.doesNotMatch(markup, /<form[^>]*data-oa-apply[^>]*\shidden\b/);
+  assert.match(markup, /data-oa-list hidden/);
+  assert.match(markup, /data-oa-stats hidden/);
   assert.match(markup, /<a[^>]*data-oa-checkout[^>]*target="_blank" rel="noopener noreferrer"/);
   assert.match(source, /\.oa\[hidden\][^{}]*\{ display: none; \}/);
 });
@@ -137,12 +151,20 @@ test('closed, unavailable, or malformed offers never expose purchase or price', 
   ]) {
     const panel = setup({ serve: () => result });
     await flush();
-    assert.equal(panel.root.hidden, true);
-    assert.equal(panel.at('apply').hidden, true);
+    assert.equal(panel.root.hidden, false);
+    assert.equal(panel.at('apply').hidden, false);
+    assert.equal(panel.at('fields').disabled, true);
+    assert.equal(panel.at('submit').disabled, true);
+    assert.equal(panel.at('sales-note').hidden, false);
+    assert.match(panel.at('sales-note').textContent, /not open yet/);
     assert.equal(panel.at('price').textContent, '');
+    assert.equal(panel.at('price-hint').hidden, true);
+    assert.equal(panel.at('list').hidden, true);
     await panel.submit();
-    assert.deepEqual(panel.calls.map(({ path, method }) => [path, method]), [['/offers', 'GET']]);
+    assert.deepEqual(panel.calls.map(({ path, method }) => [path, method]),
+      [['/offers', 'GET'], ['/orders?domain=example.com', 'GET']]);
     assert.equal(panel.calls[0].headers.authorization, undefined);
+    assert.equal(panel.calls[1].headers.authorization, `Bearer ${TOKEN}`);
     assert.equal(panel.calls[0].cache, 'no-store');
     assert.equal(panel.calls[0].credentials, 'omit');
   }
@@ -152,18 +174,22 @@ test('only this domain’s token unlocks purchase, including when restored in Ow
   const panel = setup({ storage: { 'afr-owner-mail-other.example': TOKEN }, observeMailbox: true,
     serve: () => response(ACTIVE_OFFERS) });
   await flush();
-  assert.equal(panel.root.hidden, true);
-  assert.equal(panel.at('apply').hidden, true);
+  assert.equal(panel.root.hidden, false);
+  assert.equal(panel.at('fields').disabled, true);
+  assert.equal(panel.at('sales-note').hidden, false);
+  assert.match(panel.at('sales-note').textContent, /mailbox/);
   assert.equal(panel.calls.length, 0);
   panel.store.set(TOKEN_KEY, TOKEN);
   panel.mailboxChanged();
   await flush();
-  assert.equal(panel.at('apply').hidden, false);
+  assert.equal(panel.at('fields').disabled, false);
+  assert.equal(panel.at('sales-note').hidden, true);
+  assert.deepEqual(panel.calls.map(({ path }) => path), ['/offers', '/orders?domain=example.com']);
   panel.store.delete(TOKEN_KEY);
   panel.mailboxChanged();
-  assert.equal(panel.at('apply').hidden, true);
+  assert.equal(panel.at('fields').disabled, true);
   await panel.submit();
-  assert.equal(panel.calls.length, 1);
+  assert.equal(panel.calls.length, 2);
 });
 
 test('three offers price a 30-day term and send only the selected placement key', async () => {
@@ -179,7 +205,8 @@ test('three offers price a 30-day term and send only the selected placement key'
     assert.equal(panel.at('home-note').hidden, slot !== 'home-supporter');
     assert.match(panel.at('price').textContent, new RegExp(`^${price} USDC / 30 days · Estimated total: `));
     await panel.submit();
-    const call = panel.calls[1];
+    const call = panel.calls.find(({ path }) => path === '/apply');
+    assert.ok(call, 'the order must be created');
     assert.equal(call.path, '/apply');
     assert.equal(call.method, 'POST');
     assert.equal(call.headers.authorization, `Bearer ${TOKEN}`);
@@ -202,17 +229,19 @@ test('limits are validated before sending, counting supplementary characters onc
   await panel.submit();
   panel.fill({ body: '正文', months: '13' });
   await panel.submit();
-  assert.equal(panel.calls.length, 1);
+  assert.equal(panel.calls.length, 2);
   panel.fill({ headline: '🙂'.repeat(40), body: '文'.repeat(90), months: '1' });
   await panel.submit();
-  assert.equal(panel.calls.length, 2);
-  assert.equal([...panel.calls[1].data.headline].length, 40);
+  const posted = panel.calls.find(({ method }) => method === 'POST');
+  assert.ok(posted);
+  assert.equal([...posted.data.headline].length, 40);
 });
 
 test('a lost response and provider failure replay the exact UUID and payload across reloads', async () => {
   let original;
   const first = setup({ serve(call, store) {
     if (call.path === '/offers') return response(ACTIVE_OFFERS);
+    if (call.path.startsWith('/orders?')) return response({ error: 'not_found' }, 404);
     original = call.data;
     const saved = JSON.parse(store.get(DRAFT_KEY));
     assert.equal(saved.input.requestId, REQUEST_ID, 'the draft must be saved before fetch');
@@ -229,6 +258,7 @@ test('a lost response and provider failure replay the exact UUID and payload acr
   let tries = 0;
   const next = setup({ storage: Object.fromEntries(first.store), uuid: '00000000-0000-4000-8000-000000000003', serve(call) {
     if (call.path === '/offers') return response(ACTIVE_OFFERS);
+    if (call.path.startsWith('/orders?')) return response({ error: 'not_found' }, 404);
     if (call.path === `/orders/${ORDER_ID}`) return response(makeOrder({ checkoutUrl: undefined }));
     return ++tries === 1 ? response({ error: 'billing_unavailable' }, 502) : response(makeOrder());
   } });
@@ -250,6 +280,7 @@ test('a lost response and provider failure replay the exact UUID and payload acr
 test('a definitive validation failure allows correction with the same UUID', async () => {
   let count = 0;
   const panel = setup({ serve: ({ path }) => path === '/offers' ? response(ACTIVE_OFFERS) :
+    path.startsWith('/orders?') ? response({ error: 'not_found' }, 404) :
     ++count === 1 ? response({ error: 'disallowed_claim' }, 400) : response(makeOrder()) });
   await flush();
   panel.fill({ headline: '#1', body: 'Example' });
@@ -258,12 +289,13 @@ test('a definitive validation failure allows correction with the same UUID', asy
   assert.equal(panel.at('fields').disabled, false);
   panel.fill({ headline: 'Example ad' });
   await panel.submit();
-  assert.deepEqual(panel.calls.slice(1).map((call) => call.data.requestId), [REQUEST_ID, REQUEST_ID]);
-  assert.equal(panel.calls[2].data.headline, 'Example ad');
+  const posts = panel.calls.filter((call) => call.method === 'POST');
+  assert.deepEqual(posts.map((call) => call.data.requestId), [REQUEST_ID, REQUEST_ID]);
+  assert.equal(posts[1].data.headline, 'Example ad');
   assert.equal(panel.at('new').hidden, false);
   await panel.click('new');
   assert.equal(panel.at('fields').disabled, false);
-  assert.equal(panel.calls.length, 3);
+  assert.equal(panel.calls.filter((call) => call.method === 'POST').length, 2);
 });
 
 test('no payment order is sent when the browser cannot persist a safe retry', async () => {
@@ -272,7 +304,7 @@ test('no payment order is sent when the browser cannot persist a safe retry', as
   panel.fill();
   await panel.submit();
   assert.match(panel.at('apply-message').textContent, /could not save/);
-  assert.equal(panel.calls.length, 1);
+  assert.equal(panel.calls.length, 2);
 });
 
 test('saved and bookmarked orders show review and placement statuses while sales are closed', async () => {
@@ -291,13 +323,20 @@ test('saved and bookmarked orders show review and placement statuses while sales
     assert.equal(panel.root.hidden, false);
     if (input.path) assert.equal(panel.root.scrolled, true);
     assert.equal(panel.at('order-id').value, ORDER_ID);
-    assert.equal(panel.at('apply').hidden, true);
+    // Sales are closed: the shell and form stay visible, purchase is disabled
+    // and explained instead of the whole panel disappearing.
+    assert.equal(panel.at('apply').hidden, false);
+    assert.equal(panel.at('fields').disabled, true);
+    assert.equal(panel.at('sales-note').hidden, false);
+    assert.match(panel.at('sales-note').textContent, /not open yet/);
     assert.equal(panel.at('price').textContent, '');
     assert.equal(panel.at('pay').hidden, true);
     assert.equal(panel.at('order-amount').textContent, '');
     assert.equal(panel.at('checkout').href, undefined);
-    assert.equal(panel.calls[1].path, `/orders/${ORDER_ID}`);
+    assert.equal(panel.calls[1].path, '/orders?domain=example.com');
     assert.equal(panel.calls[1].headers.authorization, `Bearer ${TOKEN}`);
+    assert.equal(panel.calls[2].path, `/orders/${ORDER_ID}`);
+    assert.equal(panel.calls[2].headers.authorization, `Bearer ${TOKEN}`);
     for (const [value, label] of Object.entries(states)) {
       status = value;
       await panel.check();
@@ -315,12 +354,12 @@ test('malformed or unauthenticated return IDs cannot trigger a status request', 
   const malformed = setup({ path: '?orderId=..%2Foffers#owner-ads', serve });
   const noToken = setup({ storage: {}, path: `?orderId=${ORDER_ID}#owner-ads`, serve });
   await flush();
-  assert.equal(malformed.root.hidden, true);
+  assert.equal(malformed.root.hidden, false);
   assert.equal(noToken.at('locked').hidden, false);
   assert.equal(noToken.at('lookup').hidden, true);
   await malformed.check();
   await noToken.check();
-  assert.deepEqual(malformed.calls.map(({ path }) => path), ['/offers']);
+  assert.deepEqual(malformed.calls.map(({ path }) => path), ['/offers', '/orders?domain=example.com']);
   assert.deepEqual(noToken.calls.map(({ path }) => path), []);
 });
 
@@ -350,9 +389,172 @@ test('a stale open offer disappears immediately when apply reports sales closed'
   await flush();
   panel.fill();
   await panel.submit();
-  assert.equal(panel.at('apply').hidden, true);
+  assert.equal(panel.at('apply').hidden, false);
+  assert.equal(panel.at('fields').disabled, true);
+  assert.equal(panel.at('sales-note').hidden, false);
   assert.equal(panel.at('price').textContent, '');
   assert.match(panel.at('apply-message').textContent, /sales are currently closed/);
   await panel.submit();
-  assert.equal(panel.calls.length, 2);
+  assert.equal(panel.calls.length, 3);
+});
+
+test('the order card reports exposure, clicks and CTR only when the worker sends them', async () => {
+  for (const [patch, line] of [
+    [{ impressions: 120, clicks: 3 }, 'Exposure 120 · Clicks 3 · CTR 2.50%'],
+    [{ impressions: 0, clicks: 0 }, 'Exposure 0 · Clicks 0 · CTR —'],
+    [{}, null],
+  ]) {
+    const panel = setup({ storage: { ...OWNER, [ORDER_KEY]: ORDER_ID }, serve: ({ path }) =>
+      path === '/offers' ? response({ salesOpen: false, items: [] }) :
+      path.startsWith('/orders?') ? response({ orders: [] }) : response(makeOrder(patch)) });
+    await flush();
+    assert.equal(panel.at('stats').hidden, line === null, 'legacy projections hide the whole row');
+    if (line === null) {
+      assert.equal(panel.at('stats-line').textContent, '');
+      continue;
+    }
+    assert.equal(panel.at('stats-line').textContent, line);
+    assert.match(panel.at('stats-note').textContent, /UTC day/);
+    assert.match(panel.at('stats-note').textContent, /CTR = clicks/);
+  }
+  const zh = setup({ storage: { ...OWNER, [ORDER_KEY]: ORDER_ID }, lang: 'zh-CN', serve: ({ path }) =>
+    path === '/offers' ? response({ salesOpen: false, items: [] }) :
+    path.startsWith('/orders?') ? response({ orders: [] }) : response(makeOrder({ impressions: 120, clicks: 3 })) });
+  await flush();
+  assert.equal(zh.at('stats-line').textContent, '曝光 120 次 · 点击 3 次 · 点击率 2.50%');
+});
+
+test('a loaded order list renders compact rows whose 查看详情 button runs the lookup flow', async () => {
+  const OTHER_ID = 'ad-00000000-0000-4000-8000-000000000009';
+  const serve = ({ path }) => path === '/offers' ? response(ACTIVE_OFFERS) :
+    path === '/orders?domain=example.com' ? response({ orders: [
+      { orderId: ORDER_ID, domain: DOMAIN, slot: 'category-top', status: 'active', paid: true,
+        startsAt: '2026-12-01T00:00:00.000Z', endsAt: '2026-12-31T00:00:00.000Z', impressions: 12, clicks: 1 },
+      { orderId: OTHER_ID, domain: DOMAIN, slot: 'search-top', status: 'pending', paid: false,
+        startsAt: null, endsAt: null },
+    ] }) : response(makeOrder({ status: 'active', paid: true }));
+  const panel = setup({ serve });
+  await flush();
+  assert.equal(panel.at('list').hidden, false);
+  assert.equal(panel.at('list-empty').hidden, true);
+  const rows = panel.at('list-items').children;
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].children.length, 6);
+  assert.equal(rows[0].children[0].textContent, ORDER_ID);
+  assert.equal(rows[0].children[1].textContent, 'Category page');
+  assert.equal(rows[0].children[2].textContent, 'Live');
+  assert.match(rows[0].children[3].textContent, /Dec 1, 2026.* UTC → .*Dec 31, 2026.* UTC/);
+  assert.equal(rows[0].children[4].textContent, 'Exposure 12 · Clicks 1');
+  // A legacy row without metrics simply omits the stats span (5 children).
+  assert.equal(rows[1].children.length, 5);
+  assert.equal(rows[1].children[4].textContent, 'View details');
+  const view = rows[0].children.at(-1);
+  assert.equal(view.textContent, 'View details');
+  view.dispatchEvent(new Event('click', { cancelable: true }));
+  await flush();
+  assert.equal(panel.at('order-id').value, ORDER_ID);
+  assert.ok(panel.calls.some(({ path }) => path === `/orders/${ORDER_ID}`));
+  assert.equal(panel.at('order').hidden, false);
+  assert.equal(panel.at('state').textContent, 'Live');
+});
+
+test('an empty list shows an empty note while a missing list route degrades to manual lookup', async () => {
+  const empty = setup({ serve: ({ path }) => path === '/offers' ? response(ACTIVE_OFFERS) :
+    path.startsWith('/orders?') ? response({ orders: [] }) : response(makeOrder()) });
+  await flush();
+  assert.equal(empty.at('list').hidden, false);
+  assert.equal(empty.at('list-empty').hidden, false);
+  assert.equal(empty.at('list-items').children.length, 0);
+
+  // 401/404 (an older worker without the route): the list area stays out,
+  // and the manual order-number lookup keeps working.
+  const legacy = setup({ storage: { ...OWNER, [ORDER_KEY]: ORDER_ID }, serve: ({ path }) =>
+    path === '/offers' ? response(ACTIVE_OFFERS) :
+    path.startsWith('/orders?') ? response({ error: 'not_found' }, 404) : response(makeOrder()) });
+  await flush();
+  assert.equal(legacy.at('list').hidden, true);
+  assert.equal(legacy.at('list-empty').hidden, true);
+  assert.equal(legacy.at('order').hidden, false);
+  assert.ok(legacy.calls.some(({ path }) => path === `/orders/${ORDER_ID}`));
+  await legacy.check();
+  assert.equal(legacy.at('order').hidden, false);
+});
+
+test('a created order spells out payment, review and saving the number', async () => {
+  const serve = ({ path }) => path === '/offers' ? response(ACTIVE_OFFERS) :
+    path.startsWith('/orders?') ? response({ error: 'unauthorized' }, 401) : response(makeOrder(), 201);
+  const panel = setup({ serve });
+  await flush();
+  panel.fill();
+  await panel.submit();
+  assert.match(panel.at('apply-message').textContent, /Order created \(ad-/);
+  assert.match(panel.at('apply-message').textContent, /USDC/);
+  assert.match(panel.at('apply-message').textContent, /Save this order number/i);
+  const zh = setup({ serve, lang: 'zh-CN' });
+  await flush();
+  zh.fill();
+  await zh.submit();
+  assert.match(zh.at('apply-message').textContent, /订单已创建（ad-/);
+  assert.match(zh.at('apply-message').textContent, /请保存此单号/);
+});
+
+test('the price line explains the fixed 30-day term and the ranking neutrality', async () => {
+  const panel = setup({ serve: () => response(ACTIVE_OFFERS) });
+  await flush();
+  assert.equal(panel.at('price-hint').hidden, false);
+  assert.match(panel.at('price-hint').textContent, /^ⓘ /);
+  assert.match(panel.at('price-hint').textContent, /Fixed 30-day price/);
+  assert.match(panel.at('price-hint').textContent, /never changes organic rankings/);
+  const zh = setup({ serve: () => response(ACTIVE_OFFERS), lang: 'zh-CN' });
+  await flush();
+  assert.equal(zh.at('price-hint').hidden, false);
+  assert.match(zh.at('price-hint').textContent, /此为该版位 30 天固定价/);
+  const closed = setup({ serve: () => response({ salesOpen: false, items: [] }) });
+  await flush();
+  assert.equal(closed.at('price-hint').hidden, true);
+});
+
+test('worker error codes and the new guidance all ship bilingual copy', () => {
+  const readCopy = (lang) => runInNewContext(`${translations}\ncopy`, { t: (en, zh) => lang === 'en' ? en : zh });
+  const en = readCopy('en');
+  const zh = readCopy('zh');
+  for (const key of ['invalid_slot', 'invalid_term', 'unknown_domain', 'rate_limited']) {
+    assert.ok(en.errors[key], `missing en copy for ${key}`);
+    assert.ok(zh.errors[key], `missing zh copy for ${key}`);
+  }
+  assert.match(zh.errors.invalid_slot, /版位参数无效/);
+  assert.match(zh.errors.invalid_term, /1–12 个月/);
+  assert.match(zh.errors.unknown_domain, /尚未收录/);
+  assert.match(zh.errors.rate_limited, /已达上限/);
+  assert.match(en.errors.not_found, /ad-/);
+  assert.match(zh.errors.not_found, /ad- 开头/);
+  assert.match(zh.errors.not_found, /邮箱确认/);
+  assert.match(zh.created, /订单已创建/);
+  assert.match(zh.created, /USDC/);
+  assert.match(zh.salesClosed, /广告销售暂未开放/);
+  assert.match(zh.priceHint, /30 天固定价/);
+  assert.match(zh.statsLine, /曝光 \{impressions\} 次/);
+  assert.match(zh.statsNote, /UTC 日记录/);
+  assert.match(zh.viewShort, /查看详情/);
+  assert.equal(zh.slots['category-top'], '分类页');
+  // Static shell strings live in the markup, not the copy object.
+  assert.match(source, /为本站创建推广订单，并在下方跟踪每笔订单的付款与投放状态/);
+  assert.match(source, /审核未通过如需申诉，请通过本页的举报入口联系我们/);
+  assert.match(source, /我的广告订单/);
+});
+
+test('a rejected order points at the report entry while reviewNote is not projected yet', async () => {
+  const serve = (status) => ({ path }) =>
+    path === '/offers' ? response({ salesOpen: false, items: [] }) :
+    path.startsWith('/orders?') ? response({ orders: [] }) : response(makeOrder({ status, paid: true }));
+  const rejected = setup({ storage: { ...OWNER, [ORDER_KEY]: ORDER_ID }, serve: serve('rejected') });
+  await flush();
+  assert.equal(rejected.at('appeal').hidden, false);
+  assert.match(rejected.at('appeal').textContent, /report entry on this page/);
+  // The worker projection carries no reviewNote field yet — nothing else renders.
+  assert.ok(!('reviewNote' in makeOrder({ status: 'rejected' }).order));
+  assert.ok(!('review_note' in makeOrder({ status: 'rejected' }).order));
+  const active = setup({ storage: { ...OWNER, [ORDER_KEY]: ORDER_ID }, serve: serve('active') });
+  await flush();
+  assert.equal(active.at('appeal').hidden, true);
 });

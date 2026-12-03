@@ -21,6 +21,9 @@ import {
 import {
   readOwnerBoard,
   renderOwnerBoard,
+  readOwnerLifecycle,
+  renderOwnerLifecycle,
+  revokeOwnerLifecycle,
   setOwnerNotify,
   unbindOwnerEmail,
 } from '../src/admin-owners.ts';
@@ -39,6 +42,10 @@ const REQUEST = 'c4bc1139-b1c5-4c78-83b9-5d41b75975ed';
 
 const claimMigration = readFileSync(new URL('../migrations/claim-unpublish.sql', import.meta.url), 'utf8');
 const ownerMigration = readFileSync(new URL('../migrations/admin-owner-email.sql', import.meta.url), 'utf8');
+const lifecycleMigration = readFileSync(
+  new URL('../migrations/admin-owner-lifecycle.sql', import.meta.url),
+  'utf8',
+);
 
 async function login(app: ReturnType<typeof createApp>): Promise<string> {
   const response = await app.request(base + '/admin/login', {
@@ -669,4 +676,364 @@ test('moderation still publishes into the board the withdraw list reads', async 
   );
   board = await readContentBoard(db);
   assert.deepEqual(board.publishedClaims, []);
+});
+
+// ---------------------------------------------------------------------------
+// 3. Owner lifecycle — unused-token revoke + pending-change cancel
+//    (coverage audit gap 12). The migration is applied directly: it is not
+//    inlined into schema.sql yet, so there is deliberately no parity check.
+// ---------------------------------------------------------------------------
+
+const LIFECYCLE_KINDS = ['verify', 'challenge', 'recovery'] as const;
+type LifecycleKind = (typeof LIFECYCLE_KINDS)[number];
+const LIFECYCLE_TABLES: Record<LifecycleKind, string> = {
+  verify: 'verify_tokens',
+  challenge: 'email_challenges',
+  recovery: 'owner_mailbox_recoveries',
+};
+
+/** One lifecycle row; `token`/hash material is distinctive on purpose so the
+ * read-path red line can be asserted against it. */
+function insertLifecycleRow(
+  raw: DatabaseSync,
+  kind: LifecycleKind,
+  domain: string,
+  options: { used?: boolean; expired?: boolean; marker?: string } = {},
+): void {
+  const marker = options.marker ?? `${kind}-${domain}`;
+  const expiresAt = options.expired ? '2020-01-01T00:00:00.000Z' : '2099-01-01T00:00:00.000Z';
+  const usedAt = options.used ? '2026-01-01T00:00:00.000Z' : null;
+  const created = '2026-11-01T00:00:00.000Z';
+  if (kind === 'verify') {
+    raw
+      .prepare(
+        `INSERT INTO verify_tokens (domain, token, created_at, expires_at, used_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(domain, `av-token-${marker}`, created, expiresAt, usedAt);
+  } else if (kind === 'challenge') {
+    raw
+      .prepare(
+        `INSERT INTO email_challenges
+           (domain, challenge_hash, email_cipher, email_hash, expires_at, used_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(domain, `challengehash-${marker}`, `emailcipher-${marker}`, `emailhash-${marker}`, expiresAt, usedAt, created);
+  } else {
+    raw
+      .prepare(
+        `INSERT INTO owner_mailbox_recoveries
+           (domain, email_hash, token_hash, expires_at, used_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(domain, `recoveryemail-${marker}`, `recoverytokenhash-${marker}`, expiresAt, usedAt, created);
+  }
+}
+
+function countRows(raw: DatabaseSync, sql: string): number {
+  return Number((raw.prepare(sql).get() as { n: number }).n);
+}
+
+test('the lifecycle migration builds its views and triggers idempotently', () => {
+  assert.ok(SCHEMA_SQL.includes(lifecycleMigration), 'fresh schema must contain the lifecycle migration');
+  const raw = new DatabaseSync(':memory:');
+  try {
+    raw.exec(SCHEMA_SQL);
+    raw.exec(lifecycleMigration);
+    raw.exec(lifecycleMigration); // re-applying changes nothing
+    const names = raw
+      .prepare(
+        `SELECT name FROM sqlite_master
+         WHERE name IN ('admin_owner_token_revoke', 'admin_owner_token_revoke_insert',
+                        'admin_owner_change_cancel', 'admin_owner_change_cancel_insert')
+         ORDER BY name`,
+      )
+      .all() as { name: string }[];
+    assert.deepEqual(names.map(row => row.name), [
+      'admin_owner_change_cancel',
+      'admin_owner_change_cancel_insert',
+      'admin_owner_token_revoke',
+      'admin_owner_token_revoke_insert',
+    ]);
+  } finally {
+    raw.close();
+  }
+});
+
+test('each token kind revokes only its own unused rows of one domain, audited once', async t => {
+  const { db, raw } = openSeededDb();
+  t.after(() => raw.close());
+  raw.exec(lifecycleMigration);
+
+  // example.com: two unused + one used row per family; other.test: one unused
+  // row per family. Both must survive every revoke but the named one.
+  for (const kind of LIFECYCLE_KINDS) {
+    insertLifecycleRow(raw, kind, 'example.com', { marker: `${kind}-a` });
+    insertLifecycleRow(raw, kind, 'example.com', { marker: `${kind}-b` });
+    insertLifecycleRow(raw, kind, 'example.com', { marker: `${kind}-used`, used: true });
+    insertLifecycleRow(raw, kind, 'other.test', { marker: `${kind}-other` });
+  }
+
+  const requestIds: string[] = [];
+  const done = new Set<LifecycleKind>();
+  for (const kind of LIFECYCLE_KINDS) {
+    const requestId = crypto.randomUUID();
+    requestIds.push(requestId);
+    assert.deepEqual(
+      await revokeOwnerLifecycle(db, { domain: 'example.com', kind, requestId, subject: OPERATOR }),
+      { result: 'ok' },
+      `${kind} revoke`,
+    );
+    done.add(kind);
+
+    for (const family of LIFECYCLE_KINDS) {
+      const table = LIFECYCLE_TABLES[family];
+      // every family: unused rows are gone exactly when that family was revoked
+      const expectedUnused = done.has(family) ? 0 : 2;
+      assert.equal(
+        countRows(raw, `SELECT COUNT(*) n FROM ${table} WHERE domain = 'example.com' AND used_at IS NULL`),
+        expectedUnused,
+        `${family} unused after ${kind} revoke`,
+      );
+      // used rows are never touched, by anyone
+      assert.equal(
+        countRows(raw, `SELECT COUNT(*) n FROM ${table} WHERE domain = 'example.com' AND used_at IS NOT NULL`),
+        1,
+        `${family} used after ${kind} revoke`,
+      );
+      // the other domain is never in scope
+      assert.equal(
+        countRows(raw, `SELECT COUNT(*) n FROM ${table} WHERE domain = 'other.test'`),
+        1,
+        `${family} other.test after ${kind} revoke`,
+      );
+    }
+
+    // exactly one audit row, carrying the request id and the right target
+    const audit = auditRows(raw, 'owner.token.revoke').filter(row => row.request_id === requestId);
+    assert.equal(audit.length, 1, `${kind} audit rows`);
+    assert.equal(audit[0]!.subject, OPERATOR);
+    assert.equal(audit[0]!.target, `owner-token:example.com:${kind}`);
+    // before/after count the same unused rows — the audit runs before the DELETE
+    assert.deepEqual(JSON.parse(audit[0]!.before_json!), { kind, active: 2 });
+    assert.deepEqual(JSON.parse(audit[0]!.after_json!), { kind, revoked: 2 });
+    // the replay key was claimed in the same batch
+    assert.equal(requestRow(raw, requestId)?.action, 'owner.token.revoke');
+  }
+
+  assert.equal(auditRows(raw, 'owner.token.revoke').length, 3);
+
+  // Replaying the first request id changes nothing.
+  assert.deepEqual(
+    await revokeOwnerLifecycle(db, {
+      domain: 'example.com', kind: 'verify', requestId: requestIds[0]!, subject: OPERATOR,
+    }),
+    { result: 'replayed' },
+  );
+  assert.equal(auditRows(raw, 'owner.token.revoke').length, 3);
+});
+
+test('a revoke conflicts without unused rows, and invalid input writes nothing', async t => {
+  const { db, raw } = openSeededDb();
+  t.after(() => raw.close());
+  raw.exec(lifecycleMigration);
+  // example.com has a verify row, but it is already used: nothing to revoke.
+  insertLifecycleRow(raw, 'verify', 'example.com', { used: true });
+
+  const emptyId = crypto.randomUUID();
+  assert.deepEqual(
+    await revokeOwnerLifecycle(db, { domain: 'example.com', kind: 'verify', requestId: emptyId, subject: OPERATOR }),
+    { result: 'conflict' },
+  );
+  assert.equal(auditRows(raw, 'owner.token.revoke').length, 0, 'no audit on conflict');
+  assert.equal(countRows(raw, `SELECT COUNT(*) n FROM verify_tokens WHERE domain = 'example.com'`), 1, 'no delete on conflict');
+  // Receipt semantics: the same batch still claims the request id, so an old
+  // retry cannot slip in after a later edit (admin-audit.ts contract).
+  assert.equal(requestRow(raw, emptyId)?.action, 'owner.token.revoke');
+
+  // An invalid kind or an empty domain conflicts before anything is written —
+  // not even the request id is claimed.
+  const badKindId = crypto.randomUUID();
+  assert.deepEqual(
+    await revokeOwnerLifecycle(db, { domain: 'example.com', kind: 'bogus', requestId: badKindId, subject: OPERATOR }),
+    { result: 'conflict' },
+  );
+  assert.equal(requestRow(raw, badKindId), undefined);
+  assert.deepEqual(
+    await revokeOwnerLifecycle(db, { domain: '', kind: 'verify', requestId: crypto.randomUUID(), subject: OPERATOR }),
+    { result: 'conflict' },
+  );
+  assert.equal(auditRows(raw, 'owner.token.revoke').length, 0);
+});
+
+test('cancelling a pending change clears the four columns with one audit row', async t => {
+  const { db, raw } = openSeededDb();
+  t.after(() => raw.close());
+  raw.exec(lifecycleMigration);
+  await addMailbox(raw, 'example.com', 'owner-token');
+  raw
+    .prepare(
+      `UPDATE owner_emails
+          SET pending_email_cipher = ?, pending_email_hash = ?, verify_token_hash = ?, verify_expires_at = ?
+        WHERE domain = ?`,
+    )
+    .run('pending-cipher', 'pending-hash', 'pending-verify-hash', '2099-01-01T00:00:00.000Z', 'example.com');
+  const before = raw
+    .prepare('SELECT email_cipher, email_hash, verified_at, manage_token_hash FROM owner_emails WHERE domain = ?')
+    .get('example.com') as Record<string, string | null>;
+
+  const requestId = crypto.randomUUID();
+  assert.deepEqual(
+    await revokeOwnerLifecycle(db, {
+      domain: 'example.com', kind: 'pending_change', requestId, subject: OPERATOR,
+    }),
+    { result: 'ok' },
+  );
+
+  const row = raw.prepare('SELECT * FROM owner_emails WHERE domain = ?').get('example.com') as Record<string, unknown>;
+  // the four pending columns are cleared…
+  assert.equal(row.pending_email_cipher, null);
+  assert.equal(row.pending_email_hash, null);
+  assert.equal(row.verify_token_hash, null);
+  assert.equal(row.verify_expires_at, null);
+  // …and the confirmed binding is untouched
+  const after = raw
+    .prepare('SELECT email_cipher, email_hash, verified_at, manage_token_hash FROM owner_emails WHERE domain = ?')
+    .get('example.com') as Record<string, string | null>;
+  assert.deepEqual({ ...after }, { ...before });
+
+  const audit = auditRows(raw, 'owner.change.cancel');
+  assert.equal(audit.length, 1);
+  assert.equal(audit[0]!.request_id, requestId);
+  assert.equal(audit[0]!.subject, OPERATOR);
+  assert.equal(audit[0]!.target, 'owner-email:example.com');
+  assert.deepEqual(JSON.parse(audit[0]!.before_json!), {
+    pending: 1, verify_expires_at: '2099-01-01T00:00:00.000Z',
+  });
+  assert.deepEqual(JSON.parse(audit[0]!.after_json!), { pending: 0 });
+  assert.equal(requestRow(raw, requestId)?.action, 'owner.change.cancel');
+
+  // A domain with no pending change conflicts: no second audit row.
+  assert.deepEqual(
+    await revokeOwnerLifecycle(db, {
+      domain: 'example.com', kind: 'pending_change', requestId: crypto.randomUUID(), subject: OPERATOR,
+    }),
+    { result: 'conflict' },
+  );
+  assert.equal(auditRows(raw, 'owner.change.cancel').length, 1);
+});
+
+test('the lifecycle triggers alone ignore unknown domains, kinds and pendings', async t => {
+  const { raw } = openSeededDb();
+  t.after(() => raw.close());
+  raw.exec(lifecycleMigration);
+  insertLifecycleRow(raw, 'verify', 'example.com', { used: true });
+
+  // Direct view inserts bypass revokeOwnerLifecycle entirely: an unknown
+  // domain reports zero changes and writes nothing.
+  const ghost = raw
+    .prepare(`INSERT INTO admin_owner_token_revoke (request_id, subject, domain, kind) VALUES (?, ?, ?, ?)`)
+    .run('req-ghost', OPERATOR, 'ghost.test', 'verify');
+  assert.equal(ghost.changes, 0);
+  assert.equal(auditRows(raw, 'owner.token.revoke').length, 0);
+  assert.equal(countRows(raw, 'SELECT COUNT(*) n FROM verify_tokens'), 1);
+
+  // An illegal kind is not a legal target either.
+  raw
+    .prepare(`INSERT INTO admin_owner_token_revoke (request_id, subject, domain, kind) VALUES (?, ?, ?, ?)`)
+    .run('req-badkind', OPERATOR, 'example.com', 'bogus');
+  assert.equal(auditRows(raw, 'owner.token.revoke').length, 0);
+
+  // Cancelling without a pending change does nothing.
+  await addMailbox(raw, 'example.com', 'owner-token');
+  const noPending = raw
+    .prepare(`INSERT INTO admin_owner_change_cancel (request_id, subject, domain) VALUES (?, ?, ?)`)
+    .run('req-nopending', OPERATOR, 'example.com');
+  assert.equal(noPending.changes, 0);
+  assert.equal(auditRows(raw, 'owner.change.cancel').length, 0);
+});
+
+test('the lifecycle read returns counts and timestamps, never token material', async t => {
+  const { db, raw } = openSeededDb();
+  t.after(() => raw.close());
+  raw.exec(lifecycleMigration);
+
+  // verify: unused+live, used, unused+expired → only the first is revocable
+  insertLifecycleRow(raw, 'verify', 'example.com', { marker: 'secret1' });
+  insertLifecycleRow(raw, 'verify', 'example.com', { marker: 'secret2', used: true });
+  insertLifecycleRow(raw, 'verify', 'example.com', { marker: 'secret3', expired: true });
+  insertLifecycleRow(raw, 'challenge', 'example.com', { marker: 'secret4' });
+  insertLifecycleRow(raw, 'recovery', 'example.com', { marker: 'secret5' });
+  await addMailbox(raw, 'example.com', 'owner-token');
+  raw
+    .prepare(
+      `UPDATE owner_emails
+          SET pending_email_cipher = ?, pending_email_hash = ?, verify_token_hash = ?, verify_expires_at = ?
+        WHERE domain = ?`,
+    )
+    .run('pendingcipher-secret', 'pendinghash-secret', 'pendingverify-secret', '2099-01-01T00:00:00.000Z', 'example.com');
+
+  const board = await readOwnerLifecycle(db);
+
+  // only the advertised columns come back
+  for (const section of [board.verify, board.challenge, board.recovery]) {
+    for (const row of section.rows) {
+      assert.deepEqual(Object.keys(row).sort(), ['created_at', 'domain', 'expires_at', 'used_at']);
+    }
+  }
+  for (const row of board.pending) {
+    assert.deepEqual(Object.keys(row).sort(), ['domain', 'verify_expires_at']);
+  }
+
+  // no token, hash, cipher or plaintext mailbox anywhere in the payload
+  const dump = JSON.stringify(board);
+  for (const secret of [
+    'av-token-secret', 'challengehash-', 'emailcipher-', 'emailhash-',
+    'recoverytokenhash-', 'recoveryemail-', 'pendingcipher-secret',
+    'pendinghash-secret', 'pendingverify-secret', 'owner@example.com',
+  ]) {
+    assert.ok(!dump.includes(secret), `payload must not contain ${secret}`);
+  }
+
+  // the count is "unused AND unexpired", per family
+  assert.equal(board.verify.active, 1);
+  assert.equal(board.challenge.active, 1);
+  assert.equal(board.recovery.active, 1);
+  assert.equal(board.verify.rows.length, 3);
+
+  // the pending segment shows up with its expiry
+  assert.deepEqual(board.pending.map(row => row.domain), ['example.com']);
+  assert.equal(board.pending[0]!.verify_expires_at, '2099-01-01T00:00:00.000Z');
+});
+
+test('the lifecycle panel renders forms only for writers', async t => {
+  const { db, raw } = openSeededDb();
+  t.after(() => raw.close());
+  raw.exec(lifecycleMigration);
+  insertLifecycleRow(raw, 'verify', 'example.com', { marker: 'render' });
+  insertLifecycleRow(raw, 'challenge', 'example.com', { marker: 'render' });
+  insertLifecycleRow(raw, 'recovery', 'example.com', { marker: 'render' });
+  await addMailbox(raw, 'example.com', 'owner-token');
+  raw
+    .prepare(
+      `UPDATE owner_emails
+          SET pending_email_cipher = ?, pending_email_hash = ?, verify_token_hash = ?, verify_expires_at = ?
+        WHERE domain = ?`,
+    )
+    .run('pc', 'ph', 'pv', '2099-01-01T00:00:00.000Z', 'example.com');
+
+  const board = await readOwnerLifecycle(db);
+
+  const readOnly = renderOwnerLifecycle(board, false).toString();
+  assert.ok(!readOnly.includes('<form'), 'a reader gets no form at all');
+  assert.ok(!readOnly.includes('/admin/content/owners/lifecycle'));
+  assert.ok(readOnly.includes('example.com'), 'the facts are still shown');
+  assert.ok(readOnly.includes('只撤销未使用的'), 'the red line is spelled out');
+
+  const writable = renderOwnerLifecycle(board, true).toString();
+  assert.ok(writable.includes('action="/admin/content/owners/lifecycle"'));
+  assert.ok(writable.includes('example.com'));
+  assert.ok(writable.includes('撤销换绑'), 'the pending segment has its own form');
+  assert.ok(!writable.includes('&lt;form'), 'forms must not be escaped');
+  assert.ok(!writable.includes('av-token-render'), 'never render token material');
 });

@@ -127,11 +127,17 @@ function setupPanel({ storage = {}, domainsResponse, status = 200 }) {
     'data-bind': 'Bind this site',
     'data-delisted': 'retired',
     'data-status-error': 'Some sites could not be read',
+    'data-msg-read': 'Read {n} sites',
+    'data-grade-title': 'Grade {g}, score {s} out of 100',
   })) {
     page.attrs[name] = value;
   }
 
   const statusEl = makeElement('[data-panel-status]');
+  const retry = makeElement('[data-panel-retry]');
+  retry.hidden = true;
+  const legend = makeElement('[data-panel-legend]');
+  legend.hidden = true;
   const tableWrap = makeElement('[data-panel-table]');
   tableWrap.hidden = true;
   const tbody = makeElement('[data-panel-body]');
@@ -141,6 +147,8 @@ function setupPanel({ storage = {}, domainsResponse, status = 200 }) {
   const submit = makeElement('[data-token-submit]');
   const bySelector = new Map([
     ['[data-panel-status]', statusEl],
+    ['[data-panel-retry]', retry],
+    ['[data-panel-legend]', legend],
     ['[data-panel-table]', tableWrap],
     ['[data-panel-body]', tbody],
     ['[data-panel-empty]', emptyEl],
@@ -170,7 +178,9 @@ function setupPanel({ storage = {}, domainsResponse, status = 200 }) {
     clearTimeout,
     fetch: (url, init) => {
       calls.push({ url: String(url), init: init ?? {} });
-      return Promise.resolve(jsonResponse(status, domainsResponse));
+      const token = String(init?.headers?.authorization ?? '');
+      const st = typeof status === 'function' ? status(token) : status;
+      return Promise.resolve(jsonResponse(st, domainsResponse));
     },
     localStorage: local,
     document: {
@@ -182,7 +192,7 @@ function setupPanel({ storage = {}, domainsResponse, status = 200 }) {
   };
   context.globalThis = context;
   runInNewContext(stripTypeScriptTypes(script, { mode: 'strip' }), context);
-  return { page, statusEl, tableWrap, tbody, emptyEl, form, input, calls, local };
+  return { page, statusEl, retry, legend, tableWrap, tbody, emptyEl, form, input, calls, local };
 }
 
 const PANEL_ANSWER = {
@@ -210,7 +220,7 @@ const PANEL_ANSWER = {
 };
 
 test('one stored token expands to every domain of the same mailbox address', async () => {
-  const { tableWrap, tbody, calls, statusEl } = setupPanel({
+  const { tableWrap, tbody, calls, statusEl, retry, legend } = setupPanel({
     storage: { [`afr-owner-mail-${DOMAIN}`]: TOKEN },
     domainsResponse: PANEL_ANSWER,
   });
@@ -220,7 +230,13 @@ test('one stored token expands to every domain of the same mailbox address', asy
   assert.equal(calls[0].url, '/api/v1/owners/domains');
   assert.equal(calls[0].init.headers.authorization, `Bearer ${TOKEN}`);
   assert.equal(tableWrap.hidden, false, 'the table appears');
-  assert.equal(statusEl.textContent, '', 'no status noise on success');
+  assert.equal(legend.hidden, false, 'the column legend rides with the table');
+  assert.equal(
+    statusEl.textContent,
+    'Read 2 sites',
+    'the success line reports how many sites were read',
+  );
+  assert.equal(retry.hidden, true, 'no retry button without an error');
   assert.equal(tbody.children.length, 2, 'both domains of the address');
 
   const [first, second] = tbody.children;
@@ -230,6 +246,11 @@ test('one stored token expands to every domain of the same mailbox address', asy
   assert.equal(siteCell.children[0].textContent, 'coolsite.io');
   assert.equal(siteCell.children[1].textContent, 'Coolsite', 'the title rides along');
   assert.equal(first.children[1].textContent, 'B · 78');
+  assert.equal(
+    first.children[1].getAttribute('title'),
+    'Grade B, score 78 out of 100',
+    'the grade cell explains itself on hover',
+  );
   assert.equal(first.children[2].children[0].textContent, '—', 'no Pro on that domain');
   assert.equal(first.children[3].children[0].textContent, 'on');
   assert.equal(
@@ -261,7 +282,7 @@ test('a pasted token is stored under the domain it proves', async () => {
 });
 
 test('stale stored tokens say so instead of showing an empty page silently', async () => {
-  const { statusEl, tableWrap, emptyEl } = setupPanel({
+  const { statusEl, tableWrap, emptyEl, retry, legend } = setupPanel({
     storage: { [`afr-owner-mail-${DOMAIN}`]: 'rotated-away' },
     status: 401,
     domainsResponse: { error: 'unauthorized' },
@@ -269,9 +290,36 @@ test('stale stored tokens say so instead of showing an empty page silently', asy
   await flush();
 
   assert.equal(tableWrap.hidden, true);
+  assert.equal(legend.hidden, true, 'no legend without a table');
   assert.match(statusEl.textContent, /no longer work/i);
   assert.equal(statusEl.dataset.tone, 'error');
+  assert.equal(retry.hidden, false, 'the error state offers a retry');
   assert.equal(emptyEl.hidden, false, 'the explanatory paragraph stays visible');
+});
+
+test('a partially readable token list says so and the retry re-runs the read', async () => {
+  const { statusEl, retry, calls } = setupPanel({
+    storage: {
+      [`afr-owner-mail-${DOMAIN}`]: TOKEN,
+      'afr-owner-mail-other.test': 'another-token',
+    },
+    // the first token answers, the second one does not
+    status: (auth) => (auth === `Bearer ${TOKEN}` ? 200 : 401),
+    domainsResponse: PANEL_ANSWER,
+  });
+  await flush();
+
+  assert.match(statusEl.textContent, /could not be read/i);
+  assert.equal(statusEl.dataset.tone, 'error');
+  assert.equal(retry.hidden, false, 'a partial read offers a retry');
+
+  const before = calls.length;
+  retry.dispatch('click');
+  await flush();
+  assert.ok(calls.length > before, 'the retry re-runs loadAll');
+  // the retried read hits the same dead token — the partial-read line returns
+  assert.match(statusEl.textContent, /could not be read/i);
+  assert.equal(retry.hidden, false, 'the error state keeps offering the retry');
 });
 
 // ---------------------------------------------------------------------------

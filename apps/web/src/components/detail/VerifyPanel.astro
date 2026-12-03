@@ -1,11 +1,14 @@
 ---
 // VerifyPanel — three-method domain verification, right column below
-// the badge embed. Not verified → "Are you the owner?" + "Verify this site" →
-// POST /api/v1/verify/start → three method tabs (File recommended / Meta / DNS)
+// the badge embed. Not verified → "Step 1 · Verify domain ownership" +
+// "Verify this site" → POST /api/v1/verify/start → three method tabs (File recommended / Meta / DNS)
 // with exact copyable values (BadgeEmbed's "Copy" → "Copied ✓" 1.5s pattern —
 // never alert/toast) → "Run check" → GET /api/v1/verify/check:
 //   verified → green tick, panel switches to the claim form
 //   pending  → per-method ok/fail checklist, retry allowed (429 → countdown)
+//   400 no_pending_verification → expired/used token → point at Restart
+// Restart verification (after the first start) mints a fresh token and
+// resets the steps UI; a successful start shows the 7-day validity window.
 // Already-verified sites (site.verified) render the green state immediately.
 
 import { getCatalog, toLocale, type Locale } from '../../i18n/loader.ts';
@@ -24,7 +27,7 @@ const L = getCatalog(loc);
 const isZh = loc === 'zh-CN';
 const T = (en: string, zh: string) => (isZh ? zh : en);
 
-const title = uiText(L.ui, 'verifyTitle', loc);
+const title = T('Step 1 · Verify domain ownership (pick one method)', '第 1 步 · 域名验证（选一种方式）');
 const desc = uiText(L.ui, 'verifyDesc', loc);
 const cta = uiText(L.ui, 'verifyCta', loc);
 const busyText = uiText(L.ui, 'verifyBusy', loc);
@@ -52,6 +55,87 @@ const copiedLabel = `${L.ui.copied ?? 'Copied'} ✓`;
 const mFile = uiText(L.ui, 'verifyMethodFile', loc);
 const mMeta = uiText(L.ui, 'verifyMethodMeta', loc);
 const mDns = uiText(L.ui, 'verifyMethodDns', loc);
+
+// — owner UI review (novice-friendly): new copy, inline bilingual fallback —
+const restartLabel = T('Restart verification', '重新开始验证');
+const expiredMsg = T(
+  'The verification code has expired (valid for 7 days) or has already been used — tap “Restart verification” to start over.',
+  '验证凭据已过期（有效期 7 天）或已被使用——请点「重新开始验证」重新开始。',
+);
+const expiryTpl = T(
+  'The code is valid for 7 days from issue — publish it and run the check before {t}.',
+  '凭据自生成起 7 天内有效，请在 {t} 前完成发布并检查。',
+);
+const rateCheckTpl = T(
+  'Too many attempts — at most 5 checks per IP per hour. Try again in {t}.',
+  '操作过于频繁（同一 IP 每小时最多 5 次检查），{t} 后可再试。',
+);
+const httpMsg = T(
+  'The server returned an error ({n}) — please try again later.',
+  '服务器返回错误（{n}）——请稍后重试。',
+);
+const unexpectedMsg = T(
+  'The server sent an unexpected response — please try again.',
+  '服务器响应异常——请重试。',
+);
+const mixNote = T(
+  'This code is only for domain verification; the “Owner email” code below is a different code (afr-mail) — do not mix them up.',
+  '这串码只用于域名验证；下方『站主邮箱』是另一串码（afr-mail），请勿混用。',
+);
+
+/** probe detail → plain language (exact codes from worker verification.ts;
+ *  anything unknown passes through unchanged) */
+const detailCopy = {
+  file404: T(
+    "This file wasn't found on your site — make sure you created it at the exact URL shown above.",
+    '网站上没找到这个文件——请确认按上面的完整网址创建了文件。',
+  ),
+  fileHttp: T(
+    "Couldn't read the file (HTTP {n}) — try again later.",
+    '读取文件出错（HTTP {n}）——请稍后重试。',
+  ),
+  fileMismatch: T(
+    "The file content doesn't match this verification code — copy and paste it again in full, with no extra spaces or line breaks.",
+    '文件内容与本次验证码不一致——请重新完整复制粘贴，注意不要多空格或换行。',
+  ),
+  fileOk: T('File content matches ✓', '文件内容一致 ✓'),
+  dnsNoRecord: T(
+    "This TXT record isn't in your domain yet — if you just added it, wait 5–30 minutes for it to take effect, then try again.",
+    '域名里还没有这条 TXT 记录——刚添加请等 5–30 分钟生效后再试。',
+  ),
+  dnsOk: T('TXT record matches ✓', 'TXT 记录一致 ✓'),
+  dnsStatus: T(
+    'The DNS query failed (code {n}) — try again later.',
+    '查询域名解析时出错（代码 {n}）——请稍后重试。',
+  ),
+  dnsHttp: T(
+    'The DNS lookup service returned an error (HTTP {n}) — try again later.',
+    'DNS 查询服务出错（HTTP {n}）——请稍后重试。',
+  ),
+  meta404: T(
+    'Your homepage returned 404 — open it first to make sure it works.',
+    '网站首页打不开（404）——请先确认首页能正常访问。',
+  ),
+  meta403: T(
+    'Your homepage refused the visit (HTTP 403) — it may be behind a login or firewall; try again later.',
+    '网站首页拒绝访问（HTTP 403）——可能有登录或防火墙保护，请稍后重试。',
+  ),
+  metaHttp: T(
+    "Couldn't read your homepage (HTTP {n}) — try again later.",
+    '读取首页出错（HTTP {n}）——请稍后重试。',
+  ),
+  metaMissing: T(
+    "The tag isn't in your homepage <head>, or its content doesn't match — paste the tag as-is into your homepage's <head>.",
+    '首页 <head> 里没有这个标签，或内容与本次验证码不一致——请把标签原样加进网站首页 <head> 里。',
+  ),
+  metaOk: T('Meta tag matches ✓', 'Meta 标签一致 ✓'),
+  netTimeout: T('Timed out reaching your site — try again later.', '访问站点超时——请稍后重试。'),
+  netDns: T("Couldn't resolve the domain — check the domain spelling.", '域名解析失败——请检查域名拼写。'),
+  netConn: T(
+    "Couldn't connect to your site — it may be offline; try again later.",
+    '无法连接到你的站点——可能暂时离线，请稍后重试。',
+  ),
+};
 ---
 
 <section
@@ -65,7 +149,14 @@ const mDns = uiText(L.ui, 'verifyMethodDns', loc);
   data-label-check={runCheck}
   data-label-checking={checkingText}
   data-tpl-rate={rateTpl}
+  data-tpl-rate-check={rateCheckTpl}
+  data-tpl-expiry={expiryTpl}
   data-msg-error={errorText}
+  data-msg-expired={expiredMsg}
+  data-msg-http={httpMsg}
+  data-msg-unexpected={unexpectedMsg}
+  data-label-restart={restartLabel}
+  data-detail-map={JSON.stringify(detailCopy)}
   data-ok={okText}
   data-ok-note={okNote}
   data-fail-title={failTitle}
@@ -112,6 +203,8 @@ const mDns = uiText(L.ui, 'verifyMethodDns', loc);
   {/* method tabs + run check — revealed after verify/start succeeds */}
   <div class="v-steps" data-v-steps hidden>
     <p class="v-place">{placeNote}</p>
+    <p class="v-expiry" data-v-expiry hidden></p>
+    <p class="v-mix">{mixNote}</p>
 
     <div class="tabs" role="tablist" aria-label={methodsLabel}>
       <button class="tab mono" type="button" role="tab" id="vtab-file" aria-controls="vpanel-file" aria-selected="true" data-vtab="file">
@@ -182,6 +275,7 @@ const mDns = uiText(L.ui, 'verifyMethodDns', loc);
 
     <div class="v-actions">
       <button class="btn v-check" type="button" data-v-check>{runCheck}</button>
+      <button class="btn btn-ghost v-restart" type="button" data-v-restart hidden>{restartLabel}</button>
     </div>
 
     {/* result of the last check: green state or per-method checklist */}
@@ -270,6 +364,20 @@ const mDns = uiText(L.ui, 'verifyMethodDns', loc);
     font-size: 12px;
     line-height: 1.6;
     color: var(--text-3);
+  }
+  .v-expiry,
+  .v-mix {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--text-3);
+  }
+  .v-expiry[hidden] {
+    display: none;
+  }
+  .v-restart {
+    font-size: 12.5px;
+    padding: 6px 12px;
   }
 
   /* tabs (micro motion) */
@@ -473,7 +581,9 @@ const mDns = uiText(L.ui, 'verifyMethodDns', loc);
   for (const root of document.querySelectorAll<HTMLElement>('[data-verify]')) {
     const domain = root.dataset.domain ?? '';
     const startBtn = root.querySelector<HTMLButtonElement>('[data-v-start]');
+    const restartBtn = root.querySelector<HTMLButtonElement>('[data-v-restart]');
     const steps = root.querySelector<HTMLElement>('[data-v-steps]');
+    const expiryEl = root.querySelector<HTMLElement>('[data-v-expiry]');
     const checkBtn = root.querySelector<HTMLButtonElement>('[data-v-check]');
     const status = root.querySelector<HTMLElement>('[data-v-status]');
     const result = root.querySelector<HTMLElement>('[data-v-result]');
@@ -484,6 +594,60 @@ const mDns = uiText(L.ui, 'verifyMethodDns', loc);
     const attr = (name: string) => root.getAttribute(name) ?? '';
     let waitTimer = 0;
 
+    /** probe detail → plain language; unknown codes pass through unchanged */
+    const detailMap: Record<string, string> = (() => {
+      try {
+        return JSON.parse(attr('data-detail-map') || '{}');
+      } catch {
+        return {};
+      }
+    })();
+
+    function humanDetail(raw: unknown): string {
+      const s = String(raw ?? '');
+      if (!s) return s;
+      const exact: Record<string, string> = {
+        'file: token matched': detailMap.fileOk ?? s,
+        'file: content does not match token': detailMap.fileMismatch ?? s,
+        'dns: TXT record matched': detailMap.dnsOk ?? s,
+        'dns: no matching TXT record': detailMap.dnsNoRecord ?? s,
+        'meta: tag matched': detailMap.metaOk ?? s,
+        'meta: tag missing or content mismatch': detailMap.metaMissing ?? s,
+      };
+      if (exact[s]) return exact[s];
+      const m = /^(file|dns|meta):\s*([\s\S]+)$/.exec(s);
+      if (!m) return s;
+      const kind = m[1];
+      const rest = m[2] ?? '';
+      // `file: HTTP 404` … `dns: DoH HTTP 503` — the status sits at the tail
+      const http = /HTTP\s+(\d{3})$/.exec(rest);
+      if (http) {
+        const n = http[1]!;
+        const tpl =
+          kind === 'file'
+            ? n === '404'
+              ? detailMap.file404
+              : detailMap.fileHttp
+            : kind === 'meta'
+              ? n === '404'
+                ? detailMap.meta404
+                : n === '403'
+                  ? detailMap.meta403
+                  : detailMap.metaHttp
+              : detailMap.dnsHttp;
+        return tpl ? tpl.replace('{n}', n) : s;
+      }
+      const status = /^DoH status\s+(\d+)$/.exec(rest);
+      if (kind === 'dns' && status) {
+        return detailMap.dnsStatus ? detailMap.dnsStatus.replace('{n}', status[1]!) : s;
+      }
+      // network-layer failures from a probe's catch branch
+      if (/timeout|timed out|aborted/i.test(rest)) return detailMap.netTimeout ?? s;
+      if (/ENOTFOUND|EAI_AGAIN|getaddrinfo|EAI_NONAME|nxdomain/i.test(rest)) return detailMap.netDns ?? s;
+      if (/ECONN|fetch failed|unable to connect|network|socket|terminated/i.test(rest)) return detailMap.netConn ?? s;
+      return s;
+    }
+
     function say(msg: string, tone?: string) {
       if (!status) return;
       status.textContent = msg;
@@ -491,7 +655,8 @@ const mDns = uiText(L.ui, 'verifyMethodDns', loc);
       else delete status.dataset.tone;
     }
 
-    function rateCountdown(r: Response, body: any, onDone: () => void) {
+    function rateCountdown(r: Response, body: any, onDone: () => void, tpl?: string) {
+      const template = tpl || attr('data-tpl-rate');
       const until =
         toMs(body && body.nextAllowedAt) ||
         (Number(body && body.retryAfter) > 0 ? Date.now() + Number(body.retryAfter) * 1000 : 0) ||
@@ -509,7 +674,7 @@ const mDns = uiText(L.ui, 'verifyMethodDns', loc);
           onDone();
           return;
         }
-        say(attr('data-tpl-rate').replace('{t}', fmtClock(left)));
+        say(template.replace('{t}', fmtClock(left)));
       };
       paint();
       waitTimer = window.setInterval(paint, 1000);
@@ -602,11 +767,12 @@ const mDns = uiText(L.ui, 'verifyMethodDns', loc);
       }
     }
 
-    /* ── start: POST /api/v1/verify/start ── */
-    startBtn?.addEventListener('click', () => {
-      if (startBtn.disabled) return;
-      startBtn.disabled = true;
-      startBtn.textContent = attr('data-label-busy');
+    /* ── start / restart: POST /api/v1/verify/start (always mints a fresh token) ── */
+    function runStart(btn: HTMLButtonElement) {
+      if (btn.disabled) return;
+      const idleLabel = btn === startBtn ? attr('data-label-idle') : attr('data-label-restart');
+      btn.disabled = true;
+      btn.textContent = attr('data-label-busy');
       say('');
 
       fetch('/api/v1/verify/start', {
@@ -619,30 +785,60 @@ const mDns = uiText(L.ui, 'verifyMethodDns', loc);
           if (r.status >= 200 && r.status < 300 && body && body.methods) {
             fillMethods(body.methods);
             if (steps) steps.hidden = false;
-            startBtn.hidden = true;
+            if (startBtn) startBtn.hidden = true;
+            if (restartBtn) restartBtn.hidden = false;
+            // the clicked button returns to its own idle label (start hides itself)
+            btn.disabled = false;
+            btn.textContent = idleLabel;
             const desc = root.querySelector<HTMLElement>('.v-desc');
             if (desc) desc.hidden = true;
+            // a fresh token invalidates the previous result + status
+            if (result) result.hidden = true;
+            if (okBox) okBox.hidden = true;
+            if (failBox) failBox.hidden = true;
+            if (checksList) checksList.replaceChildren();
+            if (checkBtn) {
+              checkBtn.disabled = false;
+              checkBtn.textContent = attr('data-label-check');
+            }
+            // validity window: 7 days from issue (client-side from expiresAt)
+            const expMs = toMs(body.expiresAt) || Date.now() + 7 * 24 * 60 * 60 * 1000;
+            if (expiryEl) {
+              expiryEl.textContent = attr('data-tpl-expiry').replace(
+                '{t}',
+                new Date(expMs).toLocaleString(),
+              );
+              expiryEl.hidden = false;
+            }
             say('');
-            root.querySelector<HTMLButtonElement>('[data-v-check]')?.focus();
+            checkBtn?.focus();
             return;
           }
           if (r.status === 429) {
-            startBtn.textContent = attr('data-label-idle');
+            btn.textContent = idleLabel;
             rateCountdown(r, body, () => {
-              startBtn.disabled = false;
+              btn.disabled = false;
+              btn.textContent = idleLabel;
             });
             return;
           }
-          startBtn.disabled = false;
-          startBtn.textContent = attr('data-label-idle');
-          say(attr('data-msg-error'), 'error');
+          btn.disabled = false;
+          btn.textContent = idleLabel;
+          if (r.status >= 400) {
+            say(attr('data-msg-http').replace('{n}', String(r.status)), 'error');
+            return;
+          }
+          say(attr('data-msg-unexpected'), 'error');
         })
         .catch(() => {
-          startBtn.disabled = false;
-          startBtn.textContent = attr('data-label-idle');
+          btn.disabled = false;
+          btn.textContent = idleLabel;
           say(attr('data-msg-error'), 'error');
         });
-    });
+    }
+
+    startBtn?.addEventListener('click', () => runStart(startBtn));
+    restartBtn?.addEventListener('click', () => runStart(restartBtn));
 
     /* ── check: GET /api/v1/verify/check?domain= ── */
     function renderChecks(checks: any[]) {
@@ -667,7 +863,7 @@ const mDns = uiText(L.ui, 'verifyMethodDns', loc);
                 : method;
         const d = document.createElement('span');
         d.className = 'v-d';
-        d.textContent = String((c && c.detail) || '');
+        d.textContent = humanDetail((c && c.detail) || '');
         li.append(dot, m, d);
         checksList.append(li);
       }
@@ -711,17 +907,36 @@ const mDns = uiText(L.ui, 'verifyMethodDns', loc);
             return;
           }
           if (r.status === 429) {
-            rateCountdown(r, body, () => {
-              checkBtn.disabled = false;
-              checkBtn.textContent = attr('data-label-check');
-            });
+            // the button must not sit on “Checking…” while the window runs
+            checkBtn.disabled = false;
+            checkBtn.textContent = attr('data-label-check');
+            rateCountdown(
+              r,
+              body,
+              () => {
+                checkBtn.disabled = false;
+                checkBtn.textContent = attr('data-label-check');
+              },
+              attr('data-tpl-rate-check'),
+            );
             return;
           }
           checkBtn.disabled = false;
           checkBtn.textContent = attr('data-label-check');
-          say(attr('data-msg-error'), 'error');
+          if (r.status === 400 && body && body.error === 'no_pending_verification') {
+            // expired (7-day TTL) or already used — offer a real next step
+            if (restartBtn) restartBtn.hidden = false;
+            say(attr('data-msg-expired'), 'error');
+            return;
+          }
+          if (r.status >= 400) {
+            say(attr('data-msg-http').replace('{n}', String(r.status)), 'error');
+            return;
+          }
+          say(attr('data-msg-unexpected'), 'error');
         })
         .catch(() => {
+          // only a genuine network failure lands here
           checkBtn.disabled = false;
           checkBtn.textContent = attr('data-label-check');
           say(attr('data-msg-error'), 'error');

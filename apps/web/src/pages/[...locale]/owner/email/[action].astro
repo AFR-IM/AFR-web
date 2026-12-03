@@ -14,6 +14,18 @@ const locale = toLocale(routeLocale ?? preferredLanguage);
 const { ui } = getCatalog(locale);
 const recover = action === 'recover';
 const title = recover ? ui.ownerEmailLinkRecover : ui.ownerEmailLinkConfirm;
+// Inline bilingual copy for the novice-owner review (P1) — the i18n catalog
+// is owned elsewhere, so this page carries its own zh/en strings.
+const zh = locale === 'zh-CN';
+const introExtra = zh
+  ? '确认后你才能：接收评分变化通知、提交站方声明、更换邮箱——链接 24 小时内有效且只能使用一次。'
+  : 'Confirming unlocks score-change alerts, site statements and mailbox changes — the link is valid for 24 hours and can be used only once.';
+const failedText = zh
+  ? '这个链接可能已过期或已使用——请回到邮件重新点一次；若仍不行，请在站主面板重新发起邮箱验证。'
+  : 'This link may have expired or already been used — go back to the email and click it again; if it still fails, start the mailbox verification over from the owner panel.';
+const nextStep = zh
+  ? '下一步：打开站主管理，开启评分变化通知或提交站方声明。'
+  : 'Next: open the owner panel to turn on score-change alerts or submit a site statement.';
 const headers = Astro.response.headers;
 headers.set('Cache-Control', 'private, no-store');
 headers.set('Cloudflare-CDN-Cache-Control', 'no-store');
@@ -42,18 +54,18 @@ if (!valid) Astro.response.status = 404;
         data-invalid={ui.ownerEmailLinkInvalid}
         data-working={ui.ownerEmailLinkWorking}
         data-rate-limited={ui.ownerMailErrRateLimited}
-        data-failed={ui.ownerEmailLinkFailed}
+        data-failed={failedText}
         data-saved={ui.ownerMailTokenSaved}
         data-storage-unavailable={ui.ownerEmailLinkStorageUnavailable}
         data-copied={ui.copied}
         data-copy-manually={ui.ownerEmailLinkCopyManually}
       >
         <h1 data-heading tabindex="-1">{title}</h1>
-        <p data-intro>{recover ? ui.ownerEmailLinkRecoverHelp : ui.ownerEmailLinkConfirmHelp}</p>
+        <p data-intro>{recover ? ui.ownerEmailLinkRecoverHelp : ui.ownerEmailLinkConfirmHelp}{' '}{introExtra}</p>
         <noscript><p>{ui.ownerEmailLinkEnableScript}</p></noscript>
         <button type="button" data-redeem hidden>{title}</button>
         <p role="status" data-status></p>
-        <p data-result hidden>{recover ? ui.ownerEmailLinkRecovered : ui.ownerEmailLinkConfirmed} <strong data-domain></strong></p>
+        <p data-result hidden>{recover ? ui.ownerEmailLinkRecovered : ui.ownerEmailLinkConfirmed} <strong data-domain></strong>{' '}<span class="next-step">{nextStep}</span></p>
         <div data-copy-fallback hidden>
           <label for="manage-token">{ui.ownerMailTokenLabel}</label>
           <input id="manage-token" type="text" autocomplete="off" readonly spellcheck="false" data-manage-token />
@@ -108,6 +120,7 @@ if (!valid) Astro.response.status = 404;
   }
   button:disabled { opacity: .65; cursor: wait; }
   a { color: var(--brand-link); font-weight: 600; }
+  .next-step { display: block; margin-top: .4rem; font-weight: 400; color: var(--text-2); }
   :focus-visible { outline: 2px solid var(--brand-link); outline-offset: 3px; }
   [role="status"]:empty { margin: 0; }
 </style>

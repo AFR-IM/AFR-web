@@ -67,7 +67,10 @@ import {
 } from './admin-content.ts';
 import {
   readOwnerBoard,
+  readOwnerLifecycle,
   renderOwnerBoard,
+  renderOwnerLifecycle,
+  revokeOwnerLifecycle,
   setOwnerNotify,
   unbindOwnerEmail,
 } from './admin-owners.ts';
@@ -140,6 +143,7 @@ const NOTICES: Record<string, string> = {
   site_title_cleared: '标题覆盖已清除，读回快照标题。',
   owner_unbound: '站主邮箱已解绑，站主需重新完成三重门验证。',
   owner_notify_updated: '通知开关已更新（只改邮件偏好，不动绑定）。',
+  owner_lifecycle_revoked: '已撤销：未使用的记录已删除（已使用的记录保留）；审计 action = owner.token.revoke / owner.change.cancel。',
   retried: '该提交已重新入队。',
   site_status_updated: '站点状态已更新，原因已写入审计（action = site.status）。',
   reclassified: '批量重分类已应用。',
@@ -528,7 +532,10 @@ export async function handleAdmin(
           env.EMAIL_ENC_KEY,
         );
         const notice = NOTICES[(url.searchParams.get('notice') ?? '').trim()];
-        return page('站主邮箱处置', h`${notice ? adminAlert('ok', notice) : ''}${renderOwnerBoard(board)}`);
+        // The lifecycle trail (audit gap ⚠️12): token/challenge/recovery rows
+        // plus in-flight mailbox changes — timestamps only, never the secrets.
+        const lifecycle = await readOwnerLifecycle(db);
+        return page('站主邮箱处置', h`${notice ? adminAlert('ok', notice) : ''}${renderOwnerBoard(board)}${renderOwnerLifecycle(lifecycle, actor.canWrite)}`);
       }
       if (url.pathname === '/admin/commercial' && url.searchParams.get('format') === 'csv') {
         // Export the whole filtered list, not just the visible page; capped so
@@ -849,6 +856,22 @@ export async function handleAdmin(
         return errorPage('通知开关未保存', '域名不合法，或该域名没有已登记的邮箱绑定。', '/admin/content/owners');
       }
       return back('/admin/content/owners', result.result === 'replayed' ? 'replayed' : 'owner_notify_updated');
+    }
+
+    if (url.pathname === '/admin/content/owners/lifecycle') {
+      // Red lines: origin + canWrite above, request id claimed in the same
+      // batch, `changes` is always 0 on a write view — `landedCount` inside
+      // revokeOwnerLifecycle reads the audit row back.
+      const result = await revokeOwnerLifecycle(db, {
+        domain: form.get('domain') ?? '',
+        kind: form.get('kind') ?? '',
+        requestId,
+        subject: actor.subject,
+      });
+      if (result.result === 'conflict') {
+        return errorPage('撤销未执行', '域名不合法、类型不正确，或该域名没有可撤销的未使用记录 / 进行中的换绑。', '/admin/content/owners');
+      }
+      return back('/admin/content/owners', result.result === 'replayed' ? 'replayed' : 'owner_lifecycle_revoked');
     }
 
     if (url.pathname === '/admin/content/reclassify') {

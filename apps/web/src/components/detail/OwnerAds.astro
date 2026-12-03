@@ -23,6 +23,14 @@ const copy = {
   invalidId: t('Enter an ad order number in the form ad-<UUID>.', '请输入 ad-<UUID> 格式的广告订单号。'),
   storage: t('This browser could not save the application. Enable local storage before ordering.', '本浏览器无法保存申请。请允许本地存储后再下单。'),
   retryNote: t('The order may already exist. Save its number below. Retrying reuses this application.', '订单可能已创建。请保存下方订单号，重试会沿用本次申请。'),
+  created: t('Order created ({id}). ① Click the button below to pay with USDC; ② After payment it goes to manual review and goes live on schedule once approved. Save this order number to check it later.', '订单已创建（{id}）。① 点下方按钮用 USDC 完成付款；② 付款后进入人工审核，通过即按排期上线；请保存此单号以便查询'),
+  salesClosed: t('Ad sales are not open yet. Existing order numbers can still be checked here.', '广告销售暂未开放，已有单号仍可在此查询。'),
+  appeal: t('To appeal a rejection, contact us through the report entry on this page.', '审核未通过如需申诉，请通过本页的举报入口联系我们。'),
+  priceHint: t('Fixed 30-day price for this placement; extra months are priced as ×N. Delivery counts actual exposure and never changes organic rankings.', '此为该版位 30 天固定价，购买月数按 ×N 计价；展示期间按实际曝光计次，不影响自然排名'),
+  statsLine: t('Exposure {impressions} · Clicks {clicks} · CTR {ctr}', '曝光 {impressions} 次 · 点击 {clicks} 次 · 点击率 {ctr}'),
+  statsNote: t('Cumulative since the ad went live, recorded by the system per UTC day; CTR = clicks ÷ exposure.', '自广告上线起累计，由系统按 UTC 日记录；点击率 = 点击 ÷ 曝光'),
+  listStats: t('Exposure {impressions} · Clicks {clicks}', '曝光 {impressions} · 点击 {clicks}'),
+  viewShort: t('View details', '查看详情'),
   unavailable: t('This placement is no longer offered. You can still check your saved order.', '此广告位已停止销售，你仍可查询已保存的订单。'),
   readError: t('Could not read the order. Try checking again.', '暂时无法读取订单，请重试查询。'),
   paid: t('Payment confirmed', '已确认收款'),
@@ -39,6 +47,11 @@ const copy = {
     rejected: t('Rejected', '审核未通过'),
     cancelled: t('Cancelled', '已取消'),
   },
+  slots: {
+    'category-top': t('Category page', '分类页'),
+    'search-top': t('Search results', '搜索结果页'),
+    'home-supporter': t('Homepage supporter', '首页支持者'),
+  },
   errors: {
     ads_sales_closed: t('Ad sales are currently closed.', '广告自助购买目前已关闭。'),
     unauthorized: t('Confirm or restore your owner mailbox token above.', '请在上方确认站主邮箱或恢复管理令牌。'),
@@ -49,7 +62,11 @@ const copy = {
     slot_full: t('This placement is full. Try a different category, search phrase or slot.', '该广告位已满，请更换分类、搜索词或广告位。'),
     slot_unavailable: t('This placement is currently unavailable.', '该广告位目前不可用。'),
     ineligible_placement: t('This site or placement is not eligible.', '本站或所选广告位不符合投放条件。'),
-    not_found: t('Order not found. Check the order number and the owner token for this site.', '未找到订单，请核对订单号和本站管理令牌。'),
+    not_found: t('Order not found. Check that ① the number is complete and starts with “ad-”; ② you completed the owner mailbox confirmation above on this site (checking from another device needs a new confirmation).', '未找到订单。请确认：① 单号完整（ad- 开头）；② 已在此站完成上方邮箱确认（换设备查询需重新确认）'),
+    invalid_slot: t('Invalid placement parameter. Please choose again.', '版位参数无效，请重新选择。'),
+    invalid_term: t('The purchase term must be 1–12 months.', '购买期限需为 1–12 个月。'),
+    unknown_domain: t('This domain is not listed yet. Submit it for inclusion first.', '该域名尚未收录，请先提交收录。'),
+    rate_limited: t('Today\u2019s order limit has been reached. Please try again later.', '今日下单次数已达上限，请稍后再试。'),
     billing_not_configured: t('Checkout is temporarily unavailable.', '付款服务暂不可用。'),
     request_conflict: t('This order differs from the saved application. Check its status first.', '已有订单与保存的申请不一致，请先查询订单状态。'),
   },
@@ -63,11 +80,12 @@ const copy = {
   data-domain={domain}
   data-locale={lang}
   data-copy={JSON.stringify(copy)}
-  hidden
   aria-labelledby="owner-ads-title"
 >
   <h2 id="owner-ads-title">{t('Advertising', '广告投放')}</h2>
-  <form class="oa-group" data-oa-apply hidden>
+  <p class="oa-intro">{t('Create sponsored placements for this site and track payment and delivery below.', '为本站创建推广订单，并在下方跟踪每笔订单的付款与投放状态。')}</p>
+  <p class="oa-note" data-oa-sales-note hidden></p>
+  <form class="oa-group" data-oa-apply>
     <fieldset data-oa-fields disabled>
       <label for="oa-slot">{t('Placement', '广告位')}</label>
       <select id="oa-slot" data-oa-slot required>
@@ -95,7 +113,10 @@ const copy = {
         {Array.from({ length: 12 }, (_, i) => <option value={i + 1}>{i + 1}</option>)}
       </select>
     </fieldset>
-    <p class="oa-price" data-oa-price></p>
+    <p class="oa-price-row">
+      <span class="oa-price" data-oa-price></span>
+      <small class="oa-hint" data-oa-price-hint hidden></small>
+    </p>
     <p>{t('Pay in USDC on Base. Creating an order moves no funds. To pay, open AIPAY checkout and confirm there.', '使用 Base 链上的 USDC。创建订单不会转移资金，需打开 AIPAY 付款页并确认后才会支付。')}</p>
     <p>{t('Every ad goes through manual review after payment. Refunds are currently unavailable. Buying exposure never changes scores, grades or rankings.', '付款后须人工审核。目前没有退款通道。购买曝光不影响评分、等级或自然排名。')}</p>
     <div class="oa-actions">
@@ -107,6 +128,11 @@ const copy = {
 
   <div class="oa-group oa-track" data-oa-track hidden>
     <p data-oa-locked hidden><a href="#owner-mailbox-title">{copy.errors.unauthorized}</a></p>
+    <div class="oa-list" data-oa-list hidden>
+      <h3>{t('My ad orders', '我的广告订单')}</h3>
+      <ul data-oa-list-items></ul>
+      <p data-oa-list-empty hidden>{t('No ad orders yet.', '暂无广告订单。')}</p>
+    </div>
     <form class="oa-group" data-oa-lookup hidden>
       <label for="oa-order-id">{t('Ad order number', '广告订单号')}</label>
       <input id="oa-order-id" class="mono" data-oa-order-id type="text" maxlength="39" autocomplete="off" spellcheck="false" required />
@@ -122,6 +148,11 @@ const copy = {
       <dt>{t('Placement starts', '排期开始')}</dt><dd data-oa-starts></dd>
       <dt>{t('Placement ends', '排期到期')}</dt><dd data-oa-ends></dd>
     </dl>
+    <p class="oa-stats" data-oa-stats hidden>
+      <span data-oa-stats-line></span>
+      <small class="oa-hint" data-oa-stats-note></small>
+    </p>
+    <p class="oa-note" data-oa-appeal hidden></p>
     <p data-oa-order-message class="oa-message" role="status"></p>
     <p data-oa-pay-missing hidden>{copy.checkoutUnavailable}</p>
     <div class="oa-group" data-oa-pay hidden>
@@ -148,6 +179,24 @@ const copy = {
   }
   .oa h2 { margin: 0; font-size: 15px; color: var(--text-1); }
   .oa p { margin: 0; }
+  .oa-intro, .oa-note { color: var(--text-2); }
+  .oa-price-row { display: grid; gap: 2px; }
+  .oa-hint { display: block; color: var(--text-2); font-size: 12px; font-weight: 400; }
+  .oa-stats { display: grid; gap: 2px; }
+  .oa-list { display: grid; gap: 6px; }
+  .oa-list h3 { margin: 0; font-size: 13px; color: var(--text-1); }
+  .oa-list ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+  .oa :global(.oa-row) {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    padding: 6px 8px; background: var(--bg-ink);
+    border: 1px solid var(--line); border-radius: var(--r-1);
+  }
+  .oa :global(.oa-row .oa-chip) {
+    padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px;
+    background: var(--bg-surface); color: var(--text-1); font-size: 12px;
+  }
+  .oa :global(.oa-row .oa-row-stats) { color: var(--text-2); }
+  .oa :global(.oa-row .btn) { margin-left: auto; }
   .oa-group, .oa fieldset { display: grid; gap: 6px; }
   .oa fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
   .oa input, .oa select {
@@ -181,9 +230,11 @@ const copy = {
   type Order = {
     orderId: string; status: string; paid: boolean; checkoutUrl?: string; expiresAt: string | null;
     startsAt: string | null; endsAt: string | null; amount: string; asset: string; chainKey: string; termDays: number;
+    impressions?: number; clicks?: number;
   };
 
-  const API = 'https://afr.im/api/v1/ads';
+  // Relative path: the page is always served from the afr.im origin.
+  const API = '/api/v1/ads';
   const SLOTS: readonly Slot[] = ['category-top', 'search-top', 'home-supporter'];
   const ORDER_QUERY = 'orderId';
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -250,7 +301,9 @@ const copy = {
 
   for (const root of document.querySelectorAll<HTMLElement>('[data-owner-ads]')) {
     const domain = root.dataset.domain!;
-    const copy = JSON.parse(root.dataset.copy!) as Record<string, string> & { states: Record<string, string>; errors: Record<string, string> };
+    const copy = JSON.parse(root.dataset.copy!) as Record<string, string> & {
+      states: Record<string, string>; errors: Record<string, string>; slots: Record<string, string>;
+    };
     const get = <T extends HTMLElement = HTMLElement>(name: string) => root.querySelector<T>(`[data-oa-${name}]`)!;
     const apply = get<HTMLFormElement>('apply');
     const fields = get<HTMLFieldSetElement>('fields');
@@ -289,6 +342,9 @@ const copy = {
       (replay?.stage === 'retry' ? merchantId(replay.input) : '') || parseId(readStorage(orderKey)) ||
       (replay?.stage === 'created' ? merchantId(replay.input) : '');
     let order: Order | null = null;
+    // null = the list endpoint has not answered yet (older workers have none).
+    let orders: Partial<Order>[] | null = null;
+    let orderListVersion = 0;
     let salesOpen = false;
     let offerVersion = 0;
     let submitting = false;
@@ -357,16 +413,24 @@ const copy = {
       category.required = slot.value === 'category-top';
       keyword.required = slot.value === 'search-top';
       fields.disabled = !canApply || frozen;
-      apply.hidden = !canApply;
+      // Shell copy: sales closed (or no offer) explains itself; without a
+      // token the honest reason is the mailbox confirmation above.
+      get('sales-note').hidden = canApply;
+      get('sales-note').textContent = canApply ? '' : hasToken ? copy.salesClosed : copy.errors.unauthorized;
       submit.disabled = !canApply || submitting || reading || (!created && !offer);
       submit.textContent = submitting ? copy.creating : created ? copy.view : retrying ? copy.retry : copy.create;
       again.hidden = !created;
       again.disabled = submitting || reading;
-      get('price').textContent = canApply && retrying && !offer ? copy.unavailable :
+      const priceText = canApply && retrying && !offer ? copy.unavailable :
         canApply && offer && !frozen
           ? `${money(offer.amount)} / ${offer.term_days} ${copy.days} · ${copy.total}: ${money(offer.amount * Number(months.value))}` : '';
+      get('price').textContent = priceText;
+      get('price-hint').hidden = !priceText;
+      get('price-hint').textContent = priceText ? `ⓘ ${copy.priceHint}` : '';
 
-      get('track').hidden = !knownId && !canApply;
+      get('track').hidden = !knownId && !hasToken;
+      get('list').hidden = !hasToken || orders === null;
+      get('list-empty').hidden = orders === null || orders.length > 0;
       lookup.hidden = !hasToken;
       get('locked').hidden = hasToken;
       orderInput.disabled = submitting || reading;
@@ -380,6 +444,18 @@ const copy = {
       get('paid').textContent = current ? (current.paid ? copy.paid : copy.unpaid) : '';
       get('starts').textContent = date(current?.startsAt ?? null);
       get('ends').textContent = date(current?.endsAt ?? null);
+      // The impressions/clicks pair only exists on newer order projections.
+      const stats = current && typeof current.impressions === 'number' && typeof current.clicks === 'number' ? current : null;
+      get('stats').hidden = !stats;
+      get('stats-line').textContent = stats
+        ? copy.statsLine
+          .replace('{impressions}', number.format(stats.impressions))
+          .replace('{clicks}', number.format(stats.clicks))
+          .replace('{ctr}', stats.impressions > 0 ? `${((stats.clicks / stats.impressions) * 100).toFixed(2)}%` : '—')
+        : '';
+      get('stats-note').textContent = stats ? copy.statsNote : '';
+      get('appeal').hidden = current?.status !== 'rejected';
+      get('appeal').textContent = current?.status === 'rejected' ? copy.appeal : '';
       const link = salesOpen && !submitting ? checkoutFor(current) : '';
       get('pay').hidden = !link;
       get('pay-missing').hidden = !salesOpen || current?.status !== 'pending' || current.paid || !!link;
@@ -387,8 +463,7 @@ const copy = {
       get('pay-expires').textContent = link && current ? date(current.expiresAt) : '';
       if (link) checkout.href = link;
       else checkout.removeAttribute('href');
-      root.hidden = !canApply && !knownId && !applyMessage.textContent;
-      if (anchorPending && !root.hidden) {
+      if (anchorPending) {
         anchorPending = false;
         root.scrollIntoView();
       }
@@ -414,6 +489,73 @@ const copy = {
         }
       } catch { /* Fail closed if the public offer response is unavailable. */ }
       finally { render(); }
+    }
+
+    // Compact rows for the owner's own orders: id · placement · status chip ·
+    // schedule · exposure/clicks · a button that reuses the lookup flow.
+    function paintOrders(items: Partial<Order>[]) {
+      orders = items;
+      const rows = items.map((entry) => {
+        const row = document.createElement('li');
+        row.className = 'oa-row';
+        const id = document.createElement('span');
+        id.className = 'mono';
+        id.textContent = entry.orderId ?? '';
+        row.appendChild(id);
+        const place = document.createElement('span');
+        place.textContent = typeof entry.slot === 'string' && Object.hasOwn(copy.slots, entry.slot)
+          ? copy.slots[entry.slot] : copy.unknown;
+        row.appendChild(place);
+        const chip = document.createElement('span');
+        chip.className = 'oa-chip';
+        chip.textContent = typeof entry.status === 'string' && Object.hasOwn(copy.states, entry.status)
+          ? copy.states[entry.status] : copy.unknown;
+        row.appendChild(chip);
+        const span = document.createElement('span');
+        span.className = 'oa-row-dates';
+        span.textContent = `${date(entry.startsAt ?? null)} → ${date(entry.endsAt ?? null)}`;
+        row.appendChild(span);
+        if (typeof entry.impressions === 'number' && typeof entry.clicks === 'number') {
+          const stats = document.createElement('span');
+          stats.className = 'oa-row-stats';
+          stats.textContent = copy.listStats
+            .replace('{impressions}', number.format(entry.impressions))
+            .replace('{clicks}', number.format(entry.clicks));
+          row.appendChild(stats);
+        }
+        const view = document.createElement('button');
+        view.type = 'button';
+        view.className = 'btn btn-ghost';
+        view.textContent = copy.viewShort;
+        view.addEventListener('click', () => {
+          if (submitting || reading) return;
+          const picked = parseId(entry.orderId ?? '');
+          if (picked) void checkOrder(picked);
+        });
+        row.appendChild(view);
+        return row;
+      });
+      get('list-items').replaceChildren(...rows);
+    }
+
+    async function loadOrders() {
+      const owner = token();
+      if (!owner) return;
+      const version = ++orderListVersion;
+      try {
+        const res = await jsonRequest(`/orders?domain=${encodeURIComponent(domain)}`, owner);
+        // 401/404/5xx mean the worker has no list route yet: degrade silently
+        // to the manual order-number lookup below.
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (version !== orderListVersion || loadToken() !== owner) return;
+        const items = Array.isArray(data?.orders)
+          ? data.orders.filter((entry: Partial<Order> | null) => !!entry && typeof entry.orderId === 'string')
+          : null;
+        if (!items) return;
+        paintOrders(items);
+        render();
+      } catch { /* Network failure: keep the manual lookup path only. */ }
     }
 
     async function checkOrder(id: string) {
@@ -450,6 +592,7 @@ const copy = {
     function refresh() {
       if (!token()) { render(); return; }
       void loadOffers();
+      void loadOrders();
       if (knownId) void checkOrder(knownId);
     }
     function restoreAccess(force = false) {
@@ -459,6 +602,8 @@ const copy = {
         observedToken = next;
         deniedToken = '';
         order = null;
+        orders = null;
+        ++orderListVersion;
         applyMessage.textContent = next && replay?.stage === 'retry' ? copy.retryNote : '';
       }
       refresh();
@@ -515,6 +660,8 @@ const copy = {
           acceptOrder(result, true);
           if (loadToken() !== owner) order = null;
           orderMessage.textContent = '';
+          applyMessage.textContent = copy.created.replace('{id}', result.orderId);
+          void loadOrders();
           return;
         }
         const code = res.status === 401 ? 'unauthorized' : data?.error;

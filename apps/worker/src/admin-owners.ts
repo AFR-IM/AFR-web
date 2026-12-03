@@ -6,14 +6,18 @@
 //   1. unbind   — delete the confirmed binding; the owner walks the three
 //                 gates again before the mailbox answers anything;
 //   2. notify   — flip the score-change mail preference only;
-//   3. history  — read-only timeline of challenges and recoveries.
+//   3. history  — read-only timeline of challenges and recoveries;
+//   4. lifecycle — revoke the *unused* verification / challenge / recovery
+//                 rows of one domain and cancel a pending mailbox change
+//                 (coverage audit gap 12), each audited once.
 //
 // What this page never does: mint or reset a management token, render a
 // mailbox in plaintext (the address is decrypted only to be masked with the
 // shared helper, and an unreadable row degrades to `***`), or touch the
 // append-only audit trail. Every write is a write-only view + INSTEAD OF
-// trigger (migrations/admin-owner-email.sql): the business write, its audit
-// row and the request-id reservation travel in one `db.batch`.
+// trigger (migrations/admin-owner-email.sql, migrations/admin-owner-lifecycle.sql):
+// the business write, its audit row and the request-id reservation travel in
+// one `db.batch`.
 
 import { html } from 'hono/html';
 import type { HtmlEscapedString } from 'hono/utils/html';
@@ -28,6 +32,7 @@ import {
   adminForm,
   adminNav,
   adminPanel,
+  adminStat,
   adminTable,
 } from './admin-ui.ts';
 import type { Db, SqlParam } from './db.ts';
@@ -187,6 +192,86 @@ export async function readOwnerBoard(
 }
 
 // ---------------------------------------------------------------------------
+// Owner lifecycle board (coverage audit gap 12)
+// ---------------------------------------------------------------------------
+
+/** One row of the three token tables as the lifecycle board shows it — the
+ * token / hash columns are never selected, only facts and timestamps. */
+export interface OwnerLifecycleTokenRow {
+  domain: string;
+  created_at: string | null;
+  expires_at: string | null;
+  used_at: string | null;
+}
+
+/** The recent rows of one token family plus how many are revocable *now*. */
+export interface OwnerLifecycleSection {
+  rows: OwnerLifecycleTokenRow[];
+  /** Unused AND unexpired — what a revoke would actually remove right now. */
+  active: number;
+}
+
+/** A mailbox change the owner started but has not confirmed yet. */
+export interface OwnerLifecyclePendingRow {
+  domain: string;
+  verify_expires_at: string | null;
+}
+
+export interface OwnerLifecycleBoard {
+  verify: OwnerLifecycleSection;
+  challenge: OwnerLifecycleSection;
+  recovery: OwnerLifecycleSection;
+  pending: OwnerLifecyclePendingRow[];
+}
+
+/** Rows per token family on the lifecycle board (same window as history). */
+const LIFECYCLE_LIMIT = 20;
+
+/** The three token tables this board reads — a closed set, never request input. */
+type LifecycleTable = 'verify_tokens' | 'email_challenges' | 'owner_mailbox_recoveries';
+
+async function readLifecycleSection(
+  db: Db,
+  table: LifecycleTable,
+  now: string,
+): Promise<OwnerLifecycleSection> {
+  const rows = await db
+    .prepare(
+      `SELECT domain, created_at, expires_at, used_at FROM ${table}
+       ORDER BY (created_at IS NULL), created_at DESC LIMIT ?`,
+    )
+    .all<OwnerLifecycleTokenRow>(LIFECYCLE_LIMIT);
+  const active = await db
+    .prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE used_at IS NULL AND expires_at > ?`)
+    .get<{ n: number }>(now);
+  return { rows, active: Number(active?.n ?? 0) };
+}
+
+/**
+ * The lifecycle board: the three token families (recent rows + how many are
+ * still unused and unexpired) and every pending mailbox change.
+ *
+ * Red line: only domains, timestamps and counts are read — never a token, a
+ * challenge hash, an email cipher or a token hash, so nothing returned here
+ * can leak material the public API keeps secret.
+ */
+export async function readOwnerLifecycle(db: Db): Promise<OwnerLifecycleBoard> {
+  const now = new Date().toISOString();
+  const [verify, challenge, recovery, pending] = await Promise.all([
+    readLifecycleSection(db, 'verify_tokens', now),
+    readLifecycleSection(db, 'email_challenges', now),
+    readLifecycleSection(db, 'owner_mailbox_recoveries', now),
+    db
+      .prepare(
+        `SELECT domain, verify_expires_at FROM owner_emails
+         WHERE pending_email_cipher IS NOT NULL ORDER BY domain`,
+      )
+      .all<OwnerLifecyclePendingRow>(),
+  ]);
+  return { verify, challenge, recovery, pending };
+}
+
+// ---------------------------------------------------------------------------
 // Writes
 // ---------------------------------------------------------------------------
 
@@ -331,6 +416,61 @@ export async function setOwnerNotify(
   return { result: 'applied', changed: true };
 }
 
+/** What a lifecycle disposal may target. `pending_change` cancels a rebind. */
+const LIFECYCLE_KINDS = ['verify', 'challenge', 'recovery', 'pending_change'] as const;
+export type OwnerLifecycleKind = (typeof LIFECYCLE_KINDS)[number];
+
+/**
+ * Revoke the unused owner tokens of one domain (`verify` / `challenge` /
+ * `recovery`) or cancel its pending mailbox change (`pending_change`).
+ *
+ * Permission-shrinking only: the trigger deletes *unused* rows of the named
+ * domain in exactly one table and writes the audit row in the same statement;
+ * a domain with nothing to revoke conflicts without an audit row. The request
+ * id is claimed by the same batch, so a retry answers `replayed` rather than
+ * acting twice.
+ */
+export async function revokeOwnerLifecycle(
+  db: Db,
+  input: { domain: string; kind: string; requestId: string; subject: string },
+): Promise<{ result: 'ok' | 'conflict' | 'replayed' }> {
+  const requestId = normalizeRequestId(input.requestId);
+  const subject = normalizeSubject(input.subject);
+  const domain = normalizeDomain(String(input.domain ?? ''));
+  const kind = String(input.kind ?? '');
+  if (!requestId || !subject || !domain) return { result: 'conflict' };
+  if (!(LIFECYCLE_KINDS as readonly string[]).includes(kind)) return { result: 'conflict' };
+
+  if (await requestReserved(db, requestId)) return { result: 'replayed' };
+
+  const action = kind === 'pending_change' ? 'owner.change.cancel' : 'owner.token.revoke';
+  const writes: { sql: string; params: SqlParam[] }[] = [
+    reserveRequestStatement({ requestId, action, subject }),
+    kind === 'pending_change'
+      ? {
+          sql: `INSERT INTO admin_owner_change_cancel (request_id, subject, domain)
+                VALUES (?, ?, ?)`,
+          params: [requestId, subject, domain],
+        }
+      : {
+          sql: `INSERT INTO admin_owner_token_revoke (request_id, subject, domain, kind)
+                VALUES (?, ?, ?, ?)`,
+          params: [requestId, subject, domain, kind],
+        },
+  ];
+  try {
+    await db.batch(writes);
+  } catch (error) {
+    if (isReplayViolation(error) && (await requestReserved(db, requestId))) {
+      return { result: 'replayed' };
+    }
+    throw error;
+  }
+  // The trigger's audit row is the proof the revoke really matched rows.
+  if ((await landedCount(db, requestId, action)) !== 1) return { result: 'conflict' };
+  return { result: 'ok' };
+}
+
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
@@ -429,4 +569,72 @@ function notifyForm(entry: OwnerMailboxRow): HtmlEscapedString {
     undefined,
     'neutral',
   );
+}
+
+/** The revoke form of one token row: domain + kind as hidden fields. */
+function lifecycleRevokeForm(domain: string, kind: OwnerLifecycleKind, label: string): HtmlEscapedString {
+  return adminForm(
+    '/admin/content/owners/lifecycle',
+    crypto.randomUUID(),
+    h`<input type="hidden" name="domain" value="${domain}">
+      <input type="hidden" name="kind" value="${kind}">`,
+    label,
+    undefined,
+    'danger',
+  );
+}
+
+/**
+ * The `/admin/content/owners/lifecycle` body: the three token families and
+ * the pending changes. `canWrite` draws the same privacy line as the rest of
+ * the console — a reader gets the facts, only a writer gets the forms, and
+ * nobody ever gets a token, a hash or a cipher.
+ */
+export function renderOwnerLifecycle(board: OwnerLifecycleBoard, canWrite: boolean): HtmlEscapedString {
+  const tokenSection = (
+    title: string,
+    kind: 'verify' | 'challenge' | 'recovery',
+    section: OwnerLifecycleSection,
+  ): HtmlEscapedString => {
+    const rows = section.rows.map(entry => h`<tr>
+      <th scope="row">${entry.domain}</th>
+      <td>${entry.created_at ?? ''}</td>
+      <td>${entry.expires_at ?? ''}</td>
+      <td>${entry.used_at ? '已使用' : '未使用'}</td>
+      ${canWrite ? h`<td>${lifecycleRevokeForm(entry.domain, kind, '撤销')}</td>` : ''}
+    </tr>`);
+    const headers = canWrite
+      ? ['域名', '创建', '过期', '状态', '处置']
+      : ['域名', '创建', '过期', '状态'];
+    return adminPanel(
+      title,
+      h`${adminStat('未用且未过期', String(section.active))}
+        ${adminTable(
+          headers,
+          rows,
+          `最近 ${LIFECYCLE_LIMIT} 条（按创建时间倒序）；只撤销未使用的；已使用的记录保留。`,
+        )}`,
+    );
+  };
+
+  const pendingRows = board.pending.map(entry => h`<tr>
+    <th scope="row">${entry.domain}</th>
+    <td>${entry.verify_expires_at ?? ''}</td>
+    ${canWrite ? h`<td>${lifecycleRevokeForm(entry.domain, 'pending_change', '撤销换绑')}</td>` : ''}
+  </tr>`);
+  const pending = adminPanel(
+    '待确认的换绑',
+    h`${adminStat('待撤销换绑', String(board.pending.length))}
+      ${adminTable(
+        canWrite ? ['域名', '换绑验证过期', '处置'] : ['域名', '换绑验证过期'],
+        pendingRows,
+        '站主发起了换绑但还没点邮件确认；撤销后新地址作废，已验证的邮箱不变。',
+      )}`,
+  );
+
+  return h`${adminAlert('warn', '只撤销未使用的；已使用的记录保留。撤销是收权限的操作：站主要重新验证/找回，已走过的验证不会被抹掉。')}
+    ${tokenSection('域名验证令牌（verify）', 'verify', board.verify)}
+    ${tokenSection('邮箱挑战（challenge）', 'challenge', board.challenge)}
+    ${tokenSection('令牌找回（recovery）', 'recovery', board.recovery)}
+    ${pending}`;
 }

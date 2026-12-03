@@ -46,6 +46,7 @@ export interface AdOrder {
   orderId: string;
   adId: number;
   domain: string;
+  slot: AdSlot;
   reference: string | null;
   checkoutUrl?: string;
   expiresAt: string | null;
@@ -57,6 +58,9 @@ export interface AdOrder {
   paid: boolean;
   startsAt: string | null;
   endsAt: string | null;
+  /** Counters from the ads row (COALESCE to 0): the advertiser's own stats. */
+  impressions: number;
+  clicks: number;
 }
 
 export interface AdOffer {
@@ -97,6 +101,8 @@ interface CheckoutRow {
   checkout_expires_at: string | null;
   review_note: string | null;
   reviewed_at: string | null;
+  impressions: number | null;
+  clicks: number | null;
 }
 
 type OrderResult = { ok: true; status: 200 | 201; order: AdOrder } | Failure;
@@ -171,10 +177,11 @@ function orderStatus(row: Pick<CheckoutRow, 'status' | 'checkout_closed' | 'bill
 function projectOrder(row: CheckoutRow, stamp: string): AdOrder {
   const status = orderStatus(row, stamp);
   return {
-    orderId: row.merchant_order_id, adId: row.id, domain: row.domain, reference: row.aipay_reference,
+    orderId: row.merchant_order_id, adId: row.id, domain: row.domain, slot: row.slot, reference: row.aipay_reference,
     ...(status === 'pending' && row.billing_status === 'pending' && row.checkout_url ? { checkoutUrl: row.checkout_url } : {}),
     expiresAt: row.checkout_expires_at, amount: row.amount, asset: row.asset, chainKey: row.chain_key,
     termDays: row.term_days, paid: !!row.paid, status, startsAt: row.starts_at, endsAt: row.ends_at,
+    impressions: Number(row.impressions ?? 0), clicks: Number(row.clicks ?? 0),
   };
 }
 
@@ -188,6 +195,31 @@ export async function readAdOrder(db: Db, orderId: string, manageToken: string |
   const row = await checkout(db, orderId.toLowerCase());
   if (!row || !await ownerOwnsDomain(db, row.domain, manageToken)) return fail(404, 'not_found');
   return { ok: true, status: 200, order: projectOrder(row, now.toISOString()) };
+}
+
+type OrderListResult = { ok: true; status: 200; orders: AdOrder[] } | Failure;
+
+/** Every order filed under one domain, newest first, for the advertiser's own
+ * dashboard. The token is checked exactly like readAdOrder: it is compared by
+ * hash against the verified owner mailbox of the domain (ownerOwnsDomain), so
+ * a missing token answers 401, a bad domain string 400 and a token that does
+ * not own the domain 404 — the same indistinguishable not_found as a single
+ * order read. Each row returns the identical projectOrder projection. */
+export async function readAdOrders(db: Db, domain: string, manageToken: string | null,
+  now = new Date()): Promise<OrderListResult> {
+  if (!manageToken?.trim()) return fail(401, 'unauthorized');
+  const requested = typeof domain === 'string' ? normalizeDomain(domain) : null;
+  if (!requested) return fail(400, 'invalid_domain');
+  if (!await ownerOwnsDomain(db, requested, manageToken)) return fail(404, 'not_found');
+  // Orders are filed under the directory key the application resolved
+  // (resolveSiteKey), which is either the requested form or its registered
+  // form — cover both in one query.
+  const subject = await resolveSiteKey(db, requested);
+  const stamp = now.toISOString();
+  const rows = await db.prepare(
+    'SELECT * FROM ad_checkout_state WHERE domain IN (?, ?) ORDER BY created_at DESC, id DESC',
+  ).all<CheckoutRow>(requested, subject ?? requested);
+  return { ok: true, status: 200, orders: rows.map(row => projectOrder(row, stamp)) };
 }
 
 export async function createAdOrder(db: Db, { input, manageToken, env, fetchImpl, now = new Date() }: {
