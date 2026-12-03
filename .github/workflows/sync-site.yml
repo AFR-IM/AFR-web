@@ -2,8 +2,16 @@
 # (repository_dispatch "scan-done" from scan.yml, sent after the data push)
 # or run manually via workflow_dispatch.
 #
-# Flow: data checkout -> fetch-data -> sitemap -> npm ci -> astro build
-#       -> wrangler deploy (static assets + routes for afr.im).
+# Flow: data checkout -> npm ci -> D1 schema check -> API worker deploy
+#       -> fetch-data (reads the freshly deployed API) -> checks/sitemap
+#       -> astro build -> D1 sync -> wrangler deploy (static assets + routes).
+#
+# The API worker is deployed BEFORE fetch-data on purpose: fetch-data reads
+# the live API (stats, category/title overrides, claims, charity ledger), so
+# building against the previous worker made every API contract change
+# invisible on the homepage until a second sync-site dispatch (observed
+# with the platform block, 2026-12-02). The D1 sync stays behind every data
+# check — a bad data checkout still cannot reach the database.
 #
 # Required repository secrets (Settings -> Secrets and variables -> Actions):
 #   DATA_REPO_TOKEN  PAT with read access to AFR-IM/AFR-data.
@@ -85,6 +93,35 @@ jobs:
             echo "- Data: \`$data_sha\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # node_modules first: the D1 steps below shell out to the workspace
+      # wrangler (npx --no-install). The data checks that used to run before
+      # the install are dependency-free, so moving the install up costs
+      # nothing but unlocks the deploy.
+      - name: Install dependencies
+        run: npm ci
+
+      # The API worker queries the owner-mailbox columns the staging migration
+      # added — refuse to deploy a worker the database cannot serve. (This
+      # check used to sit with the restore point, AFTER the build.)
+      - name: Check the D1 schema before deploying the API Worker
+        working-directory: apps/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: |
+          npx --no-install wrangler d1 execute DB --remote --command \
+            'SELECT pending_email_cipher, pending_email_hash FROM owner_emails LIMIT 0' --json > /dev/null
+
+      # Deploy the API before fetch-data — see the flow comment at the top.
+      # CI (the test job) already validated this worker code; the additive
+      # fields contract keeps the currently live site working against it.
+      - name: Deploy API Worker with pinned sync support
+        working-directory: apps/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: bash ../../scripts/deploy-release-worker.sh afr-api
+
       # Build-time JSON payloads; the data repo is the single source of truth.
       # Script-relative paths, so it runs fine from the repo root.
       - name: Generate site data from the latest scans and public stats snapshot
@@ -114,9 +151,6 @@ jobs:
       # hreflang pair) — a broken sitemap is invisible to every test.
       - name: Check the sitemap (index, shards, caps, alternates)
         run: node scripts/check-sitemap.mjs --release
-
-      - name: Install dependencies
-        run: npm ci
 
       # Per-site OG score cards (gitignored build artifacts) — must exist
       # before astro build: detail pages probe public/og/sites/<domain>.png to
@@ -160,7 +194,11 @@ jobs:
       - name: Check deployable assets for both Workers
         run: node scripts/check-worker-assets.mjs apps/web/dist apps/og-worker/assets
 
-      - name: Record D1 restore point and check schema
+      # Restore point for the sync below: kept immediately before the D1
+      # writes so a failed sync can be rolled back without losing the rows
+      # (beacon, admin, webhook) written in between. The schema check that
+      # used to share this step moved up, next to the API worker deploy.
+      - name: Record D1 restore point
         working-directory: apps/worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
@@ -169,15 +207,6 @@ jobs:
           set -euo pipefail
           bookmark=$(npx --no-install wrangler d1 time-travel info DB --json | jq -er '.bookmark | strings | select(length > 0)')
           echo "- D1 pre-sync bookmark: \`$bookmark\`" >> "$GITHUB_STEP_SUMMARY"
-          npx --no-install wrangler d1 execute DB --remote --command \
-            'SELECT pending_email_cipher, pending_email_hash FROM owner_emails LIMIT 0' --json > /dev/null
-
-      - name: Deploy API Worker with pinned sync support
-        working-directory: apps/worker
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-        run: bash ../../scripts/deploy-release-worker.sh afr-api
 
       - name: Sync D1 from the same data checkout
         env:
