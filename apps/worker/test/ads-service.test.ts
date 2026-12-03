@@ -46,7 +46,7 @@ async function fixture() {
       (merchant_order_id, event_key, source, event_type, payload_sha256, before_status, after_status, created_at)
       VALUES (?, ?, 'webhook', ?, 'hash', 'pending', ?, ?)`).run(order.orderId, crypto.randomUUID(), `order.${status}`, status, now.toISOString());
   };
-  const decide = (id: number, decision: AdDecision, opts: { startsAt?: string; requestId?: string; now?: Date } = {}) =>
+  const decide = (id: number, decision: AdDecision, opts: { startsAt?: string; requestId?: string; now?: Date; note?: string } = {}) =>
     moderateAd(db, { id, decision, now, requestId: crypto.randomUUID(), subject: 'local:fixture@example.com', note: '审核记录', ...opts });
   return { raw, db, fetchImpl, calls, create, buy, settle, decide };
 }
@@ -275,22 +275,32 @@ it('accepts reports for a known placement within the day limit and escapes dashb
 });
 
 it('projects impressions and clicks on a read order and lists one domain newest first', async () => {
-  const { db, raw, create, buy, fetchImpl } = await fixture();
+  const { db, raw, create, buy, settle, decide, fetchImpl } = await fixture();
   const first = await buy();
   raw.prepare('UPDATE ads SET impressions = 7, clicks = 2 WHERE id = ?').run(first.adId);
   const single = await readAdOrder(db, first.orderId, token, now);
   assert.ok(single.ok, JSON.stringify(single));
   assert.equal(single.order.impressions, 7);
   assert.equal(single.order.clicks, 2);
-  // reviewNote is always projected: an explicit null without a note, the
-  // operator's own text once moderation wrote one (shown to the advertiser).
+  // reviewNote is only projected for a rejected order: there the note is the
+  // rejection reason the advertiser may appeal. Everywhere else the stored
+  // note is the operator's internal remark and must read back as null.
   assert.ok('reviewNote' in single.order);
   assert.equal(single.order.reviewNote, null);
   raw.prepare('UPDATE ad_checkouts SET review_note = ? WHERE merchant_order_id = ?')
     .run('Headline needs a source link', first.orderId);
   const noted = await readAdOrder(db, first.orderId, token, now);
   assert.ok(noted.ok, JSON.stringify(noted));
-  assert.equal(noted.order.reviewNote, 'Headline needs a source link');
+  assert.equal(noted.order.status, 'pending');
+  assert.equal(noted.order.reviewNote, null, 'a note on a non-rejected order stays internal');
+  // The same stored note becomes visible the moment moderation rejects: the
+  // note is then the rejection reason the advertiser appeals against.
+  settle(first);
+  assert.equal((await decide(first.adId, 'reject', { note: 'Headline needs a source link' })).result, 'applied');
+  const rejected = await readAdOrder(db, first.orderId, token, now);
+  assert.ok(rejected.ok, JSON.stringify(rejected));
+  assert.equal(rejected.order.status, 'rejected');
+  assert.equal(rejected.order.reviewNote, 'Headline needs a source link');
 
   // A second order on another slot, created one minute later: it has to be
   // listed first, and a NULL counter must read back as 0, never as null.
@@ -305,11 +315,22 @@ it('projects impressions and clicks on a read order and lists one domain newest 
   assert.equal(nullRead.order.impressions, 0);
   assert.equal(nullRead.order.clicks, 0);
 
+  // An active order with an operator note on it: the note is internal, so the
+  // projection hides it even though the row carries one.
+  settle(second.order);
+  assert.equal((await decide(second.order.adId, 'approve', { note: 'Internal operator remark' })).result, 'applied');
+  const activeNoted = await readAdOrder(db, second.order.orderId, token, later);
+  assert.ok(activeNoted.ok, JSON.stringify(activeNoted));
+  assert.equal(activeNoted.order.status, 'active');
+  assert.equal(activeNoted.order.reviewNote, null, 'an approved order never exposes the note');
+
   const list = await readAdOrders(db, 'example.com', token, new Date(+now + 120_000));
   assert.ok(list.ok, JSON.stringify(list));
   assert.deepEqual(list.orders.map(order => order.orderId), [second.order.orderId, first.orderId]);
   assert.deepEqual(list.orders.map(order => [order.impressions, order.clicks]), [[0, 0], [7, 2]]);
-  // Same projection on the list: the noted order carries the text, the other one null.
+  // Same projection on the list: the rejected order carries its rejection
+  // reason, every other row reads null even when a note is stored.
+  assert.deepEqual(list.orders.map(order => order.status), ['active', 'rejected']);
   assert.deepEqual(list.orders.map(order => order.reviewNote), [null, 'Headline needs a source link']);
   for (const order of list.orders) {
     assert.equal(order.domain, 'example.com');

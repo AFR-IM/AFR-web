@@ -478,6 +478,14 @@ export async function readTorchDetail(db: Db, { domain, salesOpen }: {
  * rows (`detail_promos`) need no such clause: promo has no review status, it
  * sits in `pending` while billing is in review, and the pending → paid /
  * pending → cancelled statements below already cover the flip either way.
+ *
+ * One more direction exists: a payment that arrived *after* the purchase had
+ * already followed an expired/cancelled ledger row into `cancelled`, and that
+ * the operator then confirmed by hand (the late-payment path of audit F1).
+ * The cancelled → paid statements below bring those rows back, torch and
+ * promo alike. There is deliberately **no** paid → cancelled counterpart:
+ * audit F4 refuses to cancel an order whose goods shipped, so a fulfilled
+ * purchase can never lose its paid state here.
  */
 export async function syncBoardLedgers(db: Db, source: 'webhook' | 'scan' | 'reconcile', now = new Date()): Promise<void> {
   const stamp = now.toISOString();
@@ -533,6 +541,23 @@ export async function syncBoardLedgers(db: Db, source: 'webhook' | 'scan' | 'rec
       params: [stamp],
     },
     {
+      // Late payment (audit F5): the purchase had already followed an
+      // expired/cancelled ledger row into `cancelled`, then the operator
+      // confirmed the money by hand. Forward-only: cancelled → paid, never
+      // the other way round (F4 refuses to cancel a fulfilled order).
+      sql: `UPDATE torch_purchases SET
+              status = 'paid',
+              tx_hash = COALESCE((SELECT b.tx_hash FROM billing_orders b
+                                   WHERE b.merchant_order_id = torch_purchases.merchant_order_id), tx_hash),
+              paid_at = COALESCE((SELECT b.aipay_confirmed_at FROM billing_orders b
+                                   WHERE b.merchant_order_id = torch_purchases.merchant_order_id), paid_at),
+              updated_at = ?
+            WHERE status = 'cancelled'
+              AND merchant_order_id IN (SELECT merchant_order_id FROM billing_orders
+                                         WHERE purpose = 'torch' AND status = 'confirmed')`,
+      params: [stamp],
+    },
+    {
       sql: `UPDATE torch_purchases SET status = 'cancelled', updated_at = ?
             WHERE status = 'pending' AND created_at < ?
               AND NOT EXISTS (SELECT 1 FROM billing_orders b
@@ -551,6 +576,19 @@ export async function syncBoardLedgers(db: Db, source: 'webhook' | 'scan' | 'rec
             WHERE status = 'pending'
               AND merchant_order_id IN (SELECT merchant_order_id FROM billing_orders
                                          WHERE purpose = 'promo' AND status IN ('expired', 'cancelled'))`,
+      params: [stamp],
+    },
+    {
+      // Late payment (audit F5), promo half: same cancelled → paid follow as
+      // the torch rows above; no paid → cancelled counterpart (see above).
+      // `OR IGNORE`: idx_promo_live allows only one live row per domain, and a
+      // voided promo does not hold that slot — if the site already rebought
+      // while this one sat cancelled, the late payment is a refund case, not a
+      // resurrection, and must not abort the whole sweep (a batch is atomic).
+      sql: `UPDATE OR IGNORE detail_promos SET status = 'paid', updated_at = ?
+            WHERE status = 'cancelled'
+              AND merchant_order_id IN (SELECT merchant_order_id FROM billing_orders
+                                         WHERE purpose = 'promo' AND status = 'confirmed')`,
       params: [stamp],
     },
     {

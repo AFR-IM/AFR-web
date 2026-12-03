@@ -2129,11 +2129,17 @@ END;
 -- gives the operations board the audited disposition path: `confirm` (AIPAY
 -- really collected; the caller grants the entitlements) or `cancel` (it did
 -- not; the order dies). Same shape as `admin_ticket_close`: the INSTEAD OF
--- INSERT trigger writes the `admin_audit` row first, RAISE(IGNORE)s when the
--- guard matched nothing (unknown order, not in review, illegal decision), and
--- only then performs the business write; the caller puts the `admin_requests`
--- claim into the same db.batch, so a disposition, its receipt and its replay
--- key land together or not at all.
+-- INSERT trigger first aborts with `billing_disposition_claim_required` when
+-- the `admin_requests` claim of this exact request id is missing (audit F6 —
+-- the claim in the same db.batch is a hard invariant, not a convention), then
+-- writes the `admin_audit` row, RAISE(IGNORE)s when the guard matched nothing
+-- (unknown order, not in review, illegal decision), and only then performs
+-- the business write; a disposition, its receipt and its replay key land
+-- together or not at all.
+--
+-- `paid_at` / `tx_hash` carry the payment evidence the confirm preflight
+-- verified against AIPAY (audit F3): the trigger only fills an empty column
+-- and never overwrites a value the ledger already holds.
 --
 -- The disposition also enters `billing_events` (source 'local'): the
 -- advertising views derive `paid` / `checkout_closed` from that stream, so
@@ -2144,12 +2150,19 @@ END;
 -- ---------------------------------------------------------------------------
 
 CREATE VIEW IF NOT EXISTS admin_billing_review_resolve
-  (request_id, subject, order_id, decision, payload_sha256) AS
-  SELECT request_id, subject, '' AS order_id, '' AS decision, '' AS payload_sha256
+  (request_id, subject, order_id, decision, payload_sha256, paid_at, tx_hash) AS
+  SELECT request_id, subject, '' AS order_id, '' AS decision, '' AS payload_sha256,
+         '' AS paid_at, '' AS tx_hash
   FROM admin_audit WHERE 0;
 
 CREATE TRIGGER IF NOT EXISTS admin_billing_review_resolve_insert
 INSTEAD OF INSERT ON admin_billing_review_resolve BEGIN
+  -- The claim is the authorisation: a disposition may only be written by a
+  -- caller that reserved this exact request id in the same batch (audit F6).
+  SELECT RAISE(ABORT, 'billing_disposition_claim_required') WHERE NOT EXISTS (
+    SELECT 1 FROM admin_requests
+    WHERE request_id = NEW.request_id AND action = 'billing.review.resolve' AND subject = NEW.subject
+  );
   -- Audit first: the order must exist AND still be in 'review' AND the decision
   -- must be one of the two legal values, otherwise this inserts 0 rows.
   INSERT INTO admin_audit (request_id, action, subject, target, before_json, after_json, created_at)
@@ -2164,6 +2177,8 @@ INSTEAD OF INSERT ON admin_billing_review_resolve BEGIN
 
   UPDATE billing_orders
      SET status = CASE NEW.decision WHEN 'confirm' THEN 'confirmed' ELSE 'cancelled' END,
+         aipay_confirmed_at = CASE WHEN NEW.paid_at = '' THEN aipay_confirmed_at ELSE NEW.paid_at END,
+         tx_hash = CASE WHEN NEW.tx_hash = '' THEN tx_hash ELSE NEW.tx_hash END,
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
    WHERE merchant_order_id = NEW.order_id AND status = 'review';
 

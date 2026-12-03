@@ -2557,7 +2557,11 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
       // response body, which the caller already sees).
       console.error('internal sync failed:', err);
       try {
-        const code = err instanceof Error && err.name ? err.name : 'Unknown';
+        // name can be assigned to anything by JS, so only a fixed whitelist of
+        // standard error names reaches the board; everything else reads Unknown.
+        const ALLOWED_ERROR_NAMES = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError',
+          'DataError', 'AbortError', 'QuotaExceededError'];
+        const code = err instanceof Error && ALLOWED_ERROR_NAMES.includes(err.name) ? err.name : 'Unknown';
         await recordCronRun(dbOf(c, overrides), {
           job: 'd1-sync',
           status: 'failed',

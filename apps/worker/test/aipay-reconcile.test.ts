@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { listAipayOrders, reconcileAipayOrders, runAipayReconcileCron, type AipayEnv } from '../src/aipay.ts';
+import { resolveReviewOrder } from '../src/admin-commercial.ts';
 import { syncEntitlementFromBilling } from '../src/entitlements.ts';
 import { openSeededDb } from './helpers.ts';
 
@@ -122,16 +123,20 @@ test('fails closed when AIPAY credentials are absent or API answers an error', a
 // The manual-disposition guard (aipay.ts `persistBillingTransition`).
 // ---------------------------------------------------------------------------
 
-/** Record the operator's disposition the way the write view does. */
-function dispose(raw: ReturnType<typeof openSeededDb>['raw'], orderId: string, decision: 'confirm' | 'cancel'): void {
-  raw.prepare(
-    `INSERT INTO admin_audit (request_id, action, subject, target, before_json, after_json, created_at)
-     VALUES (?, 'billing.review.resolve', 'operator', ?, ?, ?, '2026-01-01T00:00:00.000Z')`,
-  ).run(crypto.randomUUID(), `billing:${orderId}`,
-    '{"status":"review"}', `{"status":"${decision === 'confirm' ? 'confirmed' : 'cancelled'}"}`);
+/** One canonical provider answer about a local `pro` order. */
+function canonical(id: string, reference: string, status: string, now: number) {
+  return {
+    reference, merchantOrderId: id, status, amount: '12', asset: 'USDC', chainKey: 'base',
+    confirmedAt: now, txHash: '0x' + 'a'.repeat(64),
+  };
 }
 
-test('a manually disposed order never returns to review, an undisposed one still does', async () => {
+/** A provider fetch that always answers with the given canonical order. */
+function answerWith(order: unknown): typeof fetch {
+  return async () => Response.json({ order });
+}
+
+test('a disposed order never returns to review; a late payment is only recorded', async () => {
   const { db, raw } = openSeededDb();
   const enabled = { ...env, AIPAY_RECONCILE_ENABLED: 'true' };
   const now = Date.now();
@@ -139,31 +144,41 @@ test('a manually disposed order never returns to review, an undisposed one still
     (merchant_order_id,purpose,subject_id,amount,asset,chain_key,status,aipay_reference,created_at,updated_at)
     VALUES (?,'pro','example.com','12','USDC','base',?,?,'2026-01-01','2026-01-01')`);
 
-  // Disposed by the console, then AIPAY reports the confirmation regressed.
-  insert.run('disposed-confirm', 'confirmed', 'ap_disp_confirm');
-  // Disposed by the console, then AIPAY reports a confirmed payment that the
-  // local ledger has in `cancelled` (a needsReview flip).
-  insert.run('disposed-cancel', 'cancelled', 'ap_disp_cancel');
-  // Same two inputs, no disposition on record: both must still reach review.
+  // Two orders parked in `review` and disposed of through the real entry
+  // point: the audit rows come from resolveReviewOrder, never seeded by hand.
+  insert.run('disposed-confirm', 'review', 'ap_disp_confirm');
+  insert.run('disposed-cancel', 'review', 'ap_disp_cancel');
+  // Two orders nobody disposed of: both must still reach review.
   insert.run('plain-confirm', 'confirmed', 'ap_plain_confirm');
   insert.run('plain-cancel', 'cancelled', 'ap_plain_cancel');
 
-  dispose(raw, 'disposed-confirm', 'confirm');
-  dispose(raw, 'disposed-cancel', 'cancel');
-
-  const canonical = (id: string, reference: string, status: string) => ({
-    reference, merchantOrderId: id, status, amount: '12', asset: 'USDC', chainKey: 'base',
-    confirmedAt: now, txHash: '0x' + 'a'.repeat(64),
+  const confirm = await resolveReviewOrder(db, {
+    requestId: crypto.randomUUID(), subject: 'operator', orderId: 'disposed-confirm', decision: 'confirm',
+  }, {
+    env: { AIPAY_API_KEY: 'not-real' },
+    fetchImpl: answerWith(canonical('disposed-confirm', 'ap_disp_confirm', 'confirmed', now)),
   });
-  const regressed = (id: string, reference: string) => ({ ...canonical(id, reference, 'confirmed'), status: 'pending' });
-  const api = scripted([
-    { orders: [
-      regressed('disposed-confirm', 'ap_disp_confirm'),
-      canonical('disposed-cancel', 'ap_disp_cancel', 'confirmed'),
-      regressed('plain-confirm', 'ap_plain_confirm'),
-      canonical('plain-cancel', 'ap_plain_cancel', 'confirmed'),
-    ], nextPageCursor: null },
-  ]);
+  assert.equal(confirm.result, 'applied');
+  const cancel = await resolveReviewOrder(db, {
+    requestId: crypto.randomUUID(), subject: 'operator', orderId: 'disposed-cancel', decision: 'cancel',
+  }, {
+    env: { AIPAY_API_KEY: 'not-real' },
+    fetchImpl: answerWith(canonical('disposed-cancel', 'ap_disp_cancel', 'pending', now)),
+  });
+  assert.equal(cancel.result, 'applied');
+
+  // The daily backstop now reports: a regression for the confirmed one, a
+  // late payment for the cancelled one, and the two untouched orders.
+  const page = () => ({
+    orders: [
+      canonical('disposed-confirm', 'ap_disp_confirm', 'pending', now),
+      canonical('disposed-cancel', 'ap_disp_cancel', 'confirmed', now),
+      canonical('plain-confirm', 'ap_plain_confirm', 'pending', now),
+      canonical('plain-cancel', 'ap_plain_cancel', 'confirmed', now),
+    ],
+    nextPageCursor: null,
+  });
+  const api = scripted([page()]);
   await runAipayReconcileCron(db, enabled, api.fetchImpl);
 
   const status = (id: string) =>
@@ -173,14 +188,45 @@ test('a manually disposed order never returns to review, an undisposed one still
   assert.equal(status('plain-confirm'), 'review', 'without a disposition the regression still parks');
   assert.equal(status('plain-cancel'), 'review', 'without a disposition the mismatch still parks');
 
-  // The guarded rows wrote no state-machine event at all.
-  const events = raw.prepare(
-    `SELECT count(*) AS n FROM billing_events WHERE merchant_order_id IN ('disposed-confirm','disposed-cancel')`,
-  ).get<{ n: number }>()!;
-  assert.equal(events.n, 0, 'a guarded transition logs nothing');
+  // Neither disposed order was moved back into review.
   const parked = raw.prepare(
-    `SELECT count(*) AS n FROM billing_events WHERE merchant_order_id IN ('plain-confirm','plain-cancel')`,
+    `SELECT count(*) AS n FROM billing_events
+      WHERE merchant_order_id IN ('disposed-confirm','disposed-cancel') AND after_status = 'review'`,
   ).get<{ n: number }>()!;
-  assert.equal(parked.n, 2, 'the unguarded transitions do park');
+  assert.equal(parked.n, 0, 'a guarded transition never parks the order again');
+
+  // F1: the money that arrived after the cancel is on the record, while the
+  // operator's status stays untouched.
+  const anomaly = raw.prepare(
+    `SELECT count(*) AS n FROM billing_events
+      WHERE merchant_order_id = 'disposed-cancel' AND event_type = 'order.paid_after_disposition'`,
+  ).get<{ n: number }>()!;
+  assert.equal(anomaly.n, 1, 'the late payment must be recorded');
+  const anomalyRow = raw.prepare(
+    `SELECT source, before_status, after_status FROM billing_events
+      WHERE merchant_order_id = 'disposed-cancel' AND event_type = 'order.paid_after_disposition'`,
+  ).get() as { source: string; before_status: string; after_status: string };
+  assert.equal(anomalyRow.before_status, 'cancelled');
+  assert.equal(anomalyRow.after_status, 'cancelled', 'the local status is not flipped');
+  assert.ok(['webhook', 'reconcile'].includes(anomalyRow.source));
+  const confirmedGuard = raw.prepare(
+    `SELECT count(*) AS n FROM billing_events
+      WHERE merchant_order_id = 'disposed-confirm' AND event_type = 'order.paid_after_disposition'`,
+  ).get<{ n: number }>()!;
+  assert.equal(confirmedGuard.n, 0, 'a confirmation regression records no anomaly');
+
+  // Replaying the very same provider page changes nothing (idempotent key).
+  const again = scripted([page()]);
+  await runAipayReconcileCron(db, enabled, again.fetchImpl);
+  assert.equal(
+    raw.prepare(
+      `SELECT count(*) AS n FROM billing_events WHERE event_type = 'order.paid_after_disposition'`,
+    ).get<{ n: number }>()!.n,
+    1,
+    'the anomaly event key is unique: a redelivered payment is recorded once',
+  );
+  assert.equal(status('disposed-cancel'), 'cancelled');
+  assert.equal(status('plain-confirm'), 'review');
+  assert.equal(status('plain-cancel'), 'review');
   raw.close();
 });

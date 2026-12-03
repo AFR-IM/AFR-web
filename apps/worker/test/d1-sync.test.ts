@@ -640,8 +640,46 @@ describe('sync endpoint monitoring trace (ops_cron_runs)', () => {
     assert.equal(rs.length, 1, 'a thrown run always leaves a trace');
     assert.equal(rs[0]!.status, 'failed');
     assert.match(rs[0]!.detail ?? '', /^error=\w+$/, 'only the fixed Error name goes to the board');
+    assert.equal(rs[0]!.detail, 'error=Error');
     assert.ok(!rs[0]!.detail!.includes('SUPER_SECRET_MARKER'), 'detail must not carry the raw message');
     assert.ok(!rs[0]!.detail!.includes('exploded'), 'detail must not carry the raw message');
+  });
+
+  it('maps an arbitrary Error.name to Unknown so only whitelisted names reach the board', async () => {
+    const { db, raw } = openSeededDb();
+    // Error.name is a writable property in JS: any caller could stamp a
+    // hostile value on it. The monitoring detail must be a controlled enum.
+    const app = createApp({ db, async fetchImpl() {
+      const e = new Error('secret upstream detail');
+      e.name = 'InjectedWhatever';
+      throw e;
+    } });
+
+    const res = await postSync(app);
+    assert.equal(res.status, 500);
+
+    const rs = syncRows(raw);
+    assert.equal(rs.length, 1);
+    assert.equal(rs[0]!.status, 'failed');
+    assert.equal(rs[0]!.detail, 'error=Unknown');
+    assert.ok(!(rs[0]!.detail ?? '').includes('secret'), 'detail must not carry the raw message');
+    assert.ok(!(rs[0]!.detail ?? '').includes('InjectedWhatever'), 'detail must not carry an arbitrary name');
+  });
+
+  it('keeps a whitelisted standard error name in the detail code', async () => {
+    const { db, raw } = openSeededDb();
+    const app = createApp({ db, async fetchImpl() {
+      throw new TypeError('listing exploded: SUPER_SECRET_MARKER');
+    } });
+
+    const res = await postSync(app);
+    assert.equal(res.status, 500);
+
+    const rs = syncRows(raw);
+    assert.equal(rs.length, 1);
+    assert.equal(rs[0]!.status, 'failed');
+    assert.equal(rs[0]!.detail, 'error=TypeError');
+    assert.ok(!(rs[0]!.detail ?? '').includes('SUPER_SECRET_MARKER'), 'detail must not carry the raw message');
   });
 
   it('leaves no trace when validation rejects the request', async () => {

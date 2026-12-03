@@ -157,8 +157,8 @@ const NOTICES: Record<string, string> = {
   ad_report_closed: '广告举报已处理。',
   promo_moderated: '推广状态已更新。',
   donation_recorded: '捐赠已登记（台账只追加，不可修改）。',
-  billing_review_confirmed: '订单已确认入账：状态转为 confirmed，对应权益已补发，台账已同步。',
-  billing_review_cancelled: '订单已取消作废：状态转为 cancelled，不发放权益；若 AIPAY 实际已收款请人工跟进退款。',
+  billing_review_confirmed: '订单已确认入账（状态 confirmed）；权益补发与台账同步已分别执行，个别失败会在每日对账自动重试。',
+  billing_review_cancelled: '订单已取消作废（状态 cancelled），不发放权益；AIPAY 付款页已尝试关闭。',
   scoring_published: '评分版本说明已发布。',
   settings_updated: '设置已保存。',
   sales_switches_saved: '售卖开关已保存（D1 设置优先，下单闸门立即生效）。',
@@ -1003,9 +1003,10 @@ export async function handleAdmin(
         subject: actor.subject,
         orderId: (form.get('order_id') ?? '').trim(),
         decision,
-      });
+      }, { env, fetchImpl });
       if (result.result === 'conflict') {
-        return errorPage('处置未执行', '订单不存在，或它当前不是待复核（review）状态。', '/admin/commercial');
+        return errorPage('处置未执行',
+          result.error ?? '订单不存在，或它当前不是待复核（review）状态。', '/admin/commercial');
       }
       return back('/admin/commercial', result.result === 'replayed' ? 'replayed'
         : decision === 'confirm' ? 'billing_review_confirmed' : 'billing_review_cancelled');

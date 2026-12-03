@@ -1,4 +1,4 @@
-import type { Db } from './db.ts';
+import type { Db, SqlParam } from './db.ts';
 
 export type BillingPurpose = 'pro' | 'api' | 'ad' | 'torch' | 'promo';
 export type BillingStatus = 'creating' | 'pending' | 'confirmed' | 'expired' | 'cancelled' | 'review';
@@ -186,7 +186,8 @@ function safeBase(input?: string): string {
   return url.origin;
 }
 
-function sameAmount(a: unknown, b: string): boolean {
+/** Canonical form of an amount, so `12`, `12.0` and `12.0000000` are one value. */
+export function sameAmount(a: unknown, b: string): boolean {
   if (typeof a !== 'string' && typeof a !== 'number') return false;
   const parse = (value: string) => {
     if (!/^\d+(?:\.\d{1,18})?$/.test(value)) return null;
@@ -387,39 +388,89 @@ async function recordCanonicalOrder(db: Db, local: Record<string, unknown>, orde
     eventKey, hash, source, now, paidAt, tx ?? null);
 }
 
+/**
+ * Apply one state-machine transition to the ledger.
+ *
+ * `after === 'review'` carries an extra invariant, checked **inside** the
+ * write transaction rather than before it: once the operator has disposed of
+ * the order (`admin_audit.action = 'billing.review.resolve'`), no automatic
+ * delivery may move it again. The check is spelled into the WHERE of both
+ * statements of the batch, which removes the read-then-write window the
+ * console disposition used to race against (audit F2).
+ *
+ * When that guard is what stopped the write, the local status must stay
+ * exactly as the operator left it — but a payment that arrived *after* a
+ * `cancel` is a fact that cannot be dropped: it is recorded as an
+ * `order.paid_after_disposition` event so a human can refund or fulfil it
+ * (audit F1). The mirror case (the operator confirmed and AIPAY later says
+ * `pending`) deliberately records nothing: no money is claimed, and flipping
+ * back is a known accepted trade-off (notebook afr-review-disposition §1).
+ */
 async function persistBillingTransition(db: Db, local: Record<string, unknown>, after: string, eventType: string,
   eventKey: string, hash: string, source: 'webhook' | 'reconcile', now: number,
   paidAt: string | null, tx: string | null): Promise<RecordResult> {
-  // 人工处置过的订单不再自动回到 review：后台 billing.review.resolve 的决定为准。
-  // 已知权衡（notebook afr-review-disposition §1）：处置之后 AIPAY 侧的真回退/真
-  // 退款不会再自动浮出，需要人工发现。
-  if (after === 'review') {
-    const decided = await db.prepare(
-      `SELECT 1 AS seen FROM admin_audit
-        WHERE action = 'billing.review.resolve' AND target = ? LIMIT 1`,
-    ).get<{ seen: number }>('billing:' + String(local.merchant_order_id));
-    if (decided) return 'ignored';
-  }
   const before = String(local.status);
   const id = String(local.merchant_order_id);
   const reference = String(local.aipay_reference);
   const stamp = new Date(now).toISOString();
   const prior = () => db.prepare('SELECT payload_sha256 FROM billing_events WHERE event_key=?').get<{payload_sha256:string}>(eventKey);
+  // The disposition guard, inlined into both statements of the batch when the
+  // transition would park the order back in review. Non-review transitions
+  // never pay for it (zero overhead).
+  const guard = after === 'review'
+    ? ` AND NOT EXISTS (SELECT 1 FROM admin_audit
+           WHERE action = 'billing.review.resolve' AND target = 'billing:' || ?)`
+    : '';
+  const guardParams: SqlParam[] = after === 'review' ? [id] : [];
+
+  /** Money that arrived after the operator voided the order: keep the local
+   * status (the human decision stands) but never lose the payment itself.
+   * The event key is the caller's, so the UNIQUE index plus the existing
+   * `prior` lookup makes a redelivered canonical order insert it once. */
+  const recordPaidAfterDisposition = async (): Promise<void> => {
+    try {
+      if (await prior()) return;
+      await db.prepare(`INSERT INTO billing_events
+          (merchant_order_id,event_key,source,event_type,payload_sha256,before_status,after_status,created_at)
+        VALUES (?,?,?,?,?,?,?,?)`)
+        .run(id, eventKey, source, 'order.paid_after_disposition', hash, before, before, stamp);
+    } catch (error) {
+      // The anomaly row is evidence, never a reason to fail the reconcile.
+      console.error('billing paid_after_disposition event failed:',
+        error instanceof Error ? error.message : String(error));
+    }
+  };
+
   try {
     const [logged, updated] = await db.batch([
       { sql: `INSERT INTO billing_events (merchant_order_id,event_key,source,event_type,payload_sha256,before_status,after_status,created_at)
-          SELECT merchant_order_id,?,?,?,?,status,?,? FROM billing_orders WHERE merchant_order_id=? AND aipay_reference=? AND status=?`,
-        params: [eventKey, source, eventType, hash, after, stamp, id, reference, before] },
+          SELECT merchant_order_id,?,?,?,?,status,?,? FROM billing_orders WHERE merchant_order_id=? AND aipay_reference=? AND status=?${guard}`,
+        params: [eventKey, source, eventType, hash, after, stamp, id, reference, before, ...guardParams] },
       { sql: `UPDATE billing_orders SET status=?,aipay_confirmed_at=COALESCE(?,aipay_confirmed_at),tx_hash=COALESCE(?,tx_hash),updated_at=?
           WHERE merchant_order_id=? AND aipay_reference=? AND status=? AND EXISTS
-          (SELECT 1 FROM billing_events WHERE event_key=? AND payload_sha256=? AND before_status=? AND after_status=?)`,
-        params: [after, paidAt, tx, stamp, id, reference, before, eventKey, hash, before, after] },
+          (SELECT 1 FROM billing_events WHERE event_key=? AND payload_sha256=? AND before_status=? AND after_status=?)${guard}`,
+        params: [after, paidAt, tx, stamp, id, reference, before, eventKey, hash, before, after, ...guardParams] },
     ]);
     if (logged === 1 && updated === 1) return 'applied';
   } catch (error) {
     const row = await prior();
     if (row) return row.payload_sha256 === hash ? 'duplicate' : 'invalid';
     throw error;
+  }
+  if (after === 'review') {
+    // Nothing landed. The in-transaction guard is the first thing to ask:
+    // a disposed order is never a duplicate, a mismatch or a race — it is a
+    // decision that already happened.
+    const decided = await db.prepare(
+      `SELECT 1 AS seen FROM admin_audit
+        WHERE action = 'billing.review.resolve' AND target = ? LIMIT 1`,
+    ).get<{ seen: number }>('billing:' + id);
+    if (decided) {
+      if (eventType === 'order.confirmed' && (before === 'cancelled' || before === 'expired')) {
+        await recordPaidAfterDisposition();
+      }
+      return 'ignored';
+    }
   }
   const row = await prior();
   if (row) return row.payload_sha256 === hash ? 'duplicate' : 'invalid';

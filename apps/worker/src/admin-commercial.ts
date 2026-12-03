@@ -32,12 +32,14 @@ import {
   adminTable,
 } from './admin-ui.ts';
 import { apiKeyUsageBucket, hashApiKey, readApiKeyMonthUsage, API_KEY_MONTHLY_QUOTA_LIMITS, effectiveApiKeyTier, type ApiKeyTier } from './api-key.ts';
-import { newApiKeyPlaintext, resolveSiteKey, grantProForConfirmedOrders } from './commercial.ts';
-import { listProEntitlements, computeProEntitlement, type ProTermSummary } from './entitlements.ts';
+import { newApiKeyPlaintext, resolveSiteKey } from './commercial.ts';
+import { cancelAipayOrder, getAipayOrder, sameAmount, type AipayOrderResponse, type AipayEnv } from './aipay.ts';
+import type { AdminEnv } from './admin.ts';
+import { listProEntitlements, computeProEntitlement, syncEntitlementFromBilling, type ProTermSummary } from './entitlements.ts';
 import {
   computeApiEntitlement,
-  grantApiForConfirmedOrders,
   listApiEntitlements,
+  syncApiEntitlementFromBilling,
   type ApiTermSummary,
 } from './api-entitlements.ts';
 import { readSettings, type Beneficiary } from './admin-settings.ts';
@@ -399,6 +401,53 @@ async function dispositionSha256(text: string): Promise<string> {
   return Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
+/** The evidence shape of a confirmed AIPAY payment (same regex the state
+ * machine in aipay.ts validates a provider tx hash with). */
+const TX_HASH_RE = /^[A-Za-z0-9]{32,128}$/;
+
+/**
+ * The AIPAY merchant that owns an order of this purpose.
+ *
+ * Board orders (torch / promo) live under their own merchant keys, one per
+ * receiving wallet — the same mapping the webhook's `verifyOrder` and the
+ * ten-minute board poll use, so the preflight always asks the merchant that
+ * actually took the money.
+ */
+function purposeKeyEnv(env: AdminEnv | undefined, purpose: string): AipayEnv {
+  if (!env) return {};
+  if (purpose === 'torch') return { ...env, AIPAY_API_KEY: env.AIPAY_CHARITY_API_KEY };
+  if (purpose === 'promo') return { ...env, AIPAY_API_KEY: env.AIPAY_PROMO_API_KEY };
+  return env;
+}
+
+/** Why a `cancel` is refused once the goods went out (audit F4). */
+const FULFILLMENT_REFUSAL: Record<string, string> = {
+  pro: '该订单已发放 Pro 权益，不能直接取消；需走补偿/退款流程。',
+  api: '该订单已发放 Data API 权益，不能直接取消；需走补偿/退款流程。',
+  ad: '该订单的广告已通过审核或正在投放，不能直接取消；需走补偿/退款流程。',
+  torch: '该订单的火把已入账（paid），不能直接取消；需走补偿/退款流程。',
+  promo: '该订单的推广已支付或正在投放，不能直接取消；需走补偿/退款流程。',
+};
+
+/** True when this order's goods have already been handed out — cancelling it
+ * now would strand a buyer who really paid (audit F4). `confirm` never asks:
+ * the grant path is idempotent by construction. */
+async function hasFulfillment(db: Db, orderId: string, purpose: string): Promise<boolean> {
+  const statement: Record<string, string> = {
+    pro: `SELECT 1 AS hit FROM pro_entitlement_events WHERE source_merchant_order_id = ?`,
+    api: `SELECT 1 AS hit FROM api_entitlement_events WHERE source_merchant_order_id = ?`,
+    ad: `SELECT 1 AS hit FROM ad_checkouts c JOIN ads a ON a.id = c.ad_id
+          WHERE c.merchant_order_id = ?
+            AND (c.approval_request_id IS NOT NULL OR a.status IN ('active', 'paused'))`,
+    torch: `SELECT 1 AS hit FROM torch_purchases WHERE merchant_order_id = ? AND status = 'paid'`,
+    promo: `SELECT 1 AS hit FROM detail_promos
+            WHERE merchant_order_id = ? AND status IN ('paid', 'active', 'paused')`,
+  };
+  const sql = statement[purpose];
+  if (!sql) return false;
+  return (await db.prepare(sql).get<{ hit: number }>(orderId)) !== undefined;
+}
+
 /**
  * Dispose of one billing order parked in `review` (money semantics).
  *
@@ -407,24 +456,36 @@ async function dispositionSha256(text: string): Promise<string> {
  * order becomes `cancelled` and grants nothing. The write itself lives in the
  * `admin_billing_review_resolve` view (migrations/admin-billing-resolve.sql):
  * the audit row and the status flip are one statement, fail-closed on a
- * missing / non-review order or an illegal decision.
+ * missing / non-review order or an illegal decision — and, since audit F6, on
+ * a missing request-id claim (`billing_disposition_claim_required`), which is
+ * why the claim always precedes the view insert in the batch below.
  *
  * Four red lines, same as every other write of the console: request id
  * normalised, reserved in the same atomic batch, read back through
  * `landedCount` (a view write always reports 0 changes), replay detected
  * rather than re-applied.
  *
- * After a `applied` disposition the follow-up sweeps run best-effort — the
- * disposition itself is already committed, so a sweep failure must never
- * turn into a 500 (the daily reconcile and the ten-minute board poll are the
- * backstops).
+ * Money additionally gets a *preflight* against AIPAY itself (audit F1/F3),
+ * run after the replay check (a redone form never calls the provider) and
+ * before the batch (a refused disposition writes nothing):
+ *   * `cancel`  — refuses to void an order AIPAY says was paid, or one whose
+ *     goods already went out (F4), then closes the provider checkout;
+ *   * `confirm` — refuses unless the provider's identity matches the local
+ *     row and a payment evidence pair (confirmed timestamp + tx hash) can be
+ *     produced, which the view stores on the order.
+ *
+ * After an `applied` disposition the follow-up steps run best-effort — each
+ * in its own try/catch, so one failure never suppresses the next (audit F7)
+ * and none of them can turn a committed disposition into a 500 (the daily
+ * reconcile and the ten-minute board poll are the backstops).
  */
 export async function resolveReviewOrder(db: Db, input: {
   requestId: string;
   subject: string;
   orderId: string;
   decision: 'confirm' | 'cancel';
-}): Promise<{ result: 'applied' | 'replayed' | 'conflict' }> {
+}, deps: { env?: AdminEnv; fetchImpl?: typeof fetch } = {}):
+  Promise<{ result: 'applied' | 'replayed' | 'conflict'; error?: string }> {
   const requestId = normalizeRequestId(input.requestId);
   const subject = normalizeSubject(input.subject);
   const decision = input.decision;
@@ -432,16 +493,84 @@ export async function resolveReviewOrder(db: Db, input: {
   if (!requestId || !subject) return { result: 'conflict' };
   if (decision !== 'confirm' && decision !== 'cancel') return { result: 'conflict' };
   if (!orderId || orderId.length > 256) return { result: 'conflict' };
+  // Replay first: a repeated form is answered from the claim and never
+  // reaches AIPAY (audit F3 — "replay must not hit the network").
   if (await requestReserved(db, requestId)) return { result: 'replayed' };
+
+  const conflict = (error: string) => ({ result: 'conflict' as const, error });
+  const order = await db.prepare(`SELECT merchant_order_id, purpose, status, aipay_reference, amount, asset, chain_key,
+      aipay_confirmed_at, tx_hash FROM billing_orders WHERE merchant_order_id = ?`)
+    .get<Record<string, unknown>>(orderId);
+  if (!order || order.status !== 'review') return { result: 'conflict' };
+
+  const purpose = String(order.purpose);
+  const reference = order.aipay_reference == null ? '' : String(order.aipay_reference);
+  const keyEnv = purposeKeyEnv(deps.env, purpose);
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  // Payment evidence carried into the view (columns 6 / 7): the provider's
+  // own confirmation, falling back to what the ledger already holds.
+  let paidAt = '';
+  let txHash = '';
+
+  if (decision === 'cancel') {
+    if (!reference) return conflict('订单没有 AIPAY 参考号，无法核对。');
+    if (!keyEnv.AIPAY_API_KEY) return conflict('未配置 AIPAY 商户密钥，无法核对。');
+    let canonical: AipayOrderResponse;
+    try {
+      canonical = await getAipayOrder(keyEnv, reference, fetchImpl);
+    } catch {
+      return conflict('无法核对 AIPAY 状态，取消未执行。');
+    }
+    if (canonical.status === 'confirmed') {
+      return conflict('AIPAY 显示已收款，不能取消；请确认入账，或先在 AIPAY 侧退款后再处置。');
+    }
+    // F4: voiding an order whose goods already shipped would strand a buyer.
+    if (await hasFulfillment(db, orderId, purpose)) {
+      return conflict(FULFILLMENT_REFUSAL[purpose] ?? FULFILLMENT_REFUSAL.pro!);
+    }
+  } else {
+    if (!reference) return conflict('订单没有 AIPAY 参考号，无法核对。');
+    if (!keyEnv.AIPAY_API_KEY) return conflict('未配置 AIPAY 商户密钥，无法核对。');
+    let canonical: AipayOrderResponse;
+    try {
+      canonical = await getAipayOrder(keyEnv, reference, fetchImpl);
+    } catch {
+      return conflict('无法核对 AIPAY 状态，确认未执行。');
+    }
+    // The five identity fields the state machine itself compares
+    // (aipay.ts `recordCanonicalOrder`): a provider answer about another
+    // order, another amount or another chain can never justify taking money.
+    if (canonical.reference !== reference ||
+        canonical.merchantOrderId !== String(order.merchant_order_id) ||
+        !sameAmount(canonical.amount, String(order.amount)) ||
+        canonical.asset !== order.asset ||
+        canonical.chainKey !== order.chain_key) {
+      return conflict('AIPAY 数据与本地不一致，需人工核对。');
+    }
+    if (canonical.status !== 'confirmed') {
+      return conflict(`AIPAY 显示 ${canonical.status}，不能确认入账。`);
+    }
+    const now = Date.now();
+    if (typeof canonical.txHash === 'string' && TX_HASH_RE.test(canonical.txHash)) txHash = canonical.txHash;
+    if (Number.isSafeInteger(canonical.confirmedAt) && canonical.confirmedAt! > 0 &&
+        canonical.confirmedAt! <= now + 300_000) {
+      paidAt = new Date(canonical.confirmedAt!).toISOString();
+    }
+    const localPaidAt = typeof order.aipay_confirmed_at === 'string' ? order.aipay_confirmed_at : '';
+    const localTx = typeof order.tx_hash === 'string' ? order.tx_hash : '';
+    if (!paidAt && localPaidAt && Number.isFinite(Date.parse(localPaidAt))) paidAt = localPaidAt;
+    if (!txHash && TX_HASH_RE.test(localTx)) txHash = localTx;
+    if (!paidAt && !txHash) return conflict('缺少付款证据，无法确认。');
+  }
 
   const payloadSha256 = await dispositionSha256(`${requestId}:${orderId}:${decision}`);
   const writes: { sql: string; params: SqlParam[] }[] = [
     reserveRequestStatement({ requestId, action: 'billing.review.resolve', subject }),
     {
       sql: `INSERT INTO admin_billing_review_resolve
-              (request_id, subject, order_id, decision, payload_sha256)
-            VALUES (?, ?, ?, ?, ?)`,
-      params: [requestId, subject, orderId, decision, payloadSha256],
+              (request_id, subject, order_id, decision, payload_sha256, paid_at, tx_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      params: [requestId, subject, orderId, decision, payloadSha256, paidAt, txHash],
     },
   ];
   try {
@@ -454,21 +583,33 @@ export async function resolveReviewOrder(db: Db, input: {
   }
   if ((await landedCount(db, requestId, 'billing.review.resolve')) !== 1) return { result: 'conflict' };
 
-  // The disposition is committed from here on: every sweep below is
-  // best-effort (idempotent anyway) and must not fail the request.
-  try {
-    if (decision === 'confirm') {
-      await grantProForConfirmedOrders(db);
-      await grantApiForConfirmedOrders(db);
+  // The disposition is committed from here on: every step below is
+  // best-effort (idempotent anyway), awaited in its own try/catch so one
+  // failure cannot skip the next, and none can change the answer.
+  const bestEffort = async (label: string, run: () => Promise<unknown>): Promise<void> => {
+    try {
+      await run();
+    } catch (error) {
+      console.error(`billing.review.resolve ${label} failed (${orderId}):`,
+        error instanceof Error ? error.message : String(error));
     }
-    // Source has to be a value torch_purchases.source accepts: the follow-up
-    // statements write no source column, so 'reconcile' is only the label of
-    // this sweep, never a value stored on a purchase row.
-    await syncBoardLedgers(db, 'reconcile');
-  } catch (error) {
-    console.error(`billing.review.resolve follow-up failed (${orderId}):`,
-      error instanceof Error ? error.message : String(error));
+  };
+
+  if (decision === 'confirm') {
+    // Per-order grant (F7): only this order's own term is derived, never a
+    // sweep over the whole ledger.
+    if (purpose === 'pro') await bestEffort('pro grant', () => syncEntitlementFromBilling(db, orderId));
+    else if (purpose === 'api') await bestEffort('api grant', () => syncApiEntitlementFromBilling(db, orderId));
+  } else if (reference && keyEnv.AIPAY_API_KEY) {
+    // Close the provider checkout too: the buyer must not be able to pay an
+    // order the console just voided (same semantics as commercial.ts
+    // `cancelPaidOrder` — a failed close never blocks the local decision).
+    await bestEffort('aipay cancel', () => cancelAipayOrder(keyEnv, reference, fetchImpl));
   }
+  // Source has to be a value torch_purchases.source accepts: the follow-up
+  // statements write no source column, so 'reconcile' is only the label of
+  // this sweep, never a value stored on a purchase row.
+  await bestEffort('board ledger sync', () => syncBoardLedgers(db, 'reconcile'));
   return { result: 'applied' };
 }
 

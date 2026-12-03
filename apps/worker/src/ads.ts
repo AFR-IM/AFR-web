@@ -184,7 +184,10 @@ function projectOrder(row: CheckoutRow, stamp: string): AdOrder {
     expiresAt: row.checkout_expires_at, amount: row.amount, asset: row.asset, chainKey: row.chain_key,
     termDays: row.term_days, paid: !!row.paid, status, startsAt: row.starts_at, endsAt: row.ends_at,
     impressions: Number(row.impressions ?? 0), clicks: Number(row.clicks ?? 0),
-    reviewNote: row.review_note ?? null,
+    // A review note is the advertiser's rejection reason only when the order
+    // was rejected; on every other status it is the operator's internal
+    // remark and must not be exposed on the read/list projection.
+    reviewNote: status === 'rejected' ? row.review_note ?? null : null,
   };
 }
 

@@ -13,9 +13,15 @@
 -- write-only view whose INSTEAD OF INSERT trigger performs the business write
 -- *and* its `admin_audit` row in one statement, fail-closed. The trigger
 -- reads `admin_audit` (the audit trail), `admin_requests` (the replay key,
--- reserved by the caller in the same batch) and `billing_orders` (the order
+-- reserved by the caller in the same batch — and, since audit F6, a hard
+-- invariant: without that claim the trigger aborts with
+-- `billing_disposition_claim_required`), and `billing_orders` (the order
 -- itself); the disposition content fingerprint (`payload_sha256`) is computed
 -- by the TypeScript layer and passed in — SQLite has no sha256() function.
+--
+-- The two extra columns (`paid_at`, `tx_hash`) carry the payment evidence the
+-- console's confirm preflight verified against AIPAY (audit F3); the trigger
+-- only ever fills an empty column, never overwrites an existing value.
 --
 -- It also rebuilds `ad_checkout_state` so a manually confirmed / cancelled
 -- advertising order is visible to the placement and hold views: a view cannot
@@ -23,13 +29,24 @@
 --
 -- Safe to re-apply (every object is IF NOT EXISTS / DROP + CREATE).
 
+-- A view's column list cannot be ALTERed: drop the earlier five-column shape
+-- before recreating it (the trigger goes with it and is recreated below).
+DROP VIEW IF EXISTS admin_billing_review_resolve;
+
 CREATE VIEW IF NOT EXISTS admin_billing_review_resolve
-  (request_id, subject, order_id, decision, payload_sha256) AS
-  SELECT request_id, subject, '' AS order_id, '' AS decision, '' AS payload_sha256
+  (request_id, subject, order_id, decision, payload_sha256, paid_at, tx_hash) AS
+  SELECT request_id, subject, '' AS order_id, '' AS decision, '' AS payload_sha256,
+         '' AS paid_at, '' AS tx_hash
   FROM admin_audit WHERE 0;
 
 CREATE TRIGGER IF NOT EXISTS admin_billing_review_resolve_insert
 INSTEAD OF INSERT ON admin_billing_review_resolve BEGIN
+  -- The claim is the authorisation: a disposition may only be written by a
+  -- caller that reserved this exact request id in the same batch (audit F6).
+  SELECT RAISE(ABORT, 'billing_disposition_claim_required') WHERE NOT EXISTS (
+    SELECT 1 FROM admin_requests
+    WHERE request_id = NEW.request_id AND action = 'billing.review.resolve' AND subject = NEW.subject
+  );
   -- Audit first: the order must exist AND still be in 'review' AND the decision
   -- must be one of the two legal values, otherwise this inserts 0 rows.
   INSERT INTO admin_audit (request_id, action, subject, target, before_json, after_json, created_at)
@@ -44,6 +61,8 @@ INSTEAD OF INSERT ON admin_billing_review_resolve BEGIN
 
   UPDATE billing_orders
      SET status = CASE NEW.decision WHEN 'confirm' THEN 'confirmed' ELSE 'cancelled' END,
+         aipay_confirmed_at = CASE WHEN NEW.paid_at = '' THEN aipay_confirmed_at ELSE NEW.paid_at END,
+         tx_hash = CASE WHEN NEW.tx_hash = '' THEN tx_hash ELSE NEW.tx_hash END,
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
    WHERE merchant_order_id = NEW.order_id AND status = 'review';
 
