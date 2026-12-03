@@ -31,6 +31,7 @@ import type { HtmlEscapedString } from 'hono/utils/html';
 import { renderAipaySlots, type AipaySlot } from './admin-aipay.ts';
 import { requestReserved, reserveRequestStatement } from './admin-audit.ts';
 import { adminAlert, adminField, adminForm, adminNav, adminPanel, adminStat, adminTable } from './admin-ui.ts';
+import { ADMIN_EXPORT_CAP } from './admin-paging.ts';
 import type { Db } from './db.ts';
 import { readTorchPool } from './torch.ts';
 
@@ -120,7 +121,7 @@ export interface SettingsInput {
   charityPool: string;
 }
 
-interface SettingRow {
+export interface SettingRow {
   key: string;
   value_json: string;
   updated_at: string;
@@ -507,6 +508,57 @@ export async function writeSettings(db: Db, input: SettingsInput): Promise<Setti
 async function currentFingerprint(db: Db): Promise<string | null> {
   const history = await readPublications(db);
   return history.length ? history[history.length - 1]!.fingerprint : null;
+}
+
+// ---------------------------------------------------------------------------
+// CSV export (coverage audit P2-24) — a pure read: no audit row, no request id
+// ---------------------------------------------------------------------------
+
+/**
+ * The settings export columns — a whitelist, not the table's columns.
+ *
+ * Only the three keys the settings page edits travel out (audit finding):
+ * a future `admin_settings` key must not enter the export automatically, and
+ * the per-key `updated_at` / `updated_by` metadata the page never shows is
+ * dropped. Values reuse the page's own parsers, so the CSV carries exactly
+ * what the operator sees.
+ */
+export const SETTINGS_CSV_HEADERS = ['键', '值'];
+
+/** One exported setting: the whitelisted key and its page-parsed value. */
+export interface SettingExportRow {
+  key: string;
+  value: string;
+}
+
+/**
+ * Only the settings page's three keys, key order, bounded by `cap`.
+ *
+ * Each value is normalised through the same parser the page renders from:
+ * the two wallet keys through `parseStoredString`, the beneficiary list
+ * through `parseStoredBeneficiaries` (unknown properties dropped, a broken
+ * value reads as empty). Future or legacy keys stay in the table but never
+ * reach the export.
+ */
+export async function readSettingsExport(db: Db, cap = ADMIN_EXPORT_CAP): Promise<SettingExportRow[]> {
+  const rows = await db
+    .prepare(
+      `SELECT key, value_json FROM admin_settings
+       WHERE key IN (?, ?, ?) ORDER BY key ASC LIMIT ?`,
+    )
+    .all<{ key: string; value_json: string }>(SETTING_BENEFICIARIES, SETTING_PROMO_WALLET, SETTING_CHARITY_POOL, cap);
+  return rows.map(row => ({
+    key: row.key,
+    value:
+      row.key === SETTING_BENEFICIARIES
+        ? JSON.stringify(parseStoredBeneficiaries(row.value_json))
+        : parseStoredString(row.value_json),
+  }));
+}
+
+/** One setting as CSV cells: key and the page-parsed value. */
+export function settingsCsvRow(row: SettingExportRow): unknown[] {
+  return [row.key, row.value];
 }
 
 // ---------------------------------------------------------------------------

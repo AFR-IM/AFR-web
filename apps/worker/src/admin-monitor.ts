@@ -27,18 +27,21 @@ const h = (strings: TemplateStringsArray, ...values: unknown[]): HtmlEscapedStri
   html(strings, ...values) as HtmlEscapedString;
 
 /** The scheduled jobs the board expects to hear from: the three GitHub
- * Actions workflows and the worker's own daily cron. */
-export const EXPECTED_CRON_JOBS = ['scan', 'sync-site', 'weekly-scan', 'worker.daily'] as const;
+ * Actions workflows, the worker's own daily cron and the ten-minute board
+ * poll (a 6 h heartbeat row, so it never reads as 从未上报). */
+export const EXPECTED_CRON_JOBS = ['scan', 'sync-site', 'weekly-scan', 'worker.daily', 'board-poll'] as const;
 
 /** A job whose last successful run is older than this raises a warning. */
 export const STALE_CRON_HOURS = 30;
 /**
  * How long a job may stay silent before the board warns. A daily job is
  * expected every day; the weekly job runs once a week, so the same 30 hours
- * would warn about a perfectly healthy schedule.
+ * would warn about a perfectly healthy schedule. The board poll heartbeats
+ * every 6 hours, so two missed heartbeats (13 h) already mean trouble.
  */
 export const STALE_CRON_HOURS_BY_JOB: Record<string, number> = {
   'weekly-scan': 8 * 24,
+  'board-poll': 13,
 };
 
 /** The queue states that count as backlog. */

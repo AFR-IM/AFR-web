@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHmac } from 'node:crypto';
-import { applyAipayWebhook, createBillingOrder, verifyAipayWebhook, type AipayEnv } from '../src/aipay.ts';
+import { applyAipayWebhook, createBillingOrder, verifyAipayWebhook, pollBillingOrders, type AipayEnv } from '../src/aipay.ts';
+import { boardPollRecordAction } from '../src/index.ts';
 import { openSeededDb } from './helpers.ts';
 
 const env: AipayEnv = { AIPAY_API_KEY: 'test_secret_not_real', AIPAY_WEBHOOK_SECRET: 'test-hook-secret' };
@@ -196,4 +197,83 @@ test('accepts an event signed by any configured merchant webhook secret', async 
   assert.equal(await applyAipayWebhook(db, rawBytes, headersFor('nope'), secrets, verify), 'invalid');
   assert.equal(await applyAipayWebhook(db, rawBytes, headersFor(charitySecret), [], verify), 'invalid');
   assert.equal(await applyAipayWebhook(db, rawBytes, headersFor(charitySecret), charitySecret, verify), 'duplicate');
+});
+
+// --- board poll failure semantics (audit fix #4) -----------------------
+
+/** Insert one locally pending board order with an AIPAY reference. */
+function seedBoardOrder(
+  raw: ReturnType<typeof openSeededDb>['raw'],
+  id: string,
+  purpose: 'torch' | 'promo',
+  reference: string,
+  createdAt: string,
+): void {
+  raw.prepare(
+    `INSERT INTO billing_orders (merchant_order_id, purpose, subject_id, amount, asset, chain_key,
+       status, aipay_reference, created_at, updated_at)
+     VALUES (?, ?, 'example.com', '10', 'USDC', 'base', 'pending', ?, ?, ?)`,
+  ).run(id, purpose, reference, createdAt, createdAt);
+}
+
+test('pollBillingOrders reports failed and skipped orders alongside checked/applied', async () => {
+  const { db, raw } = openSeededDb();
+  // torch-unreachable: the configured torch key is present but the order GET
+  // throws → counted as failed (and never as checked).
+  seedBoardOrder(raw, 'torch-unreachable', 'torch', 'ap_torchunreachable00000000', '2026-12-03T00:00:00.000Z');
+  // torch-applied: the canonical order matches the local row → applied.
+  seedBoardOrder(raw, 'torch-applied', 'torch', 'ap_torchapplied0000000000000', '2026-12-03T00:01:00.000Z');
+  // promo-no-key: envs.promo is not configured → skipped, no fetch at all.
+  seedBoardOrder(raw, 'promo-no-key', 'promo', 'ap_promonokey00000000000000', '2026-12-03T00:02:00.000Z');
+
+  const fetchImpl: typeof fetch = async (url) => {
+    if (String(url).includes('ap_torchunreachable')) throw new Error('AIPAY unreachable');
+    return Response.json({ order: {
+      reference: 'ap_torchapplied0000000000000',
+      status: 'confirmed',
+      merchantOrderId: 'torch-applied',
+      amount: '10', asset: 'USDC', chainKey: 'base',
+      confirmedAt: Date.now(), txHash: '0x' + 'f'.repeat(64),
+    } });
+  };
+  const result = await pollBillingOrders(
+    db,
+    { torch: { ...env, AIPAY_API_KEY: 'torch-key' } }, // no promo merchant configured
+    { fetchImpl },
+  );
+  assert.deepEqual(result, { checked: 1, applied: 1, failed: 1, skipped: 1 });
+  assert.equal(
+    raw.prepare("SELECT status FROM billing_orders WHERE merchant_order_id = 'torch-applied'").get<{ status: string }>()?.status,
+    'confirmed',
+    'the healthy order was still applied despite the failing neighbour',
+  );
+});
+
+test('pollBillingOrders counts nothing when the fixture has no board orders', async () => {
+  const { db } = openSeededDb();
+  const result = await pollBillingOrders(db, {}, { fetchImpl: async () => assert.fail('no fetch expected') });
+  assert.deepEqual(result, { checked: 0, applied: 0, failed: 0, skipped: 0 });
+});
+
+test('boardPollRecordAction — the board-poll monitoring truth table', () => {
+  const now = Date.parse('2026-12-03T00:00:00.000Z');
+  const at = (hoursAgo: number) => new Date(now - hoursAgo * 3600_000).toISOString();
+  const clean = { failed: 0 };
+  const broken = { failed: 2 };
+
+  // Any per-order failure always records — no de-dup, whatever the last row says.
+  assert.equal(boardPollRecordAction(undefined, broken, now), 'record-failed');
+  assert.equal(boardPollRecordAction({ status: 'ok', finished_at: at(0.1) }, broken, now), 'record-failed');
+  assert.equal(boardPollRecordAction({ status: 'failed', finished_at: at(0.1) }, broken, now), 'record-failed');
+
+  // Clean run: first heartbeat, immediate recovery, 6h heartbeat, else quiet.
+  assert.equal(boardPollRecordAction(undefined, clean, now), 'record-ok', 'no prior row → first heartbeat');
+  assert.equal(
+    boardPollRecordAction({ status: 'failed', finished_at: at(1) }, clean, now),
+    'record-ok',
+    'a recovered failure clears the alert immediately, without waiting the heartbeat window',
+  );
+  assert.equal(boardPollRecordAction({ status: 'ok', finished_at: at(7) }, clean, now), 'record-ok', 'heartbeat after 6h');
+  assert.equal(boardPollRecordAction({ status: 'ok', finished_at: at(1) }, clean, now), 'skip', 'a fresh ok stays quiet');
+  assert.equal(boardPollRecordAction({ status: 'ok', finished_at: at(5.99) }, clean, now), 'skip', 'just under the window');
 });

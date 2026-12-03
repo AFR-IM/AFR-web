@@ -1,7 +1,7 @@
 // src/admin-notify.ts — the mail & notification observability sub-page of the
-// monitoring board (coverage audit P1-6, domain D).
+// monitoring board (coverage audit P1-6, domain D), plus the one console
+// write the dead letter needed: requeueing a `failed` outbox row.
 //
-// Everything here is READ-ONLY: no audit row, no request-id claim, no write.
 // The board answers the question an owner actually asks — "why did I not get
 // my verification / score mail?" — from the three tables that know:
 //
@@ -15,6 +15,13 @@
 //                   table is created by apps/mail-worker/schema.sql, so a
 //                   database without it reports "unavailable" instead of
 //                   breaking the page.
+//   mail_cooldown   one row per recently mailed recipient (hash only) — the
+//                   board shows how many rows exist and the latest send time,
+//                   never the recipient hash itself.
+//
+// The one write is `retryNotifyOutbox` (migrations/admin-notify-retry.sql):
+// it only moves a `failed` row back to `pending` — the outbox drain of the
+// next sync or daily job performs the actual delivery, never this call.
 //
 // Pagination mirrors `/admin/audit`: LIMIT/OFFSET over `id DESC`, a status
 // filter, and links that carry the filter along.
@@ -24,7 +31,8 @@ import type { HtmlEscapedString } from 'hono/utils/html';
 import { decryptEmail, maskEmail, DEFAULT_FROM, NOTIFY_MAX_ATTEMPTS } from './email.ts';
 import { DEFAULT_MAIL_QUOTA_LIMITS, mailQuotaDay } from './mail-quota.ts';
 import { describeSmtpProblem } from './mail-smtp.ts';
-import { adminAlert, adminNav, adminPanel, adminStat, adminTable } from './admin-ui.ts';
+import { adminAlert, adminForm, adminNav, adminPanel, adminStat, adminTable } from './admin-ui.ts';
+import { requestReserved, reserveRequestStatement } from './admin-audit.ts';
 import type { Db, SqlParam } from './db.ts';
 
 /** hono's `h` is typed as possibly async; this module never nests async
@@ -90,6 +98,8 @@ export interface NotifyBoard {
   };
   /** null when the inbound_mail table is not present in this database. */
   inbound: { total: number; last24h: number; lastAt: string | null } | null;
+  /** Rows in mail_cooldown. The recipient hash never leaves this query. */
+  cooldown: { count: number; latest: string | null };
 }
 
 interface OutboxSqlRow {
@@ -119,6 +129,11 @@ interface QuotaSqlRow {
   count: number | null;
 }
 
+interface CooldownRow {
+  n: number;
+  latest: string | null;
+}
+
 /**
  * Mask a stored mailbox. The ciphertext is decrypted only here, the plaintext
  * exists only as the argument of `maskEmail` and is never rendered, logged or
@@ -146,7 +161,7 @@ export async function readNotifyBoard(
   const where = status ? 'WHERE o.status = ?' : '';
   const whereParams: SqlParam[] = status ? [status] : [];
 
-  const [count, statusCounts, todayCreated, quotaRows, inbound] = await Promise.all([
+  const [count, statusCounts, todayCreated, quotaRows, inbound, cooldown] = await Promise.all([
     db.prepare(`SELECT COUNT(*) AS n FROM notify_outbox o ${where}`).get<CountRow>(...whereParams),
     db
       .prepare('SELECT status, COUNT(*) AS n FROM notify_outbox GROUP BY status')
@@ -158,6 +173,11 @@ export async function readNotifyBoard(
       .prepare('SELECT scope, key, count FROM mail_quota WHERE day = ?')
       .all<QuotaSqlRow>(mailQuotaDay(now)),
     readInbound(db, now),
+    // Counts and timestamps only — the recipient_hash column is the primary
+    // key of this table and is never selected into the board.
+    db
+      .prepare('SELECT COUNT(*) AS n, MAX(last_sent_at) AS latest FROM mail_cooldown')
+      .get<CooldownRow>(),
   ]);
 
   const total = Number(count?.n ?? 0);
@@ -233,6 +253,10 @@ export async function readNotifyBoard(
       createdToday: Number(todayCreated?.n ?? 0),
     },
     inbound,
+    cooldown: {
+      count: Number(cooldown?.n ?? 0),
+      latest: cooldown?.latest ?? null,
+    },
   };
 }
 
@@ -354,11 +378,104 @@ function renderChannels(channels: MailChannels): HtmlEscapedString {
 }
 
 // ---------------------------------------------------------------------------
+// The one write: requeue a dead-letter row (coverage audit gap ⚠️9)
+// ---------------------------------------------------------------------------
+
+/** The replay key of an action. Empty when the caller sent nothing usable.
+ * Same contract as admin-content.ts's `normalizeRequestId` (a shared copy
+ * would drag the whole content module into this one). */
+function normalizeRequestId(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const id = raw.trim().toLowerCase();
+  return id.length > 0 && id.length <= 128 ? id : '';
+}
+
+/** The authenticated operator. Never taken from the request body. */
+function normalizeSubject(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const subject = raw.trim();
+  return subject.length > 0 && subject.length <= 256 ? subject : '';
+}
+
+/** True when the failure was the replay key (unique index) rather than a bug. */
+function isReplayViolation(error: unknown): boolean {
+  const message = String((error as { message?: unknown } | null)?.message ?? error);
+  return /UNIQUE constraint failed|append-only/i.test(message);
+}
+
+/** How many audit rows an action really landed — the view itself reports no
+ * rowcount to the caller (a 0-row INSTEAD OF INSERT just changes nothing), so
+ * the receipt is counted back after the batch, same as admin-commercial. */
+async function landedCount(db: Db, requestId: string, action: string): Promise<number> {
+  const row = await db
+    .prepare('SELECT COUNT(*) AS n FROM admin_audit WHERE request_id = ? AND action = ?')
+    .get<{ n: number }>(requestId, action);
+  return Number(row?.n ?? 0);
+}
+
+/**
+ * Put one `failed` notify_outbox row back into the queue (admin-notify-retry).
+ *
+ * Fail-closed: only a row that is still `failed` can be requeued — a
+ * `pending` row is already in the drain and a `sent` row is done, so either
+ * answers `conflict` without touching the state. `last_error` survives on
+ * purpose (the trace of the last failure) and is cleared by the next
+ * successful delivery.
+ *
+ * Nothing is sent here: the claim, the audit row and the state flip land in
+ * one db.batch, and the next sync / daily outbox drain picks the pending row
+ * up. Replaying the same request id answers `replayed` with no second audit
+ * row; a request id whose row changed nothing still keeps its claim (a
+ * receipt), which is why the landing is confirmed by counting the
+ * `notify.retry` audit row rather than by trusting the insert.
+ */
+export async function retryNotifyOutbox(
+  db: Db,
+  input: { id: number; requestId: string; subject: string },
+): Promise<{ result: 'ok' | 'conflict' | 'replayed' }> {
+  const requestId = normalizeRequestId(input.requestId);
+  const subject = normalizeSubject(input.subject);
+  const id = input.id;
+  if (!requestId || !subject || !Number.isSafeInteger(id) || id < 1) return { result: 'conflict' };
+  if (await requestReserved(db, requestId)) return { result: 'replayed' };
+
+  const writes: { sql: string; params: SqlParam[] }[] = [
+    reserveRequestStatement({ requestId, action: 'notify.retry', subject }),
+    {
+      sql: `INSERT INTO admin_notify_retry (request_id, subject, notify_id, note)
+            VALUES (?, ?, ?, ?)`,
+      params: [requestId, subject, id, ''],
+    },
+  ];
+  try {
+    await db.batch(writes);
+  } catch (error) {
+    if (isReplayViolation(error) && (await requestReserved(db, requestId))) {
+      return { result: 'replayed' };
+    }
+    throw error;
+  }
+  if ((await landedCount(db, requestId, 'notify.retry')) !== 1) return { result: 'conflict' };
+  return { result: 'ok' };
+}
+
+// ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
 
-/** The `/admin/monitor/notify` body: channels, quota, delivery, inbound, outbox page. */
-export function renderNotifyBoard(board: NotifyBoard, channels?: MailChannels): HtmlEscapedString {
+/** The `/admin/monitor/notify` body: channels, quota, delivery, inbound, outbox page.
+ *
+ * `canWrite` (default false, so every existing caller keeps the read-only
+ * page) adds the per-row requeue form for `failed` rows. The form carries a
+ * fresh `crypto.randomUUID()` request id in its hidden `request_id` field —
+ * the same convention every other console GET panel uses, so a double submit
+ * replays instead of requeueing twice.
+ */
+export function renderNotifyBoard(
+  board: NotifyBoard,
+  channels?: MailChannels,
+  canWrite = false,
+): HtmlEscapedString {
   const link = (target: number): string => {
     const params = new URLSearchParams();
     if (board.status) params.set('status', board.status);
@@ -387,11 +504,25 @@ export function renderNotifyBoard(board: NotifyBoard, channels?: MailChannels): 
     <td>${entry.attempts}</td>
     <td>${entry.last_error ?? ''}</td>
     <td>${entry.sent_at ?? ''}</td>
+    ${canWrite
+      ? h`<td>${entry.status === 'failed'
+        ? adminForm(
+            '/admin/monitor/notify/retry',
+            crypto.randomUUID(),
+            h`<input type="hidden" name="notify_id" value="${entry.id}">`,
+            '重新投递',
+            `重新投递 #${entry.id}`,
+          )
+        : ''}</td>`
+      : ''}
   </tr>`);
+  const headers = canWrite
+    ? ['编号', '入队时间', '域名', '事件', '收件人（掩码）', '状态', '尝试', '最近错误', '发送时间', '操作']
+    : ['编号', '入队时间', '域名', '事件', '收件人（掩码）', '状态', '尝试', '最近错误', '发送时间'];
   const table = adminTable(
-    ['编号', '入队时间', '域名', '事件', '收件人（掩码）', '状态', '尝试', '最近错误', '发送时间'],
+    headers,
     rows,
-    `notify_outbox 最近 ${board.pageSize} 条，按编号倒序；投递失败只落在 last_error（最多 ${NOTIFY_MAX_ATTEMPTS} 次尝试后转 failed）。`,
+    `notify_outbox 最近 ${board.pageSize} 条，按编号倒序；投递失败只落在 last_error（最多 ${NOTIFY_MAX_ATTEMPTS} 次尝试后转 failed）。${canWrite ? '只有 failed 行提供重投。' : ''}`,
   );
 
   const hasPrev = board.page > 1;
@@ -427,6 +558,8 @@ export function renderNotifyBoard(board: NotifyBoard, channels?: MailChannels): 
       rate === null ? '尚无尝试记录' : 'sent / (sent + failed)')}
   </div>`;
 
+  const cooldown = h`<p class="muted">冷却记录 ${board.cooldown.count} 条 · 最近 ${board.cooldown.latest ?? '—'}；每收件人 10 分钟冷却，仅存哈希，不展示地址。</p>`;
+
   const inbound = board.inbound
     ? h`<div class="stats">
         ${adminStat('入站累计', String(board.inbound.total))}
@@ -440,8 +573,11 @@ export function renderNotifyBoard(board: NotifyBoard, channels?: MailChannels): 
     ${channels ? adminPanel('通道配置（只读）', renderChannels(channels)) : ''}
     ${adminPanel('今日邮件配额（mail_quota，UTC 日）', h`${quotaStats}${quotaTable}
       <p class="muted">口径与 mail-quota.ts 一致：全局 ${quota.globalLimit} 封 / 日、每域 ${quota.domainLimit} 封 / 日，另有每收件人 10 分钟冷却（该表只存哈希，不在此页展示）。</p>`)}
-    ${adminPanel('通知投递（notify_outbox 汇总）', deliveryStats)}
+    ${adminPanel('通知投递（notify_outbox 汇总）', h`${deliveryStats}${cooldown}`)}
     ${adminPanel('入站邮件（inbound_mail）', inbound)}
     ${adminPanel('投递明细（分页 + 状态筛选）', h`${filterForm}${pager}${table}${pager}
-      <p class="muted">本页纯读：不写审计、不占请求号。收件人仅以掩码展示（解密只发生在掩码这一步，无密钥或行损坏显示 ***）。</p>`)}`;
+      ${canWrite ? h`<p class="muted">重新投递将于下一次同步或每日任务的 outbox drain 执行（本操作只把行放回 pending，本页不立即发送）。</p>` : ''}
+      <p class="muted">${canWrite
+        ? '重投不写新页面状态以外的内容：每次提交占一个请求号，重放同一请求号不会重复入队。'
+        : '本页纯读：不写审计、不占请求号。'}收件人仅以掩码展示（解密只发生在掩码这一步，无密钥或行损坏显示 ***）。</p>`)}`;
 }

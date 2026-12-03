@@ -195,6 +195,7 @@ it('raises an error for a failed job, a warning for a silent one and a warning f
   const board = await readMonitorBoard(db, NOW);
   assert.deepEqual(board.alerts, [
     { job: 'scan', level: 'error', reason: '最近一次运行失败' },
+    { job: 'board-poll', level: 'warn', reason: '从未上报运行结果' },
     { job: 'sync-site', level: 'warn', reason: '从未上报运行结果' },
     { job: 'weekly-scan', level: 'warn', reason: '超过 192 小时没有成功记录' },
   ]);
@@ -224,6 +225,7 @@ it('treats a skipped run as neither a failure nor a stale success', async () => 
 
   const board = await readMonitorBoard(db, NOW);
   assert.deepEqual(board.alerts, [
+    { job: 'board-poll', level: 'warn', reason: '从未上报运行结果' },
     { job: 'scan', level: 'warn', reason: '从未上报运行结果' },
     { job: 'sync-site', level: 'warn', reason: '从未上报运行结果' },
     { job: 'weekly-scan', level: 'warn', reason: '从未上报运行结果' },
@@ -233,7 +235,7 @@ it('treats a skipped run as neither a failure nor a stale success', async () => 
 
 it('stays silent when every expected job reported a fresh success', async () => {
   const { db } = openSeededDb();
-  for (const job of ['scan', 'sync-site', 'weekly-scan', 'worker.daily']) {
+  for (const job of ['scan', 'sync-site', 'weekly-scan', 'worker.daily', 'board-poll']) {
     await recordCronRun(db, {
       job,
       status: 'ok',
@@ -243,7 +245,7 @@ it('stays silent when every expected job reported a fresh success', async () => 
   }
   const board = await readMonitorBoard(db, NOW);
   assert.deepEqual(board.alerts, []);
-  assert.equal(board.cron.length, 4);
+  assert.equal(board.cron.length, 5);
 });
 
 it('renders the board sections, the numbers and the alerts in Chinese', async () => {
@@ -288,7 +290,7 @@ it('renders the board sections, the numbers and the alerts in Chinese', async ()
 
 it('renders a green note when there is nothing to report', async () => {
   const { db } = openSeededDb();
-  for (const job of ['scan', 'sync-site', 'weekly-scan', 'worker.daily']) {
+  for (const job of ['scan', 'sync-site', 'weekly-scan', 'worker.daily', 'board-poll']) {
     await recordCronRun(db, {
       job,
       status: 'ok',

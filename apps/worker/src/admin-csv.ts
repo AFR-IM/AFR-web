@@ -7,16 +7,27 @@
 //   · masking happens before this module sees the value (operatorLabel, the
 //     truncated key hash): a CSV never widens what the HTML shows;
 //   · an export is a pure read — no audit row, no request-id claim;
+//   · a cell a spreadsheet would evaluate as a formula (`=`, `+`, `-`, `@`
+//     after optional leading whitespace/control characters) is prefixed with
+//     an apostrophe so the export never executes (CSV formula injection);
 //   · authentication is the caller's job: `handleAdmin` answers 401 before
 //     any board is read, exactly as it does for HTML.
 
 /** Byte order mark, so Excel opens the UTF-8 Chinese headers correctly. */
 export const CSV_BOM = '\uFEFF';
 
+/** A cell a spreadsheet would evaluate as a formula. Leading whitespace and
+ * control characters are part of the trick (` =1+1`), so they count too; the
+ * leading apostrophe is the standard "this is text" marker (OWASP CSV injection). */
+const FORMULA_LIKE = /^[ \t\r\n]*[=+\-@]/;
+
 /** Quote one cell per RFC 4180 (CRLF, doubled quotes). */
 export function csvCell(value: unknown): string {
   if (value === null || value === undefined) return '';
-  const text = String(value);
+  let text = String(value);
+  // Neutralise a formula *before* the quoting decision: the prefixed text
+  // may still contain `,"\r\n` and must then be quoted as usual.
+  if (FORMULA_LIKE.test(text)) text = `'${text}`;
   return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 

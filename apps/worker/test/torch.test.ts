@@ -393,7 +393,7 @@ it('polls the board merchants every ten minutes as the second confirmation chann
   };
   const result = await pollBillingOrders(db, { torch: { ...env, AIPAY_API_KEY: 'charity-key' } },
     { fetchImpl, now: now.getTime() });
-  assert.deepEqual(result, { checked: 1, applied: 1 });
+  assert.deepEqual(result, { checked: 1, applied: 1, failed: 0, skipped: 0 });
   assert.equal(seen.length, 1);
   assert.ok(seen[0]?.includes('/v1/orders/ap_torchpoll0000000000000'));
 

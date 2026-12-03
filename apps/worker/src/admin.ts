@@ -18,10 +18,20 @@ import {
   readOwnerOpsExport,
   renderOwnerOpsPage,
 } from './admin-owner-ops.ts';
-import { readPageParams } from './admin-paging.ts';
+import { readPageParams, adminPager, ADMIN_PAGE_SIZE } from './admin-paging.ts';
 import { describeAipaySlots, renderAipayVerificationPage, verifyAipaySlots } from './admin-aipay.ts';
+import { renderConfigPage } from './admin-config.ts';
 import type { AipayEnv } from './aipay.ts';
-import { readAdminQueue, retryAdminSubmission } from './admin-queue.ts';
+import {
+  maskSubmitterNote,
+  QUEUE_AUDIT_CSV_HEADERS,
+  QUEUE_CSV_HEADERS,
+  queueAuditCsvRow,
+  queueCsvRow,
+  readAdminQueue,
+  readQueueExport,
+  retryAdminSubmission,
+} from './admin-queue.ts';
 import { readSiteStatusBoard, renderSiteStatusBoard, setSiteStatus } from './admin-sites.ts';
 import {
   enqueueAdminRescan,
@@ -34,16 +44,25 @@ import { readScoreDeltas, renderScoreDeltas } from './admin-deltas.ts';
 import { dispatchScanQueue } from './scan-dispatch.ts';
 import { fetchRetirementMap } from './directory-alerts.ts';
 import {
+  CLAIMS_CSV_HEADERS,
+  claimCsvRow,
   closeCorrectionTicket,
   createCorrectionTicket,
   moderateClaims,
   operatorLabel,
+  readClaimsExport,
   readContentBoard,
+  readSubmissionsExport,
+  readTicketsExport,
   reclassifySites,
   rejectSubmission,
   renderContentBoard,
   revokeVerifiedSite,
   setSiteTitle,
+  submissionCsvRow,
+  SUBMISSIONS_CSV_HEADERS,
+  ticketCsvRow,
+  TICKETS_CSV_HEADERS,
   unpublishClaim,
 } from './admin-content.ts';
 import {
@@ -67,7 +86,7 @@ import {
   revokeProForDomain,
 } from './admin-commercial.ts';
 import { readMonitorBoard, renderMonitorBoard, type McpKvLike } from './admin-monitor.ts';
-import { describeMailChannels, readNotifyBoard, renderNotifyBoard } from './admin-notify.ts';
+import { describeMailChannels, readNotifyBoard, renderNotifyBoard, retryNotifyOutbox } from './admin-notify.ts';
 import { AD_PRICE_SLOTS, readSalesBoard, renderSalesPanel, writeAdPrices, writeSalesSwitches } from './admin-sales.ts';
 import { listScoringReleases, publishScoringRelease, renderScoringBoard } from './admin-scoring.ts';
 import { AD_REPORT_CLOSE_PATH, ADS_ADMIN_PATH, closeAdReport, moderateAd, readAdsBoard, renderAdsBoard } from './ads.ts';
@@ -76,7 +95,10 @@ import { recordCharityDonation } from './charity.ts';
 import {
   parseBeneficiaryForm,
   readSettings,
+  readSettingsExport,
   renderSettingsPage,
+  SETTINGS_CSV_HEADERS,
+  settingsCsvRow,
   writeSettings,
   type Beneficiary,
 } from './admin-settings.ts';
@@ -134,6 +156,7 @@ const NOTICES: Record<string, string> = {
   settings_updated: '设置已保存。',
   sales_switches_saved: '售卖开关已保存（D1 设置优先，下单闸门立即生效）。',
   ad_prices_saved: '广告价目已保存（只影响之后的新订单，已有订单金额不变）。',
+  notify_retried: '通知已重新入队（pending），下一次同步或每日任务的 outbox drain 会投递。',
   replayed: '这个请求已经执行过了，重复提交被忽略。',
 };
 
@@ -285,6 +308,18 @@ export type AdminEnv = AdminAccessEnv
     SMTP_FROM?: string;
     /** Dispatches the scan.yml queue drain after an admin rescan enqueue. */
     GITHUB_DISPATCH_TOKEN?: string;
+    /** Turnstile siteverify secret; absent = the human check is fail-open
+     * (reported by the /admin/config status page, never echoed). */
+    TURNSTILE_SECRET?: string;
+    /** Shared token of the queue callback / internal sync / cron report. */
+    QUEUE_TOKEN?: string;
+    /** Public site base URL (magic links, report links). */
+    PUBLIC_SITE_URL?: string;
+    /** SMTP reply-to address (optional). */
+    SMTP_REPLY_TO?: string;
+    /** Webhook secrets of the charity and promo board merchants. */
+    AIPAY_CHARITY_WEBHOOK_SECRET?: string;
+    AIPAY_PROMO_WEBHOOK_SECRET?: string;
     /** KV binding, read-only: the MCP trace on the monitor board reads the
      * rate limiter's own counters (audit P2-15). Never written here. */
     KV?: McpKvLike;
@@ -360,8 +395,24 @@ export async function handleAdmin(
     const db = getDb();
 
     if (request.method === 'GET') {
+      if (url.pathname === '/admin/queue' && url.searchParams.get('format') === 'csv') {
+        // Export the whole section (cap-bounded), not the visible page; the
+        // mask runs at read time, exactly like the HTML board (P2-24).
+        const section = url.searchParams.get('section') ?? 'recent';
+        if (section === 'audit') {
+          const rows = await readQueueExport(db, 'audit');
+          return csvDownload('afr-queue-audit.csv', QUEUE_AUDIT_CSV_HEADERS, rows.map(queueAuditCsvRow));
+        }
+        if (section === 'recent' || section === 'backlog') {
+          const rows = await readQueueExport(db, section);
+          return csvDownload(`afr-queue-${section}.csv`, QUEUE_CSV_HEADERS,
+            rows.map(row => queueCsvRow(row, actor.canWrite)));
+        }
+        return Response.json({ error: 'unknown_export' }, { status: 400, headers });
+      }
       if (isBoard || url.pathname === '/admin/queue') {
-        const board = await readAdminQueue(db);
+        const pageParams = readPageParams(url.searchParams);
+        const board = await readAdminQueue(db, pageParams);
         if (url.pathname === '/admin/queue') {
           // Audit P2-22: the two new columns are operator-only — a reader
           // (canWrite = false) gets the snapshot fields and a null note, the
@@ -384,13 +435,9 @@ export async function handleAdmin(
         /** Priority badge: 1 = an active-Pro owner's rescan jumped the queue. */
         const priorityCell = (priority: number) =>
           priority > 0 ? h`<strong>优先 P${priority}</strong>` : '—';
-        /** The note, contact details masked and truncated (audit P2-22). */
-        const noteCell = (note: string | null): string => {
-          if (!actor.canWrite || !note) return '—';
-          const masked = note.replace(/([\w.+-]+)@([\w.-]+\w)/g, (_m, local: string, domain: string) =>
-            `${local.slice(0, 1)}***@${domain}`);
-          return masked.length > 60 ? `${masked.slice(0, 60)}…` : masked;
-        };
+        /** The note, contact details masked and truncated (audit P2-22) —
+         * one shared mask with the CSV export (admin-queue.ts). */
+        const noteCell = (note: string | null): string => maskSubmitterNote(note, actor.canWrite);
         const queueTable = (rows: typeof board.recent, showRetry: boolean) => adminTable(
           ['域名', '队列状态', '站点状态', '来源', '优先级', '备注', '入队', '结束', ...(showRetry ? ['操作'] : [])],
           rows.map(row => h`<tr><th scope="row">${row.domain}</th><td>${row.status}</td><td>${row.site_status}</td>
@@ -401,16 +448,23 @@ export async function handleAdmin(
               <span>(${row.domain})</span></button></form>` : ''}</td>` : ''}</tr>`),
         );
         const notice = NOTICES[(url.searchParams.get('notice') ?? '').trim()];
+        const queuePager = (key: 'queue_recent' | 'queue_backlog') =>
+          adminPager('/admin/', pageParams, key, { ...board.pagers[key === 'queue_recent' ? 'recent' : 'backlog'], pageSize: ADMIN_PAGE_SIZE });
+        const queueCsvLink = (section: 'recent' | 'backlog' | 'audit') =>
+          h`<p class="muted"><a href="/admin/queue?format=csv&amp;section=${section}">导出该段 CSV（掩码与本页一致）</a></p>`;
         return page('扫描队列', h`${adminNav('/admin/')}${adminSubNav('/admin/')}
           ${localActor ? h`<form method="post" action="/admin/logout"><button type="submit">退出登录</button></form>` : ''}
           ${notice ? adminAlert('ok', notice) : ''}
-          ${adminPanel('待处理（最早 50 条）', board.backlog.length ? queueTable(board.backlog, false) : h`<p>无待处理项。</p>`)}
-          ${adminPanel('最近提交（最多 50 条）', board.recent.length ? queueTable(board.recent, actor.canWrite) : h`<p>暂无提交。</p>`)}
-          ${adminPanel('操作记录（最近 50 条）', adminTable(
+          ${adminPanel('待处理', h`${board.backlog.length ? queueTable(board.backlog, false) : h`<p>无待处理项。</p>`}
+            ${queuePager('queue_backlog')}${queueCsvLink('backlog')}`)}
+          ${adminPanel('最近提交', h`${board.recent.length ? queueTable(board.recent, actor.canWrite) : h`<p>暂无提交。</p>`}
+            ${queuePager('queue_recent')}${queueCsvLink('recent')}`)}
+          ${adminPanel('操作记录（最近 50 条）', h`${adminTable(
             ['时间', '对象', '变更'],
             board.audit.map(entry => h`<tr><td>${entry.created_at}</td><td>${operatorLabel(entry.subject)}</td>
               <td>${entry.before.domain} · #${entry.before.id} (${entry.before.status}) → #${entry.after.id} (${entry.after.status})</td></tr>`),
-          ))}`);
+          )}${queueCsvLink('audit')}`)}
+          `);
       }
       if (url.pathname === '/admin/sites') {
         // The retirement map is the published delisted.json: the board uses it
@@ -438,10 +492,30 @@ export async function handleAdmin(
         const board = await readScoreDeltas(db, { page: Number.isFinite(rawPage) ? rawPage : 1 });
         return page('分数突变复核', renderScoreDeltas(board));
       }
+      if (url.pathname === '/admin/content' && url.searchParams.get('format') === 'csv') {
+        // Export the whole filtered list (cap-bounded), masked like the page.
+        const section = url.searchParams.get('section') ?? 'claims';
+        if (section === 'claims') {
+          const rows = await readClaimsExport(db);
+          return csvDownload('afr-claims.csv', CLAIMS_CSV_HEADERS, rows.map(claimCsvRow));
+        }
+        if (section === 'tickets') {
+          const rows = await readTicketsExport(db);
+          return csvDownload('afr-tickets.csv', TICKETS_CSV_HEADERS, rows.map(ticketCsvRow));
+        }
+        if (section === 'submissions') {
+          const rows = await readSubmissionsExport(db);
+          return csvDownload('afr-submissions.csv', SUBMISSIONS_CSV_HEADERS, rows.map(submissionCsvRow));
+        }
+        return Response.json({ error: 'unknown_export' }, { status: 400, headers });
+      }
       if (url.pathname === '/admin/content') {
         const board = await readContentBoard(db, readPageParams(url.searchParams));
         const notice = NOTICES[(url.searchParams.get('notice') ?? '').trim()];
-        return page('内容与社区', h`${notice ? adminAlert('ok', notice) : ''}${renderContentBoard(board)}`);
+        return page('内容与社区', h`${notice ? adminAlert('ok', notice) : ''}${renderContentBoard(board)}
+          <p class="muted">导出 CSV： <a href="/admin/content?format=csv&amp;section=claims">待审声明</a> ·
+            <a href="/admin/content?format=csv&amp;section=tickets">纠错工单</a> ·
+            <a href="/admin/content?format=csv&amp;section=submissions">待扫提交</a>（列与本页一致）</p>`);
       }
       if (url.pathname === '/admin/content/owners') {
         const rawPage = Number(url.searchParams.get('page') ?? '1');
@@ -496,7 +570,8 @@ export async function handleAdmin(
         return page('监控看板', renderMonitorBoard(board));
       }
       if (url.pathname === '/admin/monitor/notify') {
-        // Read-only observability: no audit row, no request-id claim.
+        // Read-only observability: no audit row, no request-id claim. The
+        // retry forms appear only for an operator (canWrite).
         const rawPage = Number(url.searchParams.get('page') ?? '1');
         const board = await readNotifyBoard(
           db,
@@ -506,7 +581,16 @@ export async function handleAdmin(
           },
           env.EMAIL_ENC_KEY,
         );
-        return page('邮件与通知投递', renderNotifyBoard(board, describeMailChannels(env)));
+        // The retry POST redirects here with a notice code; without reading
+        // it the operator never sees whether the requeue landed.
+        const notice = NOTICES[(url.searchParams.get('notice') ?? '').trim()];
+        return page('邮件与通知投递', h`${notice ? adminAlert('ok', notice) : ''}${renderNotifyBoard(board, describeMailChannels(env), actor.canWrite)}`);
+      }
+      if (url.pathname === '/admin/settings' && url.searchParams.get('format') === 'csv') {
+        // The stored settings, verbatim (they are operational configuration,
+        // not secrets); the operator label is masked like every export.
+        const rows = await readSettingsExport(db);
+        return csvDownload('afr-settings.csv', SETTINGS_CSV_HEADERS, rows.map(settingsCsvRow));
       }
       if (url.pathname === '/admin/settings') {
         const snapshot = await readSettings(db);
@@ -514,11 +598,16 @@ export async function handleAdmin(
         // The AIPAY block is described from the bindings only: rendering the
         // settings page must never call the AIPAY API (the operator pulls the
         // profiles through the verify button instead).
-        return page('设置', renderSettingsPage(
+        return page('设置', h`${renderSettingsPage(
           snapshot,
           notice ? { kind: 'ok', text: notice } : undefined,
           describeAipaySlots(env, snapshot),
-        ));
+        )}
+        <p class="muted"><a href="/admin/settings?format=csv">导出设置 CSV（键 / 值 / 更新时间 / 更新人）</a></p>`);
+      }
+      if (url.pathname === '/admin/config') {
+        // Pure env projection: no database, no network, no audit row.
+        return page('配置状态', renderConfigPage(env));
       }
       if (url.pathname === '/admin/aipay-profiles') {
         // Read-only verification: parallel profile pulls, one overall 8 s
@@ -928,6 +1017,27 @@ export async function handleAdmin(
       });
       if (result.result === 'conflict') return errorPage('发布未执行', result.error, '/admin/scoring');
       return back('/admin/scoring', result.result === 'replayed' ? 'replayed' : 'scoring_published');
+    }
+
+    if (url.pathname === '/admin/monitor/notify/retry') {
+      // Red lines: origin + canWrite checked above, request id claimed in the
+      // same batch, `changes` is always 0 on a write view — `landedCount`
+      // inside retryNotifyOutbox reads the audit row back.
+      // Strict decimal only: Number() would happily accept '0x10' or '1e3'.
+      const rawNotifyId = (form.get('notify_id') ?? '').trim();
+      if (!/^\d{1,15}$/.test(rawNotifyId)) {
+        return errorPage('重投未执行', '缺少通知编号，请刷新页面重试。', '/admin/monitor/notify');
+      }
+      const notifyId = Number(rawNotifyId);
+      const result = await retryNotifyOutbox(db, {
+        id: notifyId,
+        requestId,
+        subject: actor.subject,
+      });
+      if (result.result === 'conflict') {
+        return errorPage('重投未执行', '通知不存在，或它当前不是失败状态（只有 failed 行可以重投）。', '/admin/monitor/notify');
+      }
+      return back('/admin/monitor/notify', result.result === 'replayed' ? 'replayed' : 'notify_retried');
     }
 
     if (url.pathname === '/admin/settings') {

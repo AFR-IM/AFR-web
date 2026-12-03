@@ -1500,4 +1500,103 @@ describe('drainNotifyOutbox', () => {
     const row = raw.prepare('SELECT status FROM notify_outbox WHERE id = 1').get() as { status: string };
     assert.equal(row.status, 'pending', 'the event waits for a provider');
   });
+
+  // --- version guard (concurrent admin retry / second drain) ---------------
+
+  /** Capture console.warn so the stale-write warning can be asserted (and
+   * kept out of the test output). */
+  function captureWarn(): { messages: string[]; restore: () => void } {
+    const messages: string[] = [];
+    const original = console.warn;
+    console.warn = (...args: unknown[]): void => {
+      messages.push(args.map(String).join(' '));
+    };
+    return {
+      messages,
+      restore: () => {
+        console.warn = original;
+      },
+    };
+  }
+
+  it('drops a stale success write when the row was re-queued mid-send', async () => {
+    // Two drains can pick up the same pending row; an admin retry
+    // (admin_notify_retry) resets attempts to 0 while the old send is still
+    // in flight. The old result must not overwrite the audited retry state.
+    const { db, raw } = openSeededDb();
+    await seedOwner(raw, 'example.com');
+    await enqueueScoreChangeNotifications(db, {});
+    // claim version = 3 (drain reads it from the SELECT)
+    raw.prepare('UPDATE notify_outbox SET attempts = 3 WHERE id = 1').run();
+
+    // While the provider call is in flight, the row is re-queued (attempts 0).
+    const impl = (async () => {
+      raw
+        .prepare(
+          `UPDATE notify_outbox
+           SET status = 'pending', attempts = 0, next_attempt_at = NULL, last_error = NULL
+           WHERE id = 1`,
+        )
+        .run();
+      return Response.json({ id: 'email_123' }, { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const warn = captureWarn();
+    let result: { sent: number; failed: number; skipped: number };
+    try {
+      result = await drainNotifyOutbox(db, { secretB64: SECRET, resendApiKey: API_KEY }, impl);
+    } finally {
+      warn.restore();
+    }
+
+    assert.deepEqual(result, { sent: 0, failed: 0, skipped: 1 });
+    const row = raw.prepare('SELECT * FROM notify_outbox WHERE id = 1').get() as unknown as OutboxRow;
+    assert.equal(row.status, 'pending', 'the re-queued state wins over the stale sent write');
+    assert.equal(row.attempts, 0);
+    assert.equal(row.next_attempt_at, null);
+    assert.equal(row.last_error, null);
+    assert.equal(row.sent_at, null, 'no sent_at from the dropped write');
+
+    assert.ok(
+      warn.messages.some((m) => m.includes('stale drain write dropped for id=1')),
+      'the stale write is reported',
+    );
+    assert.ok(
+      warn.messages.every((m) => !m.includes('owner@example.com')),
+      'the warning carries no mail content',
+    );
+  });
+
+  it('drops a stale failure write when the row generation changed mid-send', async () => {
+    // Same guard on the failure path: drain claims attempts=0, the row is
+    // moved to another generation (attempts=7) while the send fails, so the
+    // failure result must not write attempts/last_error back.
+    const { db, raw } = openSeededDb();
+    await seedOwner(raw, 'example.com');
+    await enqueueScoreChangeNotifications(db, {});
+
+    const impl = (async () => {
+      raw.prepare('UPDATE notify_outbox SET attempts = 7 WHERE id = 1').run();
+      return Response.json({ message: 'provider is down' }, { status: 500 });
+    }) as unknown as typeof fetch;
+
+    const warn = captureWarn();
+    let result: { sent: number; failed: number; skipped: number };
+    try {
+      result = await drainNotifyOutbox(db, { secretB64: SECRET, resendApiKey: API_KEY }, impl);
+    } finally {
+      warn.restore();
+    }
+
+    assert.deepEqual(result, { sent: 0, failed: 0, skipped: 1 });
+    const row = raw.prepare('SELECT * FROM notify_outbox WHERE id = 1').get() as unknown as OutboxRow;
+    assert.equal(row.attempts, 7, 'the newer generation is untouched');
+    assert.equal(row.last_error, null, 'the stale failure did not write last_error');
+    assert.equal(row.next_attempt_at, null, 'no cooldown from the dropped write');
+    assert.equal(row.status, 'pending');
+    assert.ok(
+      warn.messages.some((m) => m.includes('stale drain write dropped for id=1')),
+      'the stale write is reported',
+    );
+  });
 });

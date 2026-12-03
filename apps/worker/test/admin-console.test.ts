@@ -89,13 +89,20 @@ test('an unauthenticated request gets no console page at all', async t => {
   t.after(() => raw.close());
   const app = createApp({ db });
   // The board itself answers with the login form; every other console page
-  // refuses without a session.
+  // refuses without a session — including the config status page and the
+  // CSV exports (auth runs before the format/section branches).
   const board = await app.request(base + '/admin/', undefined, env);
   assert.equal(board.status, 200);
   assert.match(await board.text(), /管理员登录/);
-  for (const path of ['/admin/content', '/admin/monitor', '/admin/settings', '/admin/queue', '/admin/scoring', '/admin/commercial']) {
+  for (const path of [
+    '/admin/content', '/admin/monitor', '/admin/settings', '/admin/queue', '/admin/scoring', '/admin/commercial',
+    '/admin/config',
+    '/admin/queue?format=csv&section=recent',
+    '/admin/content?format=csv&section=claims',
+    '/admin/settings?format=csv',
+  ]) {
     const response = await app.request(base + path, undefined, env);
-    assert.equal(response.status, 401);
+    assert.equal(response.status, 401, path);
   }
 });
 
@@ -501,4 +508,56 @@ test('a sponsorship moderation form is routed to the commercial ledger', async t
   const audit = await db.prepare("SELECT COUNT(*) AS n FROM admin_audit WHERE action LIKE 'ads.%'").get<{ n: number }>();
   assert.equal(audit?.n, 0);
   assert.equal(raw.prepare('SELECT COUNT(*) AS n FROM ads WHERE id = 999999').get<{ n: number }>()?.n, 0);
+});
+
+test('the config page projects the environment without echoing secrets', async t => {
+  const { db, raw } = openSeededDb();
+  t.after(() => raw.close());
+  const app = createApp({ db });
+  const cookie = await login(app);
+
+  const canary = '0xSECRETCANARY-never-echo-this-value';
+  const response = await app.request(base + '/admin/config', { headers: { Cookie: cookie } },
+    { ...env, TURNSTILE_SECRET: canary });
+  assert.equal(response.status, 200);
+  const html = await response.text();
+  assert.match(html, /配置状态/);
+  assert.match(html, /<code>TURNSTILE_SECRET<\/code>/, 'the row names the variable');
+  assert.match(html, /已配置/, 'a configured secret reports presence only');
+  assert.ok(!html.includes(canary), 'the secret value must never be echoed');
+  assert.ok(!html.includes(env.ADMIN_LOGIN_SECRET), 'the local login secret must never be echoed');
+});
+
+test('the CSV exports answer only to an authenticated operator', async t => {
+  const { db, raw } = openSeededDb();
+  t.after(() => raw.close());
+  const app = createApp({ db });
+  const cookie = await login(app);
+  const get = (path: string) => app.request(base + path, { headers: { Cookie: cookie } }, env);
+
+  // Unknown sections are refused on every export that has them.
+  for (const path of ['/admin/queue?format=csv&section=bogus', '/admin/content?format=csv&section=bogus']) {
+    const response = await get(path);
+    assert.equal(response.status, 400, path);
+    assert.deepEqual(await response.json(), { error: 'unknown_export' });
+  }
+
+  const recent = await get('/admin/queue?format=csv&section=recent');
+  assert.equal(recent.status, 200);
+  assert.match(recent.headers.get('content-type') ?? '', /text\/csv/);
+  assert.match(recent.headers.get('content-disposition') ?? '', /afr-queue-recent\.csv/);
+  // response.text() strips a leading BOM (UTF-8 decode), so assert the bytes.
+  const bytes = new Uint8Array(await recent.arrayBuffer());
+  assert.deepEqual([...bytes.slice(0, 3)], [0xef, 0xbb, 0xbf], 'the BOM lets Excel read the Chinese headers');
+  assert.ok(new TextDecoder().decode(bytes).includes('域名'), 'the export carries the page columns');
+
+  const claims = await get('/admin/content?format=csv&section=claims');
+  assert.equal(claims.status, 200);
+  assert.match(claims.headers.get('content-type') ?? '', /text\/csv/);
+  assert.match(claims.headers.get('content-disposition') ?? '', /afr-claims\.csv/);
+
+  const settings = await get('/admin/settings?format=csv');
+  assert.equal(settings.status, 200);
+  assert.match(settings.headers.get('content-type') ?? '', /text\/csv/);
+  assert.match(settings.headers.get('content-disposition') ?? '', /afr-settings\.csv/);
 });

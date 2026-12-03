@@ -452,7 +452,11 @@ export async function runAipayReconcileCron(db: Db, env: AipayEnv, fetchImpl: ty
  * duplicated confirmation can never apply twice (the event key is the
  * canonical-order hash).
  *
- * Bounded per run; one unreachable order never stops the others.
+ * Bounded per run; one unreachable order never stops the others. Every run
+ * reports what happened: `checked` (orders actually asked about), `applied`
+ * (state transitions committed), `failed` (per-order errors — the caller
+ * records a monitoring failure when this is non-zero) and `skipped` (rows
+ * left alone because their merchant key is not configured).
  */
 export interface BoardPollEnv {
   torch?: AipayEnv;
@@ -461,7 +465,7 @@ export interface BoardPollEnv {
 
 export async function pollBillingOrders(db: Db, envs: BoardPollEnv,
   { limit = 20, fetchImpl = fetch, now = Date.now() }: { limit?: number; fetchImpl?: typeof fetch; now?: number } = {},
-): Promise<{ checked: number; applied: number }> {
+): Promise<{ checked: number; applied: number; failed: number; skipped: number }> {
   const rows = await db
     .prepare(
       `SELECT merchant_order_id, purpose, aipay_reference
@@ -475,9 +479,16 @@ export async function pollBillingOrders(db: Db, envs: BoardPollEnv,
     );
   let checked = 0;
   let applied = 0;
+  let failed = 0;
+  let skipped = 0;
   for (const row of rows) {
     const env = row.purpose === 'torch' ? envs.torch : row.purpose === 'promo' ? envs.promo : undefined;
-    if (!env?.AIPAY_API_KEY?.trim()) continue;
+    if (!env?.AIPAY_API_KEY?.trim()) {
+      // No merchant key for this purpose: the order cannot be confirmed yet,
+      // which is a configuration state, not a failure.
+      skipped += 1;
+      continue;
+    }
     try {
       const canonical = await getAipayOrder(env, row.aipay_reference, fetchImpl);
       checked += 1;
@@ -492,8 +503,9 @@ export async function pollBillingOrders(db: Db, envs: BoardPollEnv,
       const outcome = await recordCanonicalOrder(db, local, canonical, `reconcile:${hash}`, hash, 'reconcile', now);
       if (outcome === 'applied') applied += 1;
     } catch (error) {
+      failed += 1;
       console.warn(`board poll: ${row.merchant_order_id}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  return { checked, applied };
+  return { checked, applied, failed, skipped };
 }

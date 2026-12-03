@@ -55,6 +55,7 @@ import {
 } from './admin-ui.ts';
 import {
   adminPager,
+  ADMIN_EXPORT_CAP,
   ADMIN_PAGE_SIZE,
   normalizeParams,
   pageNumber,
@@ -87,6 +88,18 @@ const TITLE_MAX = 200;
 const REJECTABLE_STATUSES = ['queued', 'pending'] as const;
 /** The kinds a correction ticket may carry. */
 const TICKET_KINDS = ['category', 'title', 'score', 'status', 'other'] as const;
+
+/** Column list / filter / order shared by the paged lists and their CSV
+ * exports (coverage audit P2-24), so a column can never mean two things. */
+const CLAIM_SELECT = 'id, domain, statement, created_at';
+const CLAIM_WHERE_PENDING = `status = 'pending'`;
+const CLAIM_ORDER = 'id ASC';
+const TICKET_SELECT = `id, domain, kind, detail, status, subject, created_at, updated_at, closed_at`;
+const TICKET_ORDER = `CASE WHEN status = 'open' THEN 0 ELSE 1 END, id ASC`;
+const SUBMISSION_SELECT = 'id, domain, source, status, created_at';
+const SUBMISSION_WHERE = `status IN ('${REJECTABLE_STATUSES.join("', '")}')
+           AND domain IS NOT NULL AND trim(domain) <> ''`;
+const SUBMISSION_ORDER = '(created_at IS NULL), created_at ASC, id ASC';
 
 // ---------------------------------------------------------------------------
 // Board data
@@ -216,6 +229,24 @@ interface TitleRow {
   title_override: string;
 }
 
+/** The board view of one claim row. */
+function toPendingClaim(row: ClaimRow): PendingClaim {
+  return { id: row.id, domain: row.domain ?? '', statement: row.statement ?? '', created_at: row.created_at };
+}
+
+/** The board view of one correction-ticket row. */
+function toTicket(row: TicketRow): CorrectionTicket {
+  return {
+    id: row.id, domain: row.domain, kind: row.kind, detail: row.detail, status: row.status,
+    subject: row.subject, created_at: row.created_at, updated_at: row.updated_at, closed_at: row.closed_at,
+  };
+}
+
+/** The board view of one still-queued submission row. */
+function toPendingSubmission(row: SubmissionRow): PendingSubmission {
+  return { id: row.id, domain: row.domain, source: row.source, status: row.status, created_at: row.created_at };
+}
+
 /**
  * The private board data. Call only after the admin access check passed.
  *
@@ -227,23 +258,23 @@ interface TitleRow {
 export async function readContentBoard(db: Db, params: Record<string, string> = {}): Promise<ContentBoard> {
   const [claims, published, tickets, verified, submissions, titleOverrides, otherSites, categories, other, audit] = await Promise.all([
     readPaged<ClaimRow>(db, {
-      select: 'id, domain, statement, created_at',
+      select: CLAIM_SELECT,
       from: 'claims',
-      where: `status = 'pending'`,
-      orderBy: 'id ASC',
+      where: CLAIM_WHERE_PENDING,
+      orderBy: CLAIM_ORDER,
       page: pageNumber(params, 'claims'),
     }),
     readPaged<ClaimRow>(db, {
-      select: 'id, domain, statement, created_at',
+      select: CLAIM_SELECT,
       from: 'claims',
       where: `status = 'published'`,
       orderBy: 'id DESC',
       page: pageNumber(params, 'published'),
     }),
     readPaged<TicketRow>(db, {
-      select: `id, domain, kind, detail, status, subject, created_at, updated_at, closed_at`,
+      select: TICKET_SELECT,
       from: 'admin_correction_tickets',
-      orderBy: `CASE WHEN status = 'open' THEN 0 ELSE 1 END, id ASC`,
+      orderBy: TICKET_ORDER,
       page: pageNumber(params, 'tickets'),
     }),
     readPaged<VerifiedRow>(db, {
@@ -259,11 +290,10 @@ export async function readContentBoard(db: Db, params: Record<string, string> = 
       page: pageNumber(params, 'verified'),
     }),
     readPaged<SubmissionRow>(db, {
-      select: 'id, domain, source, status, created_at',
+      select: SUBMISSION_SELECT,
       from: 'submissions',
-      where: `status IN ('${REJECTABLE_STATUSES.join("', '")}')
-           AND domain IS NOT NULL AND trim(domain) <> ''`,
-      orderBy: '(created_at IS NULL), created_at ASC, id ASC',
+      where: SUBMISSION_WHERE,
+      orderBy: SUBMISSION_ORDER,
       page: pageNumber(params, 'submissions'),
     }),
     readPaged<TitleRow>(db, {
@@ -308,29 +338,9 @@ export async function readContentBoard(db: Db, params: Record<string, string> = 
   };
 
   return {
-    pendingClaims: claims.rows.map(row => ({
-      id: row.id,
-      domain: row.domain ?? '',
-      statement: row.statement ?? '',
-      created_at: row.created_at,
-    })),
-    publishedClaims: published.rows.map(row => ({
-      id: row.id,
-      domain: row.domain ?? '',
-      statement: row.statement ?? '',
-      created_at: row.created_at,
-    })),
-    tickets: tickets.rows.map(row => ({
-      id: row.id,
-      domain: row.domain,
-      kind: row.kind,
-      detail: row.detail,
-      status: row.status,
-      subject: row.subject,
-      created_at: row.created_at,
-      updated_at: row.updated_at,
-      closed_at: row.closed_at,
-    })),
+    pendingClaims: claims.rows.map(toPendingClaim),
+    publishedClaims: published.rows.map(toPendingClaim),
+    tickets: tickets.rows.map(toTicket),
     verifiedSites: verified.rows.map(row => ({
       domain: row.domain,
       title: row.title,
@@ -339,13 +349,7 @@ export async function readContentBoard(db: Db, params: Record<string, string> = 
       verify_method: row.verify_method,
       mailbox_registered: row.mailbox_registered === 1 ? 1 : 0,
     })),
-    pendingSubmissions: submissions.rows.map(row => ({
-      id: row.id,
-      domain: row.domain,
-      source: row.source,
-      status: row.status,
-      created_at: row.created_at,
-    })),
+    pendingSubmissions: submissions.rows.map(toPendingSubmission),
     titleOverrides: titleOverrides.rows.map(row => ({
       domain: row.domain,
       title: row.title,
@@ -948,6 +952,65 @@ export async function closeCorrectionTicket(
   // A lost race leaves the ticket open and no audit row.
   if ((await landedCount(db, requestId, 'ticket.close')) !== 1) return { result: 'conflict' };
   return { result: 'applied' };
+}
+
+// ---------------------------------------------------------------------------
+// CSV exports (coverage audit P2-24) — pure reads: no audit row, no request id
+// ---------------------------------------------------------------------------
+
+/** The pending-claim columns, in the page's order (the checkbox and the
+ * decision buttons are forms, not data). */
+export const CLAIMS_CSV_HEADERS = ['域名', '声明', '创建时间'];
+
+/** Every pending claim, oldest first, bounded by `cap`. */
+export async function readClaimsExport(db: Db, cap = ADMIN_EXPORT_CAP): Promise<PendingClaim[]> {
+  const rows = await db
+    .prepare(`SELECT ${CLAIM_SELECT} FROM claims WHERE ${CLAIM_WHERE_PENDING} ORDER BY ${CLAIM_ORDER} LIMIT ?`)
+    .all<ClaimRow>(cap);
+  return rows.map(toPendingClaim);
+}
+
+/** One pending claim as CSV cells — the page's columns, no derived field. */
+export function claimCsvRow(claim: PendingClaim): unknown[] {
+  return [claim.domain, claim.statement, claim.created_at ?? ''];
+}
+
+/** The correction-ticket columns, in the page's order (the close form is a
+ * form, not data). */
+export const TICKETS_CSV_HEADERS = ['编号', '域名', '类型', '说明', '状态', '操作人', '创建', '更新', '关闭'];
+
+/** Every correction ticket, open ones first, bounded by `cap`. */
+export async function readTicketsExport(db: Db, cap = ADMIN_EXPORT_CAP): Promise<CorrectionTicket[]> {
+  const rows = await db
+    .prepare(`SELECT ${TICKET_SELECT} FROM admin_correction_tickets ORDER BY ${TICKET_ORDER} LIMIT ?`)
+    .all<TicketRow>(cap);
+  return rows.map(toTicket);
+}
+
+/** One ticket as CSV cells. The operator travels verbatim, exactly like the
+ * page's 操作人 column. */
+export function ticketCsvRow(ticket: CorrectionTicket): unknown[] {
+  return [
+    ticket.id, ticket.domain, ticket.kind, ticket.detail, ticket.status,
+    ticket.subject, ticket.created_at, ticket.updated_at, ticket.closed_at ?? '',
+  ];
+}
+
+/** The queued-submission columns, in the page's order (the reject form is a
+ * form, not data). */
+export const SUBMISSIONS_CSV_HEADERS = ['编号', '域名', '来源', '队列状态', '入队时间'];
+
+/** Every still-queued submission, oldest first, bounded by `cap`. */
+export async function readSubmissionsExport(db: Db, cap = ADMIN_EXPORT_CAP): Promise<PendingSubmission[]> {
+  const rows = await db
+    .prepare(`SELECT ${SUBMISSION_SELECT} FROM submissions WHERE ${SUBMISSION_WHERE} ORDER BY ${SUBMISSION_ORDER} LIMIT ?`)
+    .all<SubmissionRow>(cap);
+  return rows.map(toPendingSubmission);
+}
+
+/** One queued submission as CSV cells. */
+export function submissionCsvRow(submission: PendingSubmission): unknown[] {
+  return [submission.id, submission.domain, submission.source ?? '', submission.status, submission.created_at ?? ''];
 }
 
 // ---------------------------------------------------------------------------

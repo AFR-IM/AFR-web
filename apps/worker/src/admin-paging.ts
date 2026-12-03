@@ -38,6 +38,8 @@ export const PAGE_KEYS = [
   'orders',
   'keys',
   'ownerops',
+  'queue_recent',
+  'queue_backlog',
 ] as const;
 export type PageKey = (typeof PAGE_KEYS)[number];
 

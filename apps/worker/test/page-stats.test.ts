@@ -21,6 +21,7 @@ import {
   PAGE_STATS_DAILY_BUDGET,
   PAGE_STATS_DAILY_CAP,
   PAGE_STATS_RATE_LIMIT,
+  refreshPlatformStats,
 } from '../src/index.ts';
 import { readMonitorBoard, renderMonitorBoard } from '../src/admin-monitor.ts';
 import { openSeededDb, SCHEMA_SQL } from './helpers.ts';
@@ -253,6 +254,8 @@ describe('GET /api/v1/stats — traffic and platform fields', () => {
     raw
       .prepare('INSERT INTO badge_referrers (day, host, hits) VALUES (?, ?, ?)')
       .run(new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 10), 'a.example', 2);
+    // The GET never counts: seed the snapshot the way worker.daily does.
+    await refreshPlatformStats(db);
 
     const res = await createApp({ db }).request('/api/v1/stats');
     assert.equal(res.status, 200);
@@ -282,6 +285,7 @@ describe('GET /api/v1/stats — traffic and platform fields', () => {
   it('reports zeros and a null since before any page beacon has run', async () => {
     clearPlatformStatsCache();
     const { db } = openSeededDb();
+    await refreshPlatformStats(db); // the platform group needs a seeded snapshot, not a COUNT
     const res = await createApp({ db }).request('/api/v1/stats');
     const body = await res.json();
     assert.deepEqual(body.traffic, {
@@ -294,31 +298,40 @@ describe('GET /api/v1/stats — traffic and platform fields', () => {
     assert.deepEqual(body.platform, { scans: 2, evidence: 2, badge_hosts_7d: 0, submissions: 0 });
   });
 
-  it('serves the platform aggregate from memory for the TTL (one COUNT, not one per request)', async () => {
+  it('never counts on the read path: memo, then snapshot-or-null, then refresh visibility', async () => {
     clearPlatformStatsCache();
     const realNow = Date.now;
     let offsetMs = 0;
     Date.now = () => realNow() + offsetMs;
     try {
+      // (1) A refreshed snapshot answers (evidence=2).
       const first = openSeededDb();
+      await refreshPlatformStats(first.db);
       const a = await (await createApp({ db: first.db }).request('/api/v1/stats')).json();
       assert.equal(a.platform.evidence, 2);
 
-      // A different database with one more evidence row: within the TTL the
-      // memoised aggregate is served, so the new row is NOT counted yet. This
-      // is the trade-off that keeps a ~214k-row COUNT off every origin hit.
+      // (2) A different database with one more evidence row and NO snapshot:
+      // within the 60s TTL the memo answers, so the new row is not visible —
+      // the request never even touches this database.
       const second = openSeededDb();
       second.raw
         .prepare('INSERT INTO evidence (scan_id, check_id, status, points, max_points, evidence_type, evidence_ref) VALUES (1, ?, ?, 1, 1, ?, ?)')
         .run('l1.test', 'pass', 'http-head', '/');
+      second.raw.prepare('DELETE FROM stats_snapshot').run(); // proof: the memo, not the table, answered
       const b = await (await createApp({ db: second.db }).request('/api/v1/stats')).json();
       assert.equal(b.platform.evidence, 2, 'within the TTL the cache answers');
 
-      // The TTL must expire on its own — a cache that only ever empties when a
-      // test remembers to clear it would never refresh in production.
+      // (3) Past the TTL the memo expires — and the GET still never counts:
+      // the snapshot is gone, so it reports null although evidence=3 exists.
       offsetMs = 61_000;
       const c = await (await createApp({ db: second.db }).request('/api/v1/stats')).json();
-      assert.equal(c.platform.evidence, 3, 'past the TTL the fresh count is read');
+      assert.equal(c.platform, null, 'no snapshot → null, never a live COUNT');
+
+      // (4) The cron writer seeds the table and clears the memo: the fresh
+      // value is visible on the very next request, no waiting out the TTL.
+      await refreshPlatformStats(second.db);
+      const d = await (await createApp({ db: second.db }).request('/api/v1/stats')).json();
+      assert.equal(d.platform.evidence, 3, 'refreshPlatformStats output is served immediately');
     } finally {
       Date.now = realNow;
       clearPlatformStatsCache();
@@ -329,6 +342,7 @@ describe('GET /api/v1/stats — traffic and platform fields', () => {
     clearPlatformStatsCache();
     const { db, raw } = openSeededDb();
     raw.exec('DROP TABLE page_stats');
+    await refreshPlatformStats(db); // seed the snapshot: the platform group does not depend on page_stats
 
     const res = await createApp({ db }).request('/api/v1/stats');
     assert.equal(res.status, 200, 'the endpoint still answers — the homepage build depends on it');

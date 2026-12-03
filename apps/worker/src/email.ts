@@ -970,27 +970,48 @@ export async function drainNotifyOutbox(
     );
 
     if (sent.ok) {
-      await db
+      // Version guard: `attempts` is the claim version read by the SELECT.
+      // If an admin retry (admin_notify_retry resets attempts to 0) or another
+      // drain touched the row while this send was in flight, the guarded
+      // UPDATE matches nothing and the audited state must not be overwritten.
+      const claim = Number(row.attempts ?? 0);
+      const write = await db
         .prepare(
-          `UPDATE notify_outbox SET status = 'sent', sent_at = ?, last_error = NULL WHERE id = ?`,
+          `UPDATE notify_outbox SET status = 'sent', sent_at = ?, last_error = NULL
+           WHERE id = ? AND status = 'pending' AND attempts = ?`,
         )
-        .run(now.toISOString(), id);
+        .run(now.toISOString(), id, claim);
+      if (write.changes === 0) {
+        // stale write (row re-queued/retried mid-flight) — count as skipped
+        console.warn(`notify: stale drain write dropped for id=${id}`);
+        result.skipped += 1;
+        continue;
+      }
       result.sent += 1;
     } else {
-      const attempts = Number(row.attempts ?? 0) + 1;
+      const claim = Number(row.attempts ?? 0);
+      const attempts = claim + 1;
       const status = attempts >= NOTIFY_MAX_ATTEMPTS ? 'failed' : 'pending';
       // Cool down before the next try: a provider outage must not burn all
       // attempts inside one rebuild (the sync endpoint runs per page).
       const nextAttemptAt = new Date(
         now.getTime() + NOTIFY_RETRY_COOLDOWN_MS * attempts,
       ).toISOString();
-      await db
+      // Same version guard as the success path: the WHERE clause pins the
+      // claim version (`claim`, not the incremented value) so a mid-flight
+      // retry/other drain wins over this stale failure result.
+      const write = await db
         .prepare(
           `UPDATE notify_outbox
            SET attempts = ?, status = ?, last_error = ?, next_attempt_at = ?
-           WHERE id = ?`,
+           WHERE id = ? AND status = 'pending' AND attempts = ?`,
         )
-        .run(attempts, status, truncate(sent.error ?? 'unknown error', 200), nextAttemptAt, id);
+        .run(attempts, status, truncate(sent.error ?? 'unknown error', 200), nextAttemptAt, id, claim);
+      if (write.changes === 0) {
+        console.warn(`notify: stale drain write dropped for id=${id}`);
+        result.skipped += 1;
+        continue;
+      }
       result.failed += 1;
     }
   }

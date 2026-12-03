@@ -250,3 +250,39 @@ test('bounds parallel refreshes and rejects malformed or oversized JWKS response
     assert.equal(await verifyAdminAccess(request(await tokenFor(currentEnv)), currentEnv), null);
   }
 });
+
+test('a reader may read the config page but never retry a dead-letter row', async t => {
+  const env = envFor('reader-console') as WorkerEnv;
+  const { db, raw } = openSeededDb();
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ keys: [key.jwk] }));
+  raw.prepare(`INSERT INTO notify_outbox (domain, event_key, event_type, status, attempts, last_error, created_at)
+               VALUES ('example.com', 'example.com|added|2026-12-01T08:00:00.000Z', 'added', 'failed', 5, 'provider rejected', '2026-12-01T08:00:00.000Z')`)
+    .run();
+  const app = createApp({ db });
+  const readerJwt = await tokenFor(env);
+  const origin = 'https://admin.example.com';
+
+  // Reading is the reader's right: the config status page renders behind the
+  // JWT, and without any JWT it is still a 401.
+  const config = await app.request(`${origin}/admin/config`, { headers: { [assertionHeader]: readerJwt } }, env);
+  assert.equal(config.status, 200);
+  assert.match(await config.text(), /<code>TURNSTILE_SECRET<\/code>/);
+  const anonymous = await app.request(`${origin}/admin/config`, undefined, env);
+  assert.equal(anonymous.status, 401);
+
+  // The write gate runs before the form is even parsed: a same-origin,
+  // well-formed retry from a reader is the JSON 403, with no receipt and no
+  // state change — the permission matrix the audit asked for.
+  const post = await app.request(`${origin}/admin/monitor/notify/retry`, {
+    method: 'POST',
+    headers: { [assertionHeader]: readerJwt, Origin: origin },
+    body: new URLSearchParams({ request_id: crypto.randomUUID(), notify_id: '1' }),
+  }, env);
+  assert.equal(post.status, 403);
+  assert.deepEqual(await post.json(), { error: 'forbidden' });
+  const audit = raw.prepare('SELECT COUNT(*) AS n FROM admin_audit').get() as { n: number };
+  assert.equal(audit.n, 0, 'a refused retry writes no receipt');
+  const row = raw.prepare('SELECT status, attempts FROM notify_outbox WHERE id = 1').get() as { status: string; attempts: number };
+  assert.equal(row.status, 'failed');
+  assert.equal(row.attempts, 5, 'the dead letter is untouched');
+});

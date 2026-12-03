@@ -540,6 +540,121 @@ export function clearPlatformStatsCache(): void {
   platformStatsCache = null;
 }
 
+/** How long a `stats_snapshot` row is served as *fresh*. The row is
+ * refreshed by the worker.daily cron, so 24h bounds the staleness of the
+ * homepage numbers while still surviving a day of failed cron runs. */
+const PLATFORM_STATS_SNAPSHOT_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** Absolute ceiling on the snapshot's age: past this the row is unusable and
+ * the endpoint reports `platform: null` instead. It sits well beyond the
+ * monitor board's 30h `worker.daily` staleness warning (STALE_CRON_HOURS):
+ * an operator hears about a stopped refresh long before the homepage numbers
+ * would go blank, and counters that lag more than 72h (three missed
+ * refreshes) mislead more than an honestly absent block. */
+const PLATFORM_STATS_MAX_STALE_MS = 72 * 3600_000;
+
+/** The four aggregate COUNTs behind the `platform` group — the expensive
+ * read (~233k D1 row reads: every evidence row, every scan, every submission
+ * and the badge hosts of the last 7 days). This is the cost `stats_snapshot`
+ * exists to avoid, so it is reached from exactly two places: the cron writer
+ * refreshPlatformStats() and the tests. The public GET never calls it.
+ * Returns undefined when a source table is gone, so the writer persists
+ * nothing instead of a fabricated zero. */
+async function countPlatformStats(db: Db, nowMs: number): Promise<PlatformStats | undefined> {
+  try {
+    return (
+      (await db
+        .prepare(
+          `SELECT (SELECT COUNT(*) FROM scans) AS scans,
+                  (SELECT COUNT(*) FROM evidence) AS evidence,
+                  (SELECT COUNT(*) FROM submissions) AS submissions,
+                  (SELECT COUNT(DISTINCT host) FROM badge_referrers WHERE day >= ?) AS badge_hosts_7d`,
+        )
+        .get<PlatformStats>(new Date(nowMs - 6 * DAY_MS).toISOString().slice(0, 10))) ?? undefined
+    );
+  } catch (err) {
+    console.warn(
+      `stats: platform unavailable (${err instanceof Error ? err.message : String(err)})`,
+    );
+    return undefined;
+  }
+}
+
+/** Read the materialised platform aggregate: one row read instead of four
+ * full-table COUNTs. This is the GET's *only* source — the public endpoint
+ * never counts (a single COUNT is ~233k row reads and burned 47% of the
+ * free-tier daily quota on 2026-12-03), so the decision tree is:
+ *
+ *   * age <= PLATFORM_STATS_SNAPSHOT_TTL_MS (24h) → serve the payload;
+ *   * 24h < age <= PLATFORM_STATS_MAX_STALE_MS (72h) → serve the STALE
+ *     payload anyway: stale numbers beat a blank block, and cumulative
+ *     counters lagging a day are acceptable;
+ *   * older / no row / no table / corrupt or illegal payload → undefined,
+ *     which the endpoint reports as `platform: null`. Never a live COUNT.
+ *
+ * 72h is chosen against the board's 30h `worker.daily` staleness warning —
+ * an operator is told about a stopped refresh long before the snapshot
+ * expires (see PLATFORM_STATS_MAX_STALE_MS). Deployments must therefore
+ * seed the table once (run refreshPlatformStats or apply a fresh snapshot)
+ * before the read path can report anything but null.
+ *
+ * The read path never writes: only refreshPlatformStats() touches the table,
+ * so read traffic cannot consume write quota.
+ * The whole read is wrapped because the node:sqlite adapter prepares
+ * eagerly — a missing table throws at `db.prepare(...)`, not at `.get()`. */
+async function readPlatformSnapshot(db: Db, nowMs: number): Promise<PlatformStats | undefined> {
+  let row: { payload: string; computed_at: string } | undefined;
+  try {
+    row = await db
+      .prepare('SELECT payload, computed_at FROM stats_snapshot WHERE id = 1')
+      .get<{ payload: string; computed_at: string }>();
+  } catch {
+    return undefined;
+  }
+  if (!row) return undefined;
+  const computedMs = Date.parse(row.computed_at);
+  if (!Number.isFinite(computedMs)) return undefined;
+  if (nowMs - computedMs > PLATFORM_STATS_MAX_STALE_MS) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(row.payload);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== 'object') return undefined;
+  const source = parsed as Record<string, unknown>;
+  const stats: PlatformStats = { scans: 0, evidence: 0, submissions: 0, badge_hosts_7d: 0 };
+  for (const key of ['scans', 'evidence', 'submissions', 'badge_hosts_7d'] as const) {
+    const value = source[key];
+    // Non-negative safe integer or the whole payload is corrupt (a counter
+    // can never go below zero; anything else is a bad write, not a number).
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return undefined;
+    stats[key] = value;
+  }
+  return stats;
+}
+
+/** Recompute the platform aggregate and UPSERT it into `stats_snapshot`
+ * (single row, `id = 1`). This is the table's only writer: the daily cron
+ * calls it, while GET /api/v1/stats only ever reads — the COUNT lives here
+ * and in the tests, nowhere else. A COUNT that fails (missing source table)
+ * persists nothing rather than a partial snapshot. The in-process read memo
+ * is dropped on success so the cron's fresh numbers are visible immediately.
+ * Throws when `stats_snapshot` does not exist — apply
+ * migrations/stats-snapshot.sql before wiring the cron. */
+export async function refreshPlatformStats(db: Db, now = new Date()): Promise<void> {
+  const platform = await countPlatformStats(db, now.getTime());
+  if (!platform) return;
+  await db
+    .prepare(
+      `INSERT INTO stats_snapshot (id, payload, computed_at) VALUES (1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, computed_at = excluded.computed_at`,
+    )
+    .run(JSON.stringify(platform), now.toISOString());
+  // Cron-fresh numbers must not wait out the 60s memo.
+  clearPlatformStatsCache();
+}
+
 /** The three on-demand scan request tiers */
 export interface ScanRateLimits {
   ip: RateLimiter;
@@ -1707,34 +1822,25 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
         `stats: traffic unavailable (${err instanceof Error ? err.message : String(err)})`,
       );
     }
-    // The platform aggregate is memoised for PLATFORM_STATS_TTL_MS: counting
-    // ~214k evidence rows costs that many D1 row reads, and at the free tier's
-    // 5M reads/day an uncached COUNT on every origin hit would dominate the
-    // budget (the response is also edge-cached for 60s where the platform
-    // honours it — this is the layer that holds even when that cache misses).
+    // The platform aggregate is served in two layers (cheapest first):
+    //   1. the in-process memo (PLATFORM_STATS_TTL_MS) — spans requests in
+    //      one isolate;
+    //   2. `stats_snapshot` (1 row read) — the materialised aggregate,
+    //      fresh for PLATFORM_STATS_SNAPSHOT_TTL_MS (24h) and still served
+    //      stale up to PLATFORM_STATS_MAX_STALE_MS (72h), because stale
+    //      numbers beat a blank block.
+    // There is NO layer 3: the public GET never runs the four full-table
+    // COUNTs (~233k row reads each). 10 such COUNTs burned 47% of the
+    // free-tier 5M-reads/day budget on 2026-12-03 and the endpoint 500ed.
+    // COUNT lives only in refreshPlatformStats() (worker.daily) and tests;
+    // when the snapshot is unusable this answers `platform: null`.
     let platform: PlatformStats | undefined;
     const nowMs = Date.now();
     if (platformStatsCache && nowMs - platformStatsCache.at < PLATFORM_STATS_TTL_MS) {
       platform = platformStatsCache.value;
     } else {
-      try {
-        platform =
-          (await db
-            .prepare(
-              `SELECT (SELECT COUNT(*) FROM scans) AS scans,
-                      (SELECT COUNT(*) FROM evidence) AS evidence,
-                      (SELECT COUNT(*) FROM submissions) AS submissions,
-                      (SELECT COUNT(DISTINCT host) FROM badge_referrers WHERE day >= ?) AS badge_hosts_7d`,
-            )
-            .get<PlatformStats>(
-              new Date(nowMs - 6 * DAY_MS).toISOString().slice(0, 10),
-            )) ?? undefined;
-        if (platform) platformStatsCache = { at: nowMs, value: platform };
-      } catch (err) {
-        console.warn(
-          `stats: platform unavailable (${err instanceof Error ? err.message : String(err)})`,
-        );
-      }
+      platform = await readPlatformSnapshot(db, nowMs);
+      if (platform) platformStatsCache = { at: nowMs, value: platform };
     }
 
     // Grade distribution covers the five real grades only; Pending is reported
@@ -1772,15 +1878,39 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
   // GET /api/v1/categories — category tree with per-category site counts
   app.get('/api/v1/categories', async (c) => {
     const db = dbOf(c, overrides);
+    /** Category rows as the main query returns them: `count` is not selected
+     * here — it is joined in from the GROUP BY below (see CategoryRow). */
+    interface CategoryMetaRow extends Row {
+      id: number;
+      slug: string | null;
+      name_en: string | null;
+      name_zh: string | null;
+      parent: number | null;
+    }
+    // Two cheap scans instead of one correlated subquery per category: each
+    // of those passes re-walked the whole `sites` table (N × sites row reads
+    // per request — the second-largest D1 read source after the platform
+    // COUNT). The GROUP BY keeps the original three-valued logic intact:
+    // `grade != 'Pending'` excludes NULL grades in both shapes, and a NULL
+    // cid (site with neither category) matches no category id, so it is
+    // dropped here exactly as the correlated `= c.id` dropped it. Sites whose
+    // cid points at no surviving category row join to nothing and are dropped
+    // the same way; a category without sites gets count 0 below.
     const rows = await db
       .prepare(
-        `SELECT c.id, c.slug, c.name_en, c.name_zh, c.parent,
-                (SELECT COUNT(*) FROM sites s
-                  WHERE COALESCE(s.category_override, s.category_id) = c.id AND s.status = 'active'
-                    AND s.grade != 'Pending') AS count
+        `SELECT c.id, c.slug, c.name_en, c.name_zh, c.parent
          FROM categories c ORDER BY c.id`,
       )
-      .all<CategoryRow>();
+      .all<CategoryMetaRow>();
+    const counts = new Map<number, number>();
+    for (const hit of await db
+      .prepare(
+        `SELECT COALESCE(category_override, category_id) AS cid, COUNT(*) AS n
+         FROM sites WHERE status = 'active' AND grade != 'Pending' GROUP BY cid`,
+      )
+      .all<{ cid: number | null; n: number }>()) {
+      if (hit.cid !== null) counts.set(hit.cid, hit.n);
+    }
 
     interface CategoryNode {
       slug: string | null;
@@ -1796,7 +1926,7 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
         slug: row.slug,
         name_en: row.name_en,
         name_zh: row.name_zh,
-        count: row.count,
+        count: counts.get(row.id) ?? 0,
         children: [],
       });
     }
@@ -4323,6 +4453,39 @@ export function isBoardPollCron(cron: unknown): boolean {
   return typeof cron === 'string' && cron.startsWith('*/');
 }
 
+/** What the board-poll branch should write to `ops_cron_runs` after a run. */
+export type BoardPollAction = 'record-failed' | 'record-ok' | 'skip';
+
+/** Decide the monitoring row for one board-poll run (pure, exported for
+ * tests). Truth table:
+ *
+ *   * any per-order failure (`failed > 0`) → always `record-failed`: a poll
+ *     that half-works must not read as healthy, and there is no de-dup —
+ *     every failed run leaves a trace (the flood risk lives in the 10-minute
+ *     cadence, and a silent dead poll used to be indistinguishable from a
+ *     healthy one);
+ *   * clean run, no prior row → `record-ok` (first heartbeat);
+ *   * clean run, prior row `failed` → `record-ok` (recovery clears the alert
+ *     immediately instead of waiting out the heartbeat window);
+ *   * clean run, prior `ok` older than 6h → `record-ok` (heartbeat; 144
+ *     success rows a day would drown the board otherwise);
+ *   * clean run, fresh prior `ok` → `skip`.
+ *
+ * `last` is the most recent board-poll row of ANY status (the caller reads
+ * it through `idx_ops_cron_runs_job`). */
+export function boardPollRecordAction(
+  last: { status: string; finished_at: string } | undefined,
+  result: { failed: number },
+  nowMs = Date.now(),
+): BoardPollAction {
+  if (result.failed > 0) return 'record-failed';
+  if (!last) return 'record-ok';
+  if (last.status === 'failed') return 'record-ok';
+  const finishedMs = Date.parse(last.finished_at);
+  if (Number.isFinite(finishedMs) && nowMs - finishedMs > 6 * 3600_000) return 'record-ok';
+  return 'skip';
+}
+
 export default {
   fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): Response | Promise<Response> {
     return app.fetch(request, env, ctx);
@@ -4332,23 +4495,65 @@ export default {
    * board confirmation poll. Releases separately own scan ingestion. */
   async scheduled(controller: ScheduledController, env: WorkerEnv, ctx: ExecutionContext): Promise<void> {
     // The ten-minute trigger: confirm torch/promo orders that live under the
-    // board merchants. Log-only on purpose — 144 success rows a day would
-    // drown the monitoring board, and a missed poll is covered by the
-    // webhook (and retried on the next tick).
+    // board merchants. 144 success rows a day would drown the monitoring
+    // board, so an `ok` is only recorded as a heartbeat (none for 6 h) — but
+    // a failure is always recorded, because a silently dead poll used to be
+    // indistinguishable from a healthy one (coverage enumeration gap ❌3).
     if (isBoardPollCron(controller?.cron)) {
       ctx.waitUntil((async () => {
         const db = createD1Db(env.DB);
-        const result = await pollBillingOrders(db, {
-          torch: env.AIPAY_CHARITY_API_KEY?.trim() ? { ...env, AIPAY_API_KEY: env.AIPAY_CHARITY_API_KEY } : undefined,
-          promo: env.AIPAY_PROMO_API_KEY?.trim() ? { ...env, AIPAY_API_KEY: env.AIPAY_PROMO_API_KEY } : undefined,
-        });
-        await syncBoardLedgers(db, 'scan');
-        if (result.checked > 0 || result.applied > 0) {
-          console.log(`board poll: ${result.checked} checked, ${result.applied} applied`);
+        const startedAt = new Date().toISOString();
+        try {
+          const result = await pollBillingOrders(db, {
+            torch: env.AIPAY_CHARITY_API_KEY?.trim() ? { ...env, AIPAY_API_KEY: env.AIPAY_CHARITY_API_KEY } : undefined,
+            promo: env.AIPAY_PROMO_API_KEY?.trim() ? { ...env, AIPAY_API_KEY: env.AIPAY_PROMO_API_KEY } : undefined,
+          });
+          await syncBoardLedgers(db, 'scan');
+          console.log(
+            `board poll: ${result.checked} checked, ${result.applied} applied, ` +
+              `${result.failed} failed, ${result.skipped} skipped`,
+          );
+          // Any per-order failure is recorded (see boardPollRecordAction);
+          // otherwise only a heartbeat: no prior row, a recovered failure, or
+          // a last `ok` older than 6 h. The last row of ANY status decides,
+          // read through idx_ops_cron_runs_job.
+          const last = await db
+            .prepare(`SELECT status, finished_at FROM ops_cron_runs WHERE job = 'board-poll'
+                      ORDER BY finished_at DESC LIMIT 1`)
+            .get<{ status: string; finished_at: string }>();
+          const action = boardPollRecordAction(last, result, Date.now());
+          if (action !== 'skip') {
+            const detail =
+              `checked=${result.checked} applied=${result.applied} ` +
+              `failed=${result.failed} skipped=${result.skipped}`;
+            await recordCronRun(db, {
+              job: 'board-poll',
+              status: action === 'record-failed' ? 'failed' : 'ok',
+              detail,
+              startedAt,
+            }).catch(() => {});
+          }
+        } catch (error) {
+          // The whole poll threw: always leave a trace — no hourly
+          // de-duplication, a dead poll must never look like a healthy one.
+          // The detail carries only a fixed code (the raw message would leak
+          // upstream payloads into the monitoring board); the message itself
+          // goes to the console.
+          console.error('board poll failed:', error);
+          try {
+            const code = error instanceof Error && error.name ? error.name : 'Unknown';
+            await recordCronRun(db, {
+              job: 'board-poll',
+              status: 'failed',
+              detail: `error=${code}`,
+              startedAt,
+            });
+          } catch {
+            // The monitoring write itself failed (e.g. quota): the console
+            // error above is the only trace left; never rethrow here.
+          }
         }
-      })().catch((error) => {
-        console.error('board poll failed:', error);
-      }));
+      })());
       return;
     }
     if (env.AIPAY_RECONCILE_ENABLED === 'true' && env.AIPAY_API_KEY?.trim()) {
@@ -4376,7 +4581,28 @@ export default {
     ctx.waitUntil(
       (async () => {
         const db = createD1Db(env.DB);
+        // Sub-step counts, assembled into the ok-row detail below: the board
+        // used to see only ok/failed while every number lived in console.log.
+        let dailyDetail = '';
+        // Outcome of the platform-snapshot refresh, recorded as a fixed code
+        // (`ok` / `failed`) — the raw error only ever reaches the console.
+        let statsRefresh: 'ok' | 'failed' = 'failed';
         try {
+          // The platform counters snapshot FIRST: one COUNT a day instead of
+          // one per cold isolate (the 233k-row query that blew the free-tier
+          // daily read quota on 2026-12-03). Isolated from the rest of the
+          // daily body — a failed refresh only means the endpoint keeps
+          // serving the (bounded-stale) snapshot, so it must not take the
+          // run down, and it must not wait behind directory reconcile / mail
+          // housekeeping either.
+          try {
+            await refreshPlatformStats(db);
+            statsRefresh = 'ok';
+          } catch (err) {
+            console.warn(
+              `stats snapshot refresh failed (${err instanceof Error ? err.message : String(err)})`,
+            );
+          }
           // Directory additions/removals (the Pro live alerts): reconcile
           // with the published retirement list FIRST so this run's drain
           // below can deliver what it just recorded.
@@ -4392,15 +4618,15 @@ export default {
           // Releases own scan ingestion. A mutable branch sync could race a pinned release.
           // Score-change mails for the owners who asked for them (no-op when
           // the mail subsystem is not configured).
-          await runOwnerNotifications(db, env, fetch);
+          const notifications = await runOwnerNotifications(db, env, fetch);
           // Housekeeping: expired challenges, read inbox mail, delivered
           // notifications and stale cooldown rows would otherwise pile up and
           // eat the daily row-write budget.
           const pruned = await pruneMailArtifacts(db);
-          await expireAds(db);
+          const expiredAds = await expireAds(db);
           // The boards: promo terms that ran out close, and the ledger rows
           // follow their billing rows whichever channel confirmed them.
-          await expirePromos(db);
+          const expiredPromos = await expirePromos(db);
           await syncBoardLedgers(db, 'reconcile');
           const removed =
             pruned.challenges + pruned.inboundMail + pruned.inboundActions + pruned.outbox + pruned.cooldown;
@@ -4429,6 +4655,17 @@ export default {
                 `${referrers.changes} old badge referrer rows`,
             );
           }
+          // (The platform-snapshot refresh runs at the top of this try, its
+          // result landing in dailyDetail.stats.)
+          dailyDetail = JSON.stringify({
+            stats: statsRefresh,
+            reconcile: reconcile.ok
+              ? { retired: reconcile.delisted, listed: reconcile.relisted, events: reconcile.enqueued }
+              : reconcile.reason,
+            notify: notifications,
+            gc: { ...pruned, recoveries: recoveries.changes, referrers: referrers.changes },
+            expired: { ads: expiredAds, promos: expiredPromos },
+          });
         } catch (error) {
           // The monitoring board must see a failed daily run, not silence.
           await recordCronRun(db, {
@@ -4439,7 +4676,12 @@ export default {
           }).catch(() => {});
           throw error;
         }
-        await recordCronRun(db, { job: 'worker.daily', status: 'ok', startedAt }).catch(() => {});
+        await recordCronRun(db, {
+          job: 'worker.daily',
+          status: 'ok',
+          detail: dailyDetail.slice(0, 500),
+          startedAt,
+        }).catch(() => {});
       })(),
     );
   },
