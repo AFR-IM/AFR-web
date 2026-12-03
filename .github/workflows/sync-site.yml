@@ -122,7 +122,8 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
         run: bash ../../scripts/deploy-release-worker.sh afr-api
 
-      # Build-time JSON payloads; the data repo is the single source of truth.
+      # Build-time JSON payloads; the scan data repo is the single source of
+      # truth for the catalog (stats and editorial overlays come from the API).
       # Script-relative paths, so it runs fine from the repo root.
       - name: Generate site data from the latest scans and public stats snapshot
         run: node apps/web/scripts/fetch-data.mjs --data-dir "${GITHUB_WORKSPACE}/data/scans"
@@ -194,9 +195,10 @@ jobs:
       - name: Check deployable assets for both Workers
         run: node scripts/check-worker-assets.mjs apps/web/dist apps/og-worker/assets
 
-      # Restore point for the sync below: kept immediately before the D1
-      # writes so a failed sync can be rolled back without losing the rows
-      # (beacon, admin, webhook) written in between. The schema check that
+      # Restore point for the sync below: recorded immediately before the D1
+      # writes to keep the rollback window short. A restore still rolls back
+      # EVERYTHING written after the bookmark (beacon, admin and webhook rows
+      # included) — the bookmark does not preserve it. The schema check that
       # used to share this step moved up, next to the API worker deploy.
       - name: Record D1 restore point
         working-directory: apps/worker
