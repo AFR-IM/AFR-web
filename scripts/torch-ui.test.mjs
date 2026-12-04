@@ -607,6 +607,13 @@ test('the pages mount the boost surfaces in the promised places', () => {
   assert.match(board, /data-torch-board[^>]*\bhidden\b/);
   assert.match(board, /Paid boosts, never part of the AFR score/);
   assert.match(board, /助力金额不参与评分/);
+  // The board is a CHILD component: index.astro's scoped .section/.sec-head
+  // rules (52px section rhythm, baseline header row) never reach it, so it
+  // must carry its own copies — otherwise it sits flush against the Top list.
+  assert.match(board, /\.section\s*\{\s*margin-top:\s*52px/,
+    'the board carries the homepage section rhythm itself');
+  assert.match(board, /\.sec-head\s*\{[^}]*display:\s*flex/s,
+    'the board carries the header row layout itself');
 
   const boost = read('components/detail/TorchBoost.astro');
   assert.match(boost, /助力不改变评分/);
