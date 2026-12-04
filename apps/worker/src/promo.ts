@@ -99,7 +99,11 @@ function project(row: PromoRow): PromoOrder {
     expiresAt: row.checkout_expires_at,
     startsAt: row.starts_at,
     endsAt: row.ends_at,
-    reviewNote: row.review_note,
+    // A review note is the owner's rejection reason only when the order was
+    // rejected; on every other status it is the operator's internal remark
+    // and must not be exposed on the owner-facing projection (same rule as
+    // ads.ts).
+    reviewNote: row.status === 'rejected' ? row.review_note ?? null : null,
   };
 }
 

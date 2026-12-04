@@ -12,8 +12,12 @@
 
 import { defineMiddleware } from 'astro:middleware';
 
-/** /site/<domain> and /zh-CN/site/<domain>, without the trailing slash. */
-const DETAIL_WITHOUT_SLASH = /^\/(?:[a-z]{2}(?:-[A-Z]{2})?\/)?site\/[^/]+$/;
+/** /site/<domain> and /owner/<domain> (and their /<locale>/ forms), without
+ * the trailing slash. Both route patterns require the slash, and Astro's own
+ * trailing-slash redirect never fires here: a domain's last segment looks like
+ * a file (`.jp`), so `hasFileExtension` is true and the request would fall
+ * through to the 404 page instead of redirecting. */
+const DETAIL_WITHOUT_SLASH = /^\/(?:[a-z]{2}(?:-[A-Z]{2})?\/)?(?:site|owner)\/[^/]+$/;
 
 export const onRequest = defineMiddleware(async (context, next) => {
   const { pathname, search } = context.url;

@@ -169,6 +169,54 @@ it('answers the owner order view only to the owner', async () => {
   assert.ok(mine.ok);
   assert.equal(mine.order.domain, 'example.com');
   assert.equal(mine.order.paid, false);
+  assert.equal(mine.order.reviewNote, null, 'a NULL note projects as null');
+});
+
+it('exposes the review note only on a rejected order (owner projection)', async () => {
+  // Same rule as ads.ts: a note is the owner's rejection reason only when the
+  // order was rejected — on any other status it is the operator's internal
+  // remark and must never leave the admin console.
+
+  // Non-rejected with a note: paid → the approve view writes review_note too.
+  const approvedFixture = await fixture();
+  const paid = await approvedFixture.buy();
+  approvedFixture.settle(paid.orderId, 'confirmed');
+  await syncBoardLedgers(approvedFixture.db, 'webhook', now);
+  const paidId = orderId(approvedFixture.raw, paid.orderId);
+  const approved = await moderatePromo(approvedFixture.db, {
+    requestId: crypto.randomUUID(), subject: 'local:ops', id: paidId, decision: 'approve', note: 'internal: fine', now,
+  });
+  assert.equal(approved.result, 'applied');
+  assert.equal(
+    approvedFixture.raw
+      .prepare('SELECT review_note FROM detail_promos WHERE id = ?').get<{ review_note: string }>(paidId)?.review_note,
+    'internal: fine',
+  );
+  const activeView = await readPromoOrder(approvedFixture.db, paid.orderId, token);
+  assert.ok(activeView.ok);
+  assert.equal(activeView.order.status, 'active');
+  assert.equal(activeView.order.reviewNote, null, 'a note on a non-rejected order stays internal');
+
+  // Rejected with a note: the note is the owner's reason and must come back.
+  const rejecting = await fixture();
+  const order = await rejecting.buy();
+  rejecting.settle(order.orderId, 'confirmed');
+  await syncBoardLedgers(rejecting.db, 'webhook', now);
+  const id = orderId(rejecting.raw, order.orderId);
+  const rejectedRun = await moderatePromo(rejecting.db, {
+    requestId: crypto.randomUUID(), subject: 'local:ops', id, decision: 'reject', note: 'Copy needs a source link', now,
+  });
+  assert.equal(rejectedRun.result, 'applied');
+  const rejectedView = await readPromoOrder(rejecting.db, order.orderId, token);
+  assert.ok(rejectedView.ok);
+  assert.equal(rejectedView.order.status, 'rejected');
+  assert.equal(rejectedView.order.reviewNote, 'Copy needs a source link');
+
+  // Rejected with no note still projects null.
+  rejecting.raw.prepare(`UPDATE detail_promos SET review_note = NULL WHERE merchant_order_id = ?`).run(order.orderId);
+  const emptyView = await readPromoOrder(rejecting.db, order.orderId, token);
+  assert.ok(emptyView.ok);
+  assert.equal(emptyView.order.reviewNote, null);
 });
 
 it('publishes the card only after payment and approval, inside the term', async () => {

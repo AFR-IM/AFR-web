@@ -4680,7 +4680,13 @@ export default {
           // goes to the console.
           console.error('board poll failed:', error);
           try {
-            const code = error instanceof Error && error.name ? error.name : 'Unknown';
+            // name can be assigned to anything by JS, so only a fixed whitelist of
+            // standard error names reaches the board; everything else reads Unknown
+            // (same rule as the _internal/sync catch — the raw message stays in
+            // the console above).
+            const ALLOWED_ERROR_NAMES = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError',
+              'DataError', 'AbortError', 'QuotaExceededError'];
+            const code = error instanceof Error && ALLOWED_ERROR_NAMES.includes(error.name) ? error.name : 'Unknown';
             await recordCronRun(db, {
               job: 'board-poll',
               status: 'failed',

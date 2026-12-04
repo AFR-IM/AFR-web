@@ -20,6 +20,7 @@ import { API_KEY_QUOTA_LIMITS, apiKeyUsagePeriods, hashApiKey, readDomainApiKeyU
 import { hashToken } from '../src/email.ts';
 import { RateLimiter, memoryStore } from '../src/rate-limit.ts';
 import { DEFAULT_PRO_TERM_DAYS } from '../src/entitlements.ts';
+import { resolveSiteKey } from '../src/commercial.ts';
 import { createApp } from '../src/index.ts';
 import { openSeededDb, SCHEMA_SQL } from './helpers.ts';
 
@@ -770,4 +771,151 @@ test('ad applications are rate-limited per site per day', async (t) => {
   assert.equal(body.error, 'rate_limited');
   assert.equal(body.scope, 'domain');
   assert.ok(second.headers.get('retry-after'));
+});
+
+// ---------------------------------------------------------------------------
+// The site key of an aliased domain (the bare form and its www twin)
+// ---------------------------------------------------------------------------
+
+/** List one more site row (the seed already holds `example.com`). */
+function insertSite(raw: DatabaseSync, domain: string): void {
+  raw.prepare(
+    `INSERT INTO sites (domain, title, lang, category_id, strategy_tag, grade, score_total,
+                        score_l1, score_l2, score_l3, rank_source, rank, status, verified,
+                        created_at, updated_at, scanned_at)
+     VALUES (?, 'Alias', 'en', 2, 'Middle-Path', 'B', 70, 25, 25, 20, 'tranco', 900,
+             'active', 0, '2026-11-01T00:00:00.000Z', '2026-11-10T00:00:00.000Z',
+             '2026-11-10T10:00:00.000Z')`,
+  ).run(domain);
+}
+
+test('resolveSiteKey answers deterministically for the bare/www alias pair', async (t) => {
+  const { db, raw } = await fixture(t);
+  const bare = 'alias.test';
+  const www = 'www.alias.test';
+  const clear = () => raw.exec(`DELETE FROM sites WHERE domain IN ('${bare}', '${www}')`);
+
+  // Both forms listed: the exact requested form wins — every single call,
+  // never SQLite's row order (the old `IN (?, ?) LIMIT 1` had no ORDER BY,
+  // so the row that became an order's subject depended on the query plan).
+  insertSite(raw, bare);
+  insertSite(raw, www);
+  for (let i = 0; i < 5; i++) {
+    assert.equal(await resolveSiteKey(db, www), www);
+    assert.equal(await resolveSiteKey(db, bare), bare);
+  }
+
+  // Only the registered form is listed: both requests reach it.
+  clear();
+  insertSite(raw, bare);
+  assert.equal(await resolveSiteKey(db, www), bare);
+  assert.equal(await resolveSiteKey(db, bare), bare);
+
+  // Only the www form is listed: directoryDomain strips www and would miss,
+  // so the www twin candidate carries the bare request to the same row.
+  clear();
+  insertSite(raw, www);
+  assert.equal(await resolveSiteKey(db, bare), www);
+  assert.equal(await resolveSiteKey(db, www), www);
+
+  // Neither form: not listed at all.
+  clear();
+  assert.equal(await resolveSiteKey(db, bare), null);
+  assert.equal(await resolveSiteKey(db, www), null);
+});
+
+/** The owner-facing Pro status of one domain form. */
+function proStatus(app: Fixture['app'], domain: string, token: string = MANAGE_TOKEN): Promise<Response> {
+  return app.request(`/api/v1/pro/status?domain=${encodeURIComponent(domain)}`, {
+    headers: { authorization: `Bearer ${token}` },
+  }, ENV);
+}
+
+test('a site stored under its www form is paid for and read back from the bare domain', async (t) => {
+  // The directory knows `alias.test` only under its www form. The owner
+  // mailbox is keyed by the registered domain (ownerOwnsDomain normalizes),
+  // so the token issued for `alias.test` authorizes both forms.
+  const { app, raw } = await fixture(t, ['alias.test']);
+  const token = 'token-alias.test';
+  insertSite(raw, 'www.alias.test');
+  mockProvider(t);
+
+  const created = await (await order(app, { domain: 'www.alias.test' }, token)).json() as { orderId: string };
+  const ledger = raw.prepare('SELECT subject_id FROM billing_orders').get() as { subject_id: string };
+  assert.equal(ledger.subject_id, 'www.alias.test', 'the order is filed under the form that exists');
+  assert.equal((await postWebhook(app, created.orderId)).status, 200);
+
+  // The panel is opened from the bare domain: the entitlement granted under
+  // the www subject must be found through the www twin candidate. Before the
+  // fix resolveSiteKey answered null here and the status fell back to the
+  // bare key — the paid site read as unpaid (the reported 漏查).
+  const bare = await proStatus(app, 'alias.test', token);
+  assert.equal(bare.status, 200);
+  const bareBody = await bare.json() as { domain: string; pro: { active: boolean; source: string } };
+  assert.equal(bareBody.domain, 'www.alias.test');
+  assert.equal(bareBody.pro.active, true);
+  assert.equal(bareBody.pro.source, created.orderId);
+
+  // The www form reads the same term.
+  const www = await proStatus(app, 'www.alias.test', token);
+  assert.equal(www.status, 200);
+  const wwwBody = await www.json() as { domain: string; pro: { active: boolean; source: string } };
+  assert.equal(wwwBody.domain, 'www.alias.test');
+  assert.equal(wwwBody.pro.active, true);
+  assert.equal(wwwBody.pro.source, created.orderId);
+});
+
+test('an order placed for the www form is read back from both forms when the directory stores the bare form', async (t) => {
+  const { app, raw } = await fixture(t); // sites: example.com only
+  mockProvider(t);
+
+  const created = await (await order(app, { domain: 'www.example.com' })).json() as { orderId: string };
+  const ledger = raw.prepare('SELECT subject_id FROM billing_orders').get() as { subject_id: string };
+  assert.equal(ledger.subject_id, 'example.com', 'www resolves to the registered form that exists');
+  assert.equal((await postWebhook(app, created.orderId)).status, 200);
+
+  for (const domain of ['example.com', 'www.example.com']) {
+    const res = await proStatus(app, domain);
+    assert.equal(res.status, 200);
+    const body = await res.json() as { domain: string; pro: { active: boolean; source: string } };
+    assert.equal(body.domain, 'example.com');
+    assert.equal(body.pro.active, true, `${domain} reads the same subject`);
+    assert.equal(body.pro.source, created.orderId);
+  }
+});
+
+test('with both forms listed, each form keeps its own subject but the order stays readable by id', async (t) => {
+  const { app, raw } = await fixture(t);
+  insertSite(raw, 'www.example.com');
+  mockProvider(t);
+
+  const created = await (await order(app, { domain: 'www.example.com' })).json() as { orderId: string; reference: string };
+  const ledger = raw.prepare('SELECT subject_id FROM billing_orders').get() as { subject_id: string };
+  assert.equal(ledger.subject_id, 'www.example.com');
+  assert.equal((await postWebhook(app, created.orderId)).status, 200);
+
+  // Same-form read: the panel opened from the www URL sees the term.
+  assert.equal((await (await proStatus(app, 'www.example.com')).json() as { pro: { active: boolean } }).pro.active, true);
+
+  // The order status page is addressed by the order id and checked against
+  // the registered mailbox key, so it answers from either URL form.
+  for (const path of [created.reference, created.orderId]) {
+    const res = await app.request(`/api/v1/billing/pro/orders/${path}`, {
+      headers: { authorization: `Bearer ${MANAGE_TOKEN}` },
+    }, ENV);
+    assert.equal(res.status, 200);
+    const body = await res.json() as { status: string; paid: boolean };
+    assert.equal(body.status, 'confirmed');
+    assert.equal(body.paid, true);
+  }
+
+  // Documented contract of the both-forms case: the entitlement is keyed by
+  // the exact requested form (the caller's form wins), so the bare URL does
+  // not read the www subject's term. The combination is unreachable through
+  // today's pipelines — every site writer strips www (the scanner normalizes
+  // it away, submissions file the registered domain, the D1 sync replays
+  // scanner snapshots) — production holds 0 www rows of 12,489 sites.
+  const bare = await proStatus(app, 'example.com');
+  assert.equal(bare.status, 200);
+  assert.equal((await bare.json() as { pro: { active: boolean } }).pro.active, false);
 });

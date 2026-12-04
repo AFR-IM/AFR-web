@@ -139,14 +139,29 @@ export async function ownerOwnsDomain(db: Db, domain: string, token: string | nu
 
 /**
  * The directory key of a domain, or null when AFR does not list it.
- * Both the requested domain and its registered form are looked up: the
- * directory files a site under the name it was scanned with.
+ *
+ * Candidates: the requested string, its registered form (`directoryDomain`)
+ * and that form's www twin — `directoryDomain` only *strips* `www`, so a
+ * caller presenting the bare form must still reach a directory that stores
+ * the site under `www.…` (and vice versa). Every order, key and entitlement
+ * is filed under the returned string, so the answer must be deterministic:
+ * SQLite's row order is not a contract. The exact requested form wins when
+ * the directory holds it; otherwise the lexicographically smallest
+ * candidate breaks the tie — the same subject on the write and on the read.
  */
 export async function resolveSiteKey(db: Db, domain: string): Promise<string | null> {
   const key = directoryDomain(domain);
+  // The www twin of the key: flip the www prefix instead of only adding one,
+  // so a deep subdomain that keeps its own www label (registrableDomain
+  // returns null for it) still finds its bare twin.
+  const twin = key.startsWith('www.') ? key.slice(4) : `www.${key}`;
   const row = await db
-    .prepare('SELECT domain FROM sites WHERE domain IN (?, ?) LIMIT 1')
-    .get<{ domain: string }>(domain, key);
+    .prepare(
+      `SELECT domain FROM sites WHERE domain IN (?, ?, ?)
+       ORDER BY CASE WHEN domain = ? THEN 0 ELSE 1 END, domain
+       LIMIT 1`,
+    )
+    .get<{ domain: string }>(domain, key, twin, domain);
   return row?.domain ?? null;
 }
 
