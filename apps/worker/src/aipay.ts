@@ -178,7 +178,10 @@ function canonicalOrderHash(order: AipayOrderResponse): Promise<string> {
     order.chainKey, order.confirmedAt, order.txHash, order.lastError, order.expiresAt, order.merchantOrderId])));
 }
 
-function safeBase(input?: string): string {
+/** The AIPAY API base — the allowlist that keeps an API Key from ever being
+ * sent to another host. Exported for the console's credential form, which
+ * must validate exactly what this function enforces at call time. */
+export function safeBase(input?: string): string {
   const url = new URL(input || BASE);
   if (url.protocol !== 'https:' || url.hostname !== 'api.aipay.im' || url.username || url.password || url.port || url.pathname !== '/') {
     throw new Error('invalid AIPAY base URL');

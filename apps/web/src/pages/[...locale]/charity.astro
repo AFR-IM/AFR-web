@@ -9,7 +9,7 @@
 export const prerender = true;
 
 import Base from '../../layouts/Base.astro';
-import { toLocale, type Locale } from '../../i18n/loader.ts';
+import { toLocale, pathFor, type Locale } from '../../i18n/loader.ts';
 
 export function getStaticPaths() {
   return [{ params: { locale: undefined } }, { params: { locale: 'zh-CN' } }];
@@ -29,6 +29,14 @@ const COPY = {
     'Every boost paid on a site page feeds the charity pool. This page shows where the money sits, who will receive it, and every transfer on-chain.',
     '站点页面上的每笔助力都进入公益资金池。本页展示资金所在地、受益人，以及链上的每一笔转账。',
   ),
+  ctaTitle: T('Want to support a site?', '想支持一个网站？'),
+  ctaSteps: [
+    T('Pick a website.', '① 选择一个网站。'),
+    T('Open its detail page and press "Boost this site".', '② 在它的详情页点「助力本站」。'),
+    T('Pay with USDC — the money goes to the charity pool and never affects your score.', '③ 用 USDC 支付，款项进入公益池，绝不影响评分。'),
+  ],
+  ctaButton: T('Pick a website →', '选择一个网站 →'),
+  ctaSoon: T('Boosting opens soon.', '助力功能即将开放。'),
   howTitle: 'How Torch Boost becomes a donation',
   howTitleZh: '火把助力如何变成捐赠',
   howSteps: [
@@ -93,6 +101,18 @@ const COPY = {
       <h1>{COPY.title}</h1>
       <p class="ch-lede">{COPY.lede}</p>
     </header>
+
+    {/* How to take part — the entry point the site pages link back to. */}
+    <section class="ch-cta" aria-labelledby="ch-cta-title" data-charity-cta>
+      <h2 id="ch-cta-title" class="ch-cta-title">{COPY.ctaTitle}</h2>
+      <ol class="ch-cta-steps">
+        {COPY.ctaSteps.map((step, i) => <li data-charity-cta-step={i}>{step}</li>)}
+      </ol>
+      <div class="ch-cta-actions">
+        <a class="btn ch-cta-btn" href={pathFor(locale, '/search')}>{COPY.ctaButton}</a>
+        <p class="ch-cta-status" data-charity-cta-status>{COPY.ctaSoon}</p>
+      </div>
+    </section>
 
     <section class="section" aria-labelledby="ch-how">
       <div class="sec-head"><h2 id="ch-how">{isZh ? COPY.howTitleZh : COPY.howTitle}</h2></div>
@@ -209,6 +229,43 @@ const COPY = {
     font-size: 16px;
     line-height: 1.7;
     color: var(--text-2);
+  }
+  .ch-cta {
+    margin-top: 28px;
+    padding: 22px 24px;
+    background: var(--bg-surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+  }
+  .ch-cta-title {
+    margin: 0 0 12px;
+    font-size: 20px;
+  }
+  .ch-cta-steps {
+    margin: 0;
+    padding-left: 22px;
+    display: grid;
+    gap: 8px;
+    font-size: 14.5px;
+    line-height: 1.65;
+    color: var(--text-2);
+  }
+  .ch-cta-actions {
+    margin-top: 16px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 14px;
+  }
+  .ch-cta-btn {
+    min-height: 44px; /* touch target */
+    padding: 10px 20px;
+    font-size: 15px;
+  }
+  .ch-cta-status {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--text-3);
   }
   .section {
     margin-top: 44px;
@@ -434,7 +491,7 @@ const COPY = {
 <script>
   // Fill the static shell from the live API. Every block degrades to its
   // server-rendered empty state; a failed load only adds a hint line.
-  import { fetchCharity, fetchCharityLedger, formatUsd } from '../../data/torch.ts';
+  import { fetchCharity, fetchCharityLedger, fetchTorchLeaderboard, formatUsd } from '../../data/torch.ts';
 
   const root = document.querySelector<HTMLElement>('[data-charity]');
   if (root) {
@@ -473,6 +530,14 @@ const COPY = {
         if (el && !el.hidden) el.textContent = EMPTY_UNAVAILABLE;
       }
     };
+
+    // The CTA status follows the real sales gate: only a successful answer
+    // claiming sales are open may swap the build-time "opens soon" line.
+    void fetchTorchLeaderboard('all', 1).then((board) => {
+      if (!board || !board.salesOpen) return;
+      const status = root.querySelector<HTMLElement>('[data-charity-cta-status]');
+      if (status) status.textContent = isZh ? '助力已开放——在站点详情页点「助力本站」即可参与。' : 'Boosting is open — open a site’s detail page and press "Boost this site" to join.';
+    });
 
     void (async () => {
       const [charity, ledger] = await Promise.all([fetchCharity(), fetchCharityLedger()]);

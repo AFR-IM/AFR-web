@@ -588,3 +588,83 @@ test('a rejected order shows the operator review note as plain text on the order
   assert.equal(zh.at('review-label').textContent, '审核意见');
   assert.equal(zh.at('review-note').textContent, NOTE);
 });
+
+test('the order list pages ten rows at a time with a keyboard-safe show-more button', async () => {
+  const makeOrders = (n) => Array.from({ length: n }, (_, i) => ({
+    orderId: `ad-00000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+    domain: DOMAIN, slot: 'category-top', status: 'active', paid: true,
+    startsAt: '2026-12-01T00:00:00.000Z', endsAt: '2026-12-31T00:00:00.000Z',
+  }));
+  const serve = ({ path }) => path === '/offers' ? response(ACTIVE_OFFERS) :
+    path.startsWith('/orders?') ? response({ orders: makeOrders(25) }) : response(makeOrder());
+  const panel = setup({ serve });
+  await flush();
+
+  /* first page: ten rows, a plain-language counter, an enabled button */
+  assert.equal(panel.at('list').hidden, false);
+  assert.equal(panel.at('list-items').children.length, 10);
+  assert.equal(panel.at('list-status').hidden, false);
+  assert.match(panel.at('list-status').textContent, /^Showing 10 of 25 orders$/);
+  const more = panel.at('list-more');
+  assert.equal(more.hidden, false);
+  assert.equal(more.disabled, false);
+  assert.equal(more.textContent, 'Show more orders');
+
+  /* paging reveals the next ten — and the button node survives, so a
+     keyboard user's focus never falls back to <body> mid-list */
+  await panel.click('list-more');
+  assert.equal(panel.at('list-items').children.length, 20);
+  assert.equal(panel.at('list-more'), more, 'the button must not be re-created');
+  assert.match(panel.at('list-status').textContent, /^Showing 20 of 25 orders$/);
+
+  await panel.click('list-more');
+  assert.equal(panel.at('list-items').children.length, 25);
+  assert.equal(more.disabled, true, 'the last page disables the button');
+  assert.equal(more.textContent, 'All orders shown');
+  assert.match(panel.at('list-status').textContent, /^Showing 25 of 25 orders$/);
+
+  /* a click after the end cannot grow the list further */
+  await panel.click('list-more');
+  assert.equal(panel.at('list-items').children.length, 25);
+
+  /* the copy is bilingual */
+  const zh = setup({ serve, lang: 'zh-CN' });
+  await flush();
+  assert.match(zh.at('list-more').textContent, /显示更多订单/);
+  assert.match(zh.at('list-status').textContent, /已显示 10\/25 条订单/);
+});
+
+test('lists of 0, 1 and exactly 10 orders stay on one page with no paging chrome', async () => {
+  const makeOrders = (n) => Array.from({ length: n }, (_, i) => ({
+    orderId: `ad-00000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+    domain: DOMAIN, slot: 'search-top', status: 'pending', paid: false,
+    startsAt: null, endsAt: null,
+  }));
+  const serveFor = (n) => ({ path }) => path === '/offers' ? response(ACTIVE_OFFERS) :
+    path.startsWith('/orders?') ? response({ orders: makeOrders(n) }) : response(makeOrder());
+
+  /* 0 orders: the empty note speaks, no counter, no button */
+  const zero = setup({ serve: serveFor(0) });
+  await flush();
+  assert.equal(zero.at('list').hidden, false);
+  assert.equal(zero.at('list-empty').hidden, false);
+  assert.equal(zero.at('list-items').children.length, 0);
+  assert.equal(zero.at('list-status').hidden, true, 'no counter without a second page');
+  assert.equal(zero.at('list-more').hidden, true);
+
+  /* 1 order: one row, no paging chrome */
+  const one = setup({ serve: serveFor(1) });
+  await flush();
+  assert.equal(one.at('list-empty').hidden, true);
+  assert.equal(one.at('list-items').children.length, 1);
+  assert.equal(one.at('list-status').hidden, true);
+  assert.equal(one.at('list-more').hidden, true);
+
+  /* exactly 10 orders: one full page — still nothing to page */
+  const ten = setup({ serve: serveFor(10) });
+  await flush();
+  assert.equal(ten.at('list-empty').hidden, true);
+  assert.equal(ten.at('list-items').children.length, 10);
+  assert.equal(ten.at('list-status').hidden, true, 'a single full page needs no counter');
+  assert.equal(ten.at('list-more').hidden, true, 'a single full page needs no button');
+});

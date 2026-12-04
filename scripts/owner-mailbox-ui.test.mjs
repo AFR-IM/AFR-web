@@ -97,7 +97,9 @@ function makeElement(selector) {
     dispatch(type, event = {}) {
       for (const fn of this.listeners[type] ?? []) fn({ preventDefault() {}, ...event });
     },
-    focus() {},
+    focus() {
+      this.focused = true;
+    },
     replaceChildren() {},
     appendChild() {},
     closest() {
@@ -124,7 +126,6 @@ function setup({ fetchImpl, storage = {} }) {
   }
   const selectors = [
     '[data-om-form]',
-    '[data-om-email]',
     '[data-om-start]',
     '[data-om-lost]',
     '[data-om-check]',
@@ -151,13 +152,31 @@ function setup({ fetchImpl, storage = {} }) {
     '[data-om-restore-box]',
   ];
   for (const sel of selectors) registry.set(sel, makeElement(sel));
+  /* the email input needs focus tracking (mode switches hand focus to it) */
+  registry.set('[data-om-email]', makeElement('[data-om-email]'));
+
+  /* the challenge method tabs + panels: the script wires arrow-key
+     navigation over querySelectorAll('[data-omtab]' / '[data-ompanel]') */
+  const tabs = ['file', 'meta', 'dns'].map((name) => {
+    const el = makeElement(`[data-omtab="${name}"]`);
+    el.dataset = { omtab: name };
+    el.attrs['aria-selected'] = name === 'file' ? 'true' : 'false';
+    return el;
+  });
+  const panels = ['file', 'meta', 'dns'].map((name) => {
+    const el = makeElement(`[data-ompanel="${name}"]`);
+    el.dataset = { ompanel: name };
+    el.hidden = name !== 'file';
+    return el;
+  });
 
   const root = makeElement('[data-owner-mailbox]');
   root.dataset.domain = DOMAIN;
   root.dataset.action = 'afr_owner_email';
   for (const [name, value] of Object.entries(ATTRS)) root.attrs[name] = value;
   root.querySelector = (sel) => registry.get(sel) ?? null;
-  root.querySelectorAll = (sel) => (sel === '[data-om-state]' ? states : []);
+  root.querySelectorAll = (sel) =>
+    sel === '[data-om-state]' ? states : sel === '[data-omtab]' ? tabs : sel === '[data-ompanel]' ? panels : [];
 
   const calls = [];
   const store = new Map(Object.entries(storage));
@@ -205,7 +224,18 @@ function setup({ fetchImpl, storage = {} }) {
   context.globalThis = context;
   runInNewContext(stripTypeScriptTypes(script, { mode: 'strip' }), context);
 
-  return { root, registry, calls, store };
+  return {
+    root, registry, calls, store, tabs, panels,
+    /** Clear every focus flag before driving an interaction. */
+    resetFocus() {
+      for (const el of [...registry.values(), ...states, ...tabs, ...panels, root]) el.focused = false;
+    },
+    /** The one element focused since the last reset (null if none/several). */
+    focused() {
+      const hit = [...registry.values(), ...states, ...tabs, ...panels, root].filter((el) => el.focused);
+      return hit.length === 1 ? hit[0] : null;
+    },
+  };
 }
 
 function jsonResponse(status, body) {
@@ -402,4 +432,150 @@ test('the challenge snippets live in three method tabs with plain-language guide
   }
   /* the challenge box itself stays above the tabs, next to its warning */
   assert.ok(source.includes('om-challenge-note'), 'the afr-mail / afr-verify warning must be rendered');
+});
+
+/* ── keyboard interaction (audit P2 leftover) ───────────────────────────
+ *
+ * The panel must work without a mouse: native button activation (Enter /
+ * Space), arrow-key navigation across the challenge method tabs, and focus
+ * handed to the field the keyboard needs after every mode switch. */
+
+test('every mailbox control is natively keyboard-activatable', () => {
+  const buttons = [...source.matchAll(/<button\b[^>]*>/g)].map((m) => m[0]);
+
+  /* Exactly two form submits: the start/recovery form and the change-email
+     form. Enter inside a form must trigger exactly that form's action. */
+  const submits = buttons.filter((tag) => /type="submit"/.test(tag));
+  assert.equal(submits.length, 2, 'one submit per form, nothing else');
+  assert.ok(submits[0].includes('data-om-start'), 'the start button submits its form');
+  assert.ok(submits[1].includes('data-om-change-submit'), 'the change form has its own submit');
+
+  /* Everything else declares type="button": Enter/Space activate it natively
+     and it can never accidentally submit a neighbouring form. */
+  for (const tag of buttons) {
+    if (/type="submit"/.test(tag)) continue;
+    assert.match(tag, /type="button"/, `action button must declare type="button": ${tag}`);
+  }
+
+  /* The three method tabs follow the roving-tabindex pattern: one tab in the
+     tab order, the others -1 (the script keeps it in sync on navigation). */
+  const tabTags = buttons.filter((tag) => /role="tab"/.test(tag));
+  assert.equal(tabTags.length, 3, 'File / Meta / DNS tabs');
+  assert.ok(!tabTags[0].includes('tabindex="-1"'), 'the selected tab is in the tab order');
+  for (const tag of tabTags.slice(1)) {
+    assert.match(tag, /tabindex="-1"/, 'unselected tabs leave the tab order');
+  }
+
+  /* Destructive and token flows sit behind native <details>/<summary>
+     toggles — Enter on the summary opens them without any script. */
+  for (const box of ['data-om-change-box', 'data-om-delete-box', 'data-om-restore-box']) {
+    assert.match(source, new RegExp(`<details[^>]*${box}`), `${box} must be a native details toggle`);
+  }
+});
+
+test('the challenge method tabs move focus with arrow keys, Home and End', () => {
+  const { tabs, panels, resetFocus, focused } = setup({ fetchImpl: async () => jsonResponse(200, {}) });
+
+  /* ArrowRight: select + focus the next tab, move the roving tabindex and
+     swap the panel — and it must preventDefault so the page does not scroll. */
+  let prevented = false;
+  resetFocus();
+  tabs[0].dispatch('keydown', { key: 'ArrowRight', preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true, 'handled arrow keys must preventDefault');
+  assert.equal(focused(), tabs[1], 'focus follows the selection');
+  assert.equal(tabs[1].attrs['aria-selected'], 'true');
+  assert.equal(tabs[0].attrs['aria-selected'], 'false');
+  assert.equal(tabs[1].tabIndex, 0, 'the focused tab enters the tab order');
+  assert.equal(tabs[0].tabIndex, -1, 'the previous tab leaves it');
+  assert.equal(panels[1].hidden, false, "the focused tab's panel opens");
+  assert.equal(panels[0].hidden, true);
+
+  resetFocus();
+  tabs[1].dispatch('keydown', { key: 'ArrowLeft' });
+  assert.equal(focused(), tabs[0], 'ArrowLeft walks back');
+  assert.equal(panels[0].hidden, false);
+  assert.equal(panels[1].hidden, true);
+
+  resetFocus();
+  tabs[0].dispatch('keydown', { key: 'End' });
+  assert.equal(focused(), tabs[2], 'End jumps to the last tab');
+  assert.equal(panels[2].hidden, false);
+
+  resetFocus();
+  tabs[2].dispatch('keydown', { key: 'Home' });
+  assert.equal(focused(), tabs[0], 'Home returns to the first tab');
+
+  /* Unhandled keys (Tab, plain characters) must not be swallowed — the
+     browser keeps its default focus behaviour. */
+  prevented = false;
+  resetFocus();
+  tabs[0].dispatch('keydown', { key: 'Tab', preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, false, 'Tab must never be preventDefault-ed');
+  assert.equal(focused(), null, 'and it must not move focus itself');
+});
+
+test('every mode switch hands focus to the field the keyboard needs next', async () => {
+  const { registry, resetFocus, focused } = setup({
+    fetchImpl: async (url) => (url === '/api/v1/owners/email/start'
+      ? jsonResponse(200, { challenge: 'ch-test', methods: {} })
+      : jsonResponse(200, {})),
+  });
+
+  /* 1. Enter on "I lost my management token" switches to recovery mode and
+        lands focus in the email field — typing continues without Tabbing. */
+  resetFocus();
+  registry.get('[data-om-lost]').dispatch('click');
+  assert.equal(focused(), registry.get('[data-om-email]'), 'recovery mode focuses the email input');
+  assert.equal(registry.get('[data-om-start]').textContent, 'Start recovery');
+
+  /* 2. Enter with an empty/invalid address keeps focus in the field that
+        failed and announces the reason. */
+  resetFocus();
+  registry.get('[data-om-form]').dispatch('submit');
+  assert.equal(focused(), registry.get('[data-om-email]'), 'validation errors keep focus in place');
+  assert.match(registry.get('[data-om-status]').textContent, /valid email/);
+
+  /* 3. A successful start moves focus to the next action (the check button),
+        so Enter publishes the challenge right away. */
+  registry.get('[data-om-email]').value = 'owner@example.com';
+  resetFocus();
+  registry.get('[data-om-form]').dispatch('submit');
+  await flush();
+  assert.equal(focused(), registry.get('[data-om-check]'), 'the challenge state focuses its check button');
+
+  /* 4. "Change the email address" back in the main form focuses the email
+        input again. */
+  resetFocus();
+  registry.get('[data-om-reset]').dispatch('click');
+  assert.equal(focused(), registry.get('[data-om-email]'), 'returning to the form refocuses the email input');
+});
+
+test('the unregister confirmation works as two native activations', async () => {
+  const tokenKey = `afr-owner-mail-${DOMAIN}`;
+  const { registry, calls, store } = setup({
+    storage: { [tokenKey]: 'manage-test-token' },
+    fetchImpl: async (url, init) => {
+      if (init.method === 'DELETE') return jsonResponse(200, { deleted: true });
+      if (url.startsWith('/api/v1/owners/email?')) {
+        return jsonResponse(200, { email_masked: 'o***@example.com', verified: true, notify: true });
+      }
+      return jsonResponse(200, {});
+    },
+  });
+  await flush();
+
+  /* The button is type="button", so Enter fires exactly the same click the
+     mouse does — arm, then execute. No keydown handler is required (and none
+     exists): native activation is the accessible default. */
+  const deleteBtn = registry.get('[data-om-delete]');
+  deleteBtn.dispatch('click'); // first Enter: arm
+  assert.equal(deleteBtn.attrs['data-armed'], '1');
+  assert.equal(deleteBtn.textContent, 'Click again to confirm the unregistration');
+  assert.equal(calls.some((c) => c.init.method === 'DELETE'), false, 'one activation must never delete');
+
+  deleteBtn.dispatch('click'); // second Enter: confirm
+  await flush();
+  const del = calls.find((c) => c.init.method === 'DELETE');
+  assert.ok(del, 'the second activation performs the unregister');
+  assert.equal(store.get(tokenKey), undefined);
 });

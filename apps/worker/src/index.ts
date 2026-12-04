@@ -22,6 +22,7 @@ import { handleAdReport } from './ad-report-page.ts';
 import { recordBadgeReferrer, recordCronRun } from './admin-monitor.ts';
 import { readPublicCharity } from './admin-settings.ts';
 import { applyAipayWebhook, getAipayOrder, pollBillingOrders, runAipayReconcileCron, type AipayEnv } from './aipay.ts';
+import { withAipayConfig } from './aipay-config.ts';
 import type { AdminAccessEnv } from './admin-access.ts';
 import type { AdminLoginEnv } from './admin-login.ts';
 import { githubAuthedFetch, runDailySync } from './cron.ts';
@@ -4626,8 +4627,13 @@ export function boardPollRecordAction(
 }
 
 export default {
-  fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): Response | Promise<Response> {
-    return app.fetch(request, env, ctx);
+  async fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): Promise<Response> {
+    // AIPAY credentials saved in the console (admin_settings, AES-GCM) win
+    // over the deployment secrets; every failure inside falls back to env
+    // (fail-closed in withAipayConfig — never a 500). One injection covers
+    // the API, the webhook and the whole /admin console.
+    const enhanced = await withAipayConfig(createD1Db(env.DB), env);
+    return app.fetch(request, enhanced, ctx);
   },
 
   /** Daily maintenance at 04:30 UTC; the ten-minute trigger only runs the
@@ -4643,9 +4649,11 @@ export default {
         const db = createD1Db(env.DB);
         const startedAt = new Date().toISOString();
         try {
+          // Console-saved credentials (D1) win over the deployment secrets.
+          const aipayEnv = await withAipayConfig(db, env);
           const result = await pollBillingOrders(db, {
-            torch: env.AIPAY_CHARITY_API_KEY?.trim() ? { ...env, AIPAY_API_KEY: env.AIPAY_CHARITY_API_KEY } : undefined,
-            promo: env.AIPAY_PROMO_API_KEY?.trim() ? { ...env, AIPAY_API_KEY: env.AIPAY_PROMO_API_KEY } : undefined,
+            torch: aipayEnv.AIPAY_CHARITY_API_KEY?.trim() ? { ...aipayEnv, AIPAY_API_KEY: aipayEnv.AIPAY_CHARITY_API_KEY } : undefined,
+            promo: aipayEnv.AIPAY_PROMO_API_KEY?.trim() ? { ...aipayEnv, AIPAY_API_KEY: aipayEnv.AIPAY_PROMO_API_KEY } : undefined,
           });
           await syncBoardLedgers(db, 'scan');
           console.log(
@@ -4701,10 +4709,14 @@ export default {
       })());
       return;
     }
-    if (env.AIPAY_RECONCILE_ENABLED === 'true' && env.AIPAY_API_KEY?.trim()) {
+    if (env.AIPAY_RECONCILE_ENABLED === 'true') {
       ctx.waitUntil((async () => {
         const db = createD1Db(env.DB);
-        await runAipayReconcileCron(db, env);
+        // Console-saved credentials (D1) win over the deployment secrets;
+        // without a usable key this run is a no-op, exactly as before.
+        const aipayEnv = await withAipayConfig(db, env);
+        if (!aipayEnv.AIPAY_API_KEY?.trim()) return;
+        await runAipayReconcileCron(db, aipayEnv);
         // An order that AIPAY confirmed while the local ledger did not know
         // it yet (the webhook arrived too early and was ignored) still has to
         // grant the term it paid for — Pro and the data-API plan alike.

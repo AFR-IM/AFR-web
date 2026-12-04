@@ -1,9 +1,11 @@
 ---
 // TorchBoostBoard — homepage paid-boost leaderboard (four time windows).
 // Advertising surface: boosted amounts are never part of the AFR score and
-// never change the natural ranking. Hidden until the API answers; a shop
-// that never sold anything stays invisible, while an open shop shows its
-// (possibly empty) window so the other tabs remain reachable.
+// never change the natural ranking. Hidden until the API answers; a valid
+// answer always shows the board — a closed sales gate adds an "opens soon"
+// notice linking to the charity page instead of hiding the block (entry
+// first, state as it is). A failed fetch or a bad payload keeps the
+// section hidden, as before.
 //
 // URL state: ?torch=day|week|month|all&p=N — read on load, written with
 // history.replaceState so the board is shareable and back-button friendly.
@@ -36,6 +38,8 @@ const copy = {
   next: T('Next', '下一页'),
   page: T('Page {n} of {m}', '第 {n} / {m} 页'),
   empty: T('No boosts in this window yet.', '本窗口暂无助力。'),
+  // Keep both halves in sync with the TorchBoost closed-state copy.
+  soon: T('🔥 Boosting opens soon — learn about the charity pool first →', '火把助力即将开放——先了解公益资金池 →'),
 };
 ---
 
@@ -44,6 +48,10 @@ const copy = {
     <h2>{copy.heading}</h2>
     <span class="sec-note">{copy.note}</span>
   </div>
+
+  <p class="tb-soon" data-torch-soon hidden>
+    <a href={pathFor(locale, '/charity')}>{copy.soon}</a>
+  </p>
 
   <div class="tb-tabs" role="tablist" aria-label={copy.heading}>
     {tabs.map((t) => (
@@ -70,6 +78,16 @@ const copy = {
 </section>
 
 <style>
+  .tb-soon {
+    margin: -2px 0 14px;
+    font-size: 13.5px;
+  }
+  .tb-soon[hidden] {
+    display: none;
+  }
+  .tb-soon a {
+    color: var(--brand-link);
+  }
   .tb-tabs {
     display: flex;
     flex-wrap: wrap;
@@ -187,6 +205,7 @@ const copy = {
     const prev = root.querySelector<HTMLButtonElement>('[data-torch-prev]');
     const next = root.querySelector<HTMLButtonElement>('[data-torch-next]');
     const pageLabel = root.querySelector<HTMLElement>('[data-torch-page]');
+    const soon = root.querySelector<HTMLElement>('[data-torch-soon]');
     const tabButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-torch-tab]'));
     const pageTpl = pageLabel?.textContent?.trim() || 'Page {n} of {m}';
 
@@ -222,11 +241,13 @@ const copy = {
       // The server clamps the page; keep the local state honest so the label
       // and the pager never claim a page that does not exist.
       page = board.page;
+      // Closed gate → the notice under the heading points at the charity
+      // page; an open gate never shows it.
+      if (soon) soon.hidden = board.salesOpen;
       const empty = root?.querySelector<HTMLElement>('[data-torch-empty]');
       if (board.items.length === 0) {
         // An empty window still shows the tabs — the other windows (and the
-        // URL) must stay reachable — unless nothing was ever boosted and the
-        // shop is closed: that board would only advertise a closed feature.
+        // URL) must stay reachable. A closed gate keeps the notice above.
         list.replaceChildren();
         if (pager) pager.hidden = true;
         if (empty) empty.hidden = false;
@@ -260,17 +281,9 @@ const copy = {
       const my = ++token;
       const board = await fetchTorchLeaderboard(tab as 'day' | 'week' | 'month' | 'all', page);
       if (my !== token) return; // a newer click already won
-      if (!board) return; // keep whatever is on screen (or hidden)
-      if (board.items.length === 0 && !board.salesOpen) {
-        // Closed shop, empty window: look at the whole book before deciding
-        // the board has nothing at all to show.
-        const all = await fetchTorchLeaderboard('all', 1);
-        if (my !== token) return;
-        if (!all || all.total === 0) {
-          root!.hidden = true;
-          return;
-        }
-      }
+      if (!board) return; // fetch failed / bad payload: keep whatever is on screen (or hidden)
+      // A valid answer always renders: a closed gate shows the "opens soon"
+      // notice above the (possibly empty) board instead of vanishing.
       render(board);
     }
 

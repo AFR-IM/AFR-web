@@ -7,11 +7,15 @@
 // poll GET /api/v1/torch/status every 5 s with the order id + binding code.
 // When the payment lands, the TorchBadge on the same page updates in place.
 //
-// Fail-closed surfaces: `torch_sales_closed` hides the whole block (we do
-// not advertise a shop that is shut), `torch_cap_reached` explains today's
-// $1,000 per-site cap, 503 says payments are unavailable.
+// Fail-closed surfaces: a closed sales gate (`torch_sales_closed`, or the
+// detail's `salesOpen: false`) no longer hides the block — it swaps the
+// button for an honest "opens soon" panel linking to the charity page with
+// no order path (entry first, state as it is), `torch_cap_reached` explains
+// today's $1,000 per-site cap, 503 says payments are unavailable. A failed
+// detail read still hides the whole block.
 
 import { formatUsd } from '../../data/torch.ts';
+import { pathFor, toLocale } from '../../i18n/loader.ts';
 
 interface Props {
   domain: string;
@@ -21,6 +25,7 @@ interface Props {
 const { domain, locale } = Astro.props;
 const isZh = locale === 'zh-CN';
 const T = (en: string, zh: string) => (isZh ? zh : en);
+const charityHref = pathFor(toLocale(locale), '/charity');
 
 const copy = {
   open: T('Boost this site', '助力本站'),
@@ -50,12 +55,24 @@ const copy = {
   errBilling: T('Payments are temporarily unavailable.', '支付暂不可用。'),
   errGeneric: T('Could not create the order — try again.', '下单失败——请重试。'),
   errNetwork: T('Network error — try again.', '网络错误——请重试。'),
+  // Closed-gate panel — keep both halves in sync with TorchBoard's notice.
+  closedText: T(
+    'Boosting opens soon. Once it opens you can boost this site with USDC — the money goes to the charity pool and never changes the score, the grade or the ranking.',
+    '助力功能即将开放。开放后可在此用 USDC 助力——款项进入公益池，绝不改变评分、等级与排名。',
+  ),
+  closedLink: T('Learn about the charity pool →', '了解公益资金池 →'),
 };
 const presets = [1, 5, 10, 25, 50, 100];
 ---
 
 <div class="torch-boost" data-torch-boost data-domain={domain} data-copy={JSON.stringify(copy)} hidden>
   <button class="btn tb-open" type="button" data-torch-open>{copy.open}</button>
+
+  {/* Closed gate: no order button, no POST path — only the honest state. */}
+  <div class="tb-closed" data-torch-closed hidden>
+    <p class="tb-closed-text">{copy.closedText}</p>
+    <a class="tb-closed-link" href={charityHref}>{copy.closedLink}</a>
+  </div>
 
   <div class="tb-overlay" data-torch-modal hidden>
     <div class="tb-backdrop" data-torch-backdrop></div>
@@ -122,6 +139,29 @@ const presets = [1, 5, 10, 25, 50, 100];
   .tb-open {
     width: 100%;
     justify-content: center;
+  }
+  .tb-closed {
+    display: grid;
+    gap: 6px;
+    padding: 14px 16px;
+    background: var(--bg-surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+  }
+  .tb-closed[hidden] {
+    display: none;
+  }
+  .tb-closed-text {
+    margin: 0;
+    font-size: 13.5px;
+    line-height: 1.65;
+    color: var(--text-2);
+  }
+  .tb-closed-link {
+    font-size: 13.5px;
+    color: var(--brand-link);
+    justify-self: start;
+    padding: 8px 0; /* touch target */
   }
 
   .tb-overlay {
@@ -350,6 +390,7 @@ const presets = [1, 5, 10, 25, 50, 100];
 
     const modal = root.querySelector<HTMLElement>('[data-torch-modal]');
     const openBtn = root.querySelector<HTMLButtonElement>('[data-torch-open]');
+    const closedBox = root.querySelector<HTMLElement>('[data-torch-closed]');
     const payBtn = root.querySelector<HTMLButtonElement>('[data-torch-pay]');
     const custom = root.querySelector<HTMLInputElement>('[data-torch-custom]');
     const errorEl = root.querySelector<HTMLElement>('[data-torch-error]');
@@ -367,12 +408,37 @@ const presets = [1, 5, 10, 25, 50, 100];
     let currentOrder = '';
     let currentCode = '';
 
-    /* ── visibility: only advertise a shop that is open ─────────────────── */
+    /* ── visibility: entry first, state as it is ────────────────────────── */
+    let salesOpen = false;
     fetchTorchDetail(domain).then((detail) => {
-      if (!detail || !detail.salesOpen) root.hidden = true;
-      else root.hidden = false;
+      if (!detail) {
+        // A failed read tells us nothing: keep the block hidden.
+        root.hidden = true;
+        return;
+      }
+      salesOpen = detail.salesOpen;
+      root.hidden = false;
+      if (closedBox) closedBox.hidden = salesOpen;
+      if (openBtn) {
+        openBtn.hidden = !salesOpen;
+        openBtn.disabled = !salesOpen;
+      }
+      if (!salesOpen && modal) modal.hidden = true;
     });
-    // Stays hidden until the API says sales are open.
+    // Closed → the "opens soon" panel replaces the button: no way to order.
+
+    function enterClosedState() {
+      salesOpen = false;
+      if (closedBox) closedBox.hidden = false;
+      if (openBtn) {
+        openBtn.hidden = true;
+        openBtn.disabled = true;
+      }
+      if (modal) modal.hidden = true;
+      stopPolling();
+      hideOrder();
+      root.hidden = false;
+    }
 
     function showError(msg: string) {
       if (!errorEl) return;
@@ -503,6 +569,7 @@ const presets = [1, 5, 10, 25, 50, 100];
 
     /* ── open / close ───────────────────────────────────────────────────── */
     function openModal() {
+      if (!salesOpen) return; // closed gate: no dialog, no order path
       clearError();
       if (doneBox) doneBox.hidden = true;
       hideOrder();
@@ -536,6 +603,7 @@ const presets = [1, 5, 10, 25, 50, 100];
 
     /* ── order ──────────────────────────────────────────────────────────── */
     payBtn?.addEventListener('click', async () => {
+      if (!salesOpen) return; // closed gate: never reach POST /order
       clearError();
       const value = readAmount();
       if (value === null) {
@@ -554,9 +622,9 @@ const presets = [1, 5, 10, 25, 50, 100];
         payBtn.textContent = copy.pay;
         switch (result.error) {
           case 'torch_sales_closed':
-            // Fail closed: never advertise a shop that is shut.
-            root.hidden = true;
-            if (modal) modal.hidden = true;
+            // The gate flipped mid-session: swap to the honest closed state
+            // instead of vanishing — no order path remains.
+            enterClosedState();
             break;
           case 'torch_cap_reached':
             showError(copy.errCap);

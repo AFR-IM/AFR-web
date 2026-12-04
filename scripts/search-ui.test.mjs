@@ -342,3 +342,60 @@ test('zero hits echo the query in the empty state and sync the header box', asyn
   assert.equal(page.headerInputs[1].value, 'ZZ nope');
   assert.equal(page.input.value, 'ZZ nope');
 });
+
+test('the query is highlighted inside every result title', async () => {
+  const entries = [
+    { d: 'ai.example', s: 90, t: 'AI tools hub', c: 'ai-tools' },
+    { d: 'zine.example', s: 70, t: 'Zine about AI agents' },
+    { d: 'mail.example', s: 60, t: 'Mail for AI' },
+  ];
+  const page = await run({ search: '?q=ai', entries });
+  const titleOf = (href) => page.grid.cards
+    .find((c) => c.getAttribute('href') === href)
+    .querySelector('.card-title').innerHTML;
+
+  /* case-insensitive match, marked in place */
+  assert.equal(titleOf('/site/ai.example'), '<mark>AI</mark> tools hub');
+  assert.equal(titleOf('/site/zine.example'), 'Zine about <mark>AI</mark> agents');
+  /* every occurrence is marked, not just the first */
+  const multi = await run({ search: '?q=ai', entries: [{ d: 'm.example', s: 90, t: 'AI for AI agents' }] });
+  assert.equal(
+    multi.grid.cards[0].querySelector('.card-title').innerHTML,
+    '<mark>AI</mark> for <mark>AI</mark> agents',
+  );
+  /* the domain hit keeps working while the title is marked — including
+     the in-word occurrence inside "mail", which the matcher also hit */
+  assert.equal(titleOf('/site/mail.example'), 'M<mark>ai</mark>l for <mark>AI</mark>');
+});
+
+test('titles are escaped before markup: a hostile title can never inject HTML', async () => {
+  const hostile = '<img src=x onerror=alert(1)> AI news';
+  const page = await run({
+    search: '?q=ai',
+    entries: [{ d: 'evil.example', s: 90, t: hostile }],
+  });
+  const html = page.grid.cards[0].querySelector('.card-title').innerHTML;
+  assert.ok(!html.includes('<img'), 'raw markup must never reach innerHTML');
+  assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'), 'the title stays visible as text');
+  assert.equal(html, '&lt;img src=x onerror=alert(1)&gt; <mark>AI</mark> news');
+
+  /* without a query nothing is marked, but the escaping still applies */
+  const browse = await run({ search: '', entries: [{ d: 'evil.example', s: 90, t: '<b>bold</b> title' }] });
+  const plain = browse.grid.cards[0].querySelector('.card-title').innerHTML;
+  assert.equal(plain, '&lt;b&gt;bold&lt;/b&gt; title');
+  assert.ok(!plain.includes('<mark>'));
+});
+
+test('search ships a query highlighter and search cards share DomainCard clamp', () => {
+  assert.match(source, /function highlightTitle/, 'the highlighter must ship');
+  assert.match(source, /title\.innerHTML = highlightTitle\(/, 'titles render through the escaped highlighter');
+  /* Cross-page consistency (review P2): search clones the very same
+     DomainCard template home uses, so the title clamp is the shared
+     two-line rule — no separate one-line truncation can exist. */
+  const card = readFileSync(new URL('../apps/web/src/components/home/DomainCard.astro', import.meta.url), 'utf8');
+  assert.match(card, /-webkit-line-clamp:\s*2/, 'DomainCard clamps titles to two lines everywhere');
+  assert.match(source, /DomainCard site=\{tplSite\}/, 'search renders the shared DomainCard template');
+  /* the compact index carries no strategy tag — the chip is dropped rather
+     than faked (index structure stays untouched) */
+  assert.match(source, /the compact index carries no strategy tag/);
+});

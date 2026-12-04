@@ -20,7 +20,8 @@ import {
 } from './admin-owner-ops.ts';
 import { readPageParams, adminPager, ADMIN_PAGE_SIZE } from './admin-paging.ts';
 import { describeAipaySlots, renderAipayVerificationPage, verifyAipaySlots } from './admin-aipay.ts';
-import { renderConfigPage } from './admin-config.ts';
+import { renderAipayConfigPage, renderConfigPage } from './admin-config.ts';
+import { clearAipayCredentials, deploymentEnvOf, aipayEnvFrom, readAipayCredentialFields, readAipayCredentials, saveAipayCredentials } from './aipay-config.ts';
 import type { AipayEnv } from './aipay.ts';
 import {
   maskSubmitterNote,
@@ -161,6 +162,8 @@ const NOTICES: Record<string, string> = {
   billing_review_cancelled: '订单已取消作废（状态 cancelled），不发放权益；AIPAY 付款页已尝试关闭。',
   scoring_published: '评分版本说明已发布。',
   settings_updated: '设置已保存。',
+  aipay_config_saved: 'AIPAY 凭证已保存（AES-256-GCM 加密存 D1，D1 优先、部署机密兜底）；隔离缓存最多 1 分钟全网生效。',
+  aipay_config_cleared: '后台已保存的 AIPAY 凭证已清除，运行时回退到部署环境配置（Worker secret）。',
   sales_switches_saved: '售卖开关已保存（D1 设置优先，下单闸门立即生效）。',
   ad_prices_saved: '广告价目已保存（只影响之后的新订单，已有订单金额不变）。',
   notify_retried: '通知已重新入队（pending），下一次同步或每日任务的 outbox drain 会投递。',
@@ -616,8 +619,36 @@ export async function handleAdmin(
         <p class="muted"><a href="/admin/settings?format=csv">导出设置 CSV（键 / 值 / 更新时间 / 更新人）</a></p>`);
       }
       if (url.pathname === '/admin/config') {
-        // Pure env projection: no database, no network, no audit row.
-        return page('配置状态', renderConfigPage(env));
+        // Env projection plus the field-name list of the console-saved AIPAY
+        // credentials (presence only — no decryption, no network, no audit).
+        const savedFields = await readAipayCredentialFields(db);
+        // P1-c: the overview reports the DEPLOYMENT bindings' presence — the
+        // enhanced env carries the injected D1 value, which is not a
+        // deployment secret (a D1-only key must never read as 已配置).
+        return page('配置状态', renderConfigPage(deploymentEnvOf(env), savedFields));
+      }
+      if (url.pathname === '/admin/config/aipay') {
+        // The credential sub-page. `verify=1` pulls the three merchant
+        // profiles live (read-only, one 8 s bound) — the same rule as
+        // /admin/aipay-profiles; a plain page load never calls AIPAY.
+        //
+        // ONE fresh snapshot for the whole page (P1-c): field presence and
+        // decrypt status must describe the SAME row state — a separately
+        // cached second read (readAipayCredentialFields) could combine into
+        // a stale "D1 已保存并生效". The page derives the field names from
+        // this read's `fields` itself.
+        const credentials = await readAipayCredentials(db, env, { fresh: true });
+        // Verify against the SAME snapshot as the source table — a second
+        // read could hit a blocked cache and hand verify an entry-injected
+        // stale key while the table reports 解密失败/未配置 (P1 verify/1).
+        const verification = url.searchParams.get('verify') === '1'
+          ? await verifyAipaySlots(aipayEnvFrom(deploymentEnvOf(env), credentials), await readSettings(db), fetchImpl)
+          : undefined;
+        const notice = NOTICES[(url.searchParams.get('notice') ?? '').trim()];
+        return page('AIPAY 凭证配置', renderAipayConfigPage({
+          env: deploymentEnvOf(env), credentials, canWrite: actor.canWrite, notice, slots: verification,
+          fetchedAt: verification ? new Date().toISOString() : undefined,
+        }));
       }
       if (url.pathname === '/admin/aipay-profiles') {
         // Read-only verification: parallel profile pulls, one overall 8 s
@@ -1103,6 +1134,31 @@ export async function handleAdmin(
         return errorPage('设置未保存', result.error ?? '输入不符合要求（名单最多 5 家，地址只能含字母数字与 _ - :）。', '/admin/settings');
       }
       return back('/admin/settings', result.result === 'replayed' ? 'replayed' : 'settings_updated');
+    }
+
+    if (url.pathname === '/admin/config/aipay') {
+      // Red lines: origin + canWrite above, request id claimed in the same
+      // batch as the write-only view insert, read-back verified, 303 notice.
+      // Verification of every newly filled API Key runs inside and aborts
+      // the save (no claim, no write) when AIPAY rejects a key.
+      const result = await saveAipayCredentials(db, {
+        requestId, subject: actor.subject, env, form, fetchImpl,
+      });
+      if (result.result === 'conflict') {
+        return errorPage('凭证未保存', result.error ?? '输入不合法，或 AIPAY 校验未通过。', '/admin/config/aipay');
+      }
+      return back('/admin/config/aipay', result.result === 'replayed' ? 'replayed' : 'aipay_config_saved');
+    }
+
+    if (url.pathname === '/admin/config/aipay/clear') {
+      // Independent request id, independent audit row, independent 303.
+      const result = await clearAipayCredentials(db, {
+        requestId, subject: actor.subject, env,
+      });
+      if (result.result === 'conflict') {
+        return errorPage('凭证未清除', result.error ?? '清除未执行。', '/admin/config/aipay');
+      }
+      return back('/admin/config/aipay', result.result === 'replayed' ? 'replayed' : 'aipay_config_cleared');
     }
 
     return Response.json({ error: 'not_found' }, { status: 404, headers });

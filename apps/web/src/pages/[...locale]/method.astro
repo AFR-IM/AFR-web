@@ -92,6 +92,10 @@ const PROSE = {
         'One scan is one fetch from one network vantage (plus a browser-UA retry when challenged). Sites that serve different markup to crawlers, or vary by geography or A/B test, can present a different page than visitors see.',
       ],
       [
+        'Anti-bot challenge pages',
+        'A 401/403/429/503 reply to the transparent crawler is retried once with a browser user agent. If the site walls that off too, the scan only reads the challenge page: features that exist are recorded as “not present” and homepage-derived signals read low, so the score can understate the site. Even when the fallback recovers the page, the recorded challenge still scores the “no technical wall” check at 0 — content recovery never whitewashes a wall — and the MCP handshake POST never retries with a browser user agent, so a walled /mcp records no handshake.',
+      ],
+      [
         'What it affects',
         'These limits touch homepage-derived signals only — the in-site AI feature signals (C4, up to 7 points) are the main one. Directly fetched files such as robots.txt and llms.txt are unaffected.',
       ],
@@ -179,6 +183,10 @@ const PROSE = {
       [
         '单一观测点',
         '一次扫描 = 一个网络位置的一次抓取（被挑战时另加一次浏览器 UA 回退）。对爬虫返回不同标记、或按地理/AB 测试差异化的站，扫描看到的页面可能与访客不同。',
+      ],
+      [
+        '反爬挑战页',
+        '透明爬虫 UA 收到 401/403/429/503 时会用浏览器 UA 再抓一次。若站点连浏览器 UA 也挡，扫描只能读到挑战页本身：真实存在的功能被记为「无」，首页推导的信号整体偏低，分数可能低于站点的真实水平。即使回退成功取回了页面，已记录的挑战仍让「无技术墙」检查记 0 分——恢复内容不会洗白一堵墙；MCP 握手 POST 从不用浏览器 UA 重试，被挡的 /mcp 记不到握手。',
       ],
       [
         '影响范围',

@@ -945,6 +945,30 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
         return false;
       }
 
+      /* Query hits inside the title are wrapped in <mark>. Every slice of
+         the original string is HTML-escaped before markup is composed, so a
+         hostile title can never inject markup — only our own <mark> tags
+         are ever added (XSS-safe highlight). */
+      function escapeHtml(text) {
+        return text.replace(/[&<>"']/g, function (ch) {
+          return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+        });
+      }
+      function highlightTitle(text, q) {
+        if (!q) return escapeHtml(text);
+        var hay = text.toLowerCase();
+        var out = '';
+        var from = 0;
+        var at = hay.indexOf(q);
+        while (at !== -1) {
+          out += escapeHtml(text.slice(from, at)) +
+            '<mark>' + escapeHtml(text.slice(at, at + q.length)) + '</mark>';
+          from = at + q.length;
+          at = hay.indexOf(q, from);
+        }
+        return out + escapeHtml(text.slice(from));
+      }
+
       /* Grade filter + sort over the query-level hit set. Default order is
          relevance (boundary hits first, score desc inside each tier);
          "score" keeps the index order the server sorted score desc; "az"
@@ -1017,7 +1041,8 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
         var dom = el.querySelector('.card-domain');
         if (dom) dom.textContent = d;
         var title = el.querySelector('.card-title');
-        if (title) title.textContent = t;
+        /* highlight the query after escaping — never raw concatenation */
+        if (title) title.innerHTML = highlightTitle(t, currentQ);
         /* category chip: "other" (Uncategorized) never renders; create the chip
            when the inert template happened to come from an "other" site */
         var host = el.querySelector('.card-chips');

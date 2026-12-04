@@ -143,9 +143,11 @@ test('title: rendered verbatim by the card; only the search INDEX truncates', ()
   assert.ok(catBody.includes('title.textContent = s.title'));
   assert.ok(!/truncate|\.slice\(/.test(catBody), 'category buildCard does not cut titles');
 
-  // search prints the index entry as-is; the 40-char boundary cut lives in
+  // search prints the index entry through the escaped highlighter (verbatim
+  // without a query, <mark>ed with one); the 40-char boundary cut lives in
   // buildSearchEntry (headroom for the same two-line clamp).
-  assert.ok(searchBody.includes('title.textContent = t'));
+  assert.ok(searchBody.includes('title.innerHTML = highlightTitle(t, currentQ)'));
+  assert.ok(searchScript.includes('function highlightTitle'), 'the escaped highlighter ships with the page');
   assert.ok(SEARCH_TITLE_MAX >= 40, `SEARCH_TITLE_MAX=${SEARCH_TITLE_MAX} must fill two card lines`);
   const long = buildSearchEntry({ domain: 'x.io', score: 1, category: 'news', title: `A ${'long '.repeat(30)}title` });
   assert.ok(long.t.endsWith('…') && long.t.length <= SEARCH_TITLE_MAX, 'index truncates with an ellipsis');
@@ -479,7 +481,7 @@ test('search buildCard matches the shared contract; extras are index-contract-em
   assert.equal(card.ring.letter.textContent, 'B');
   assert.equal(card.ring.scoreText.textContent, '66');
   assert.equal(card.domain.textContent, 'shared.example');
-  assert.equal(card.title.textContent, SITE.title, 'index title printed verbatim');
+  assert.equal(card.title.innerHTML, SITE.title, 'index title printed verbatim (escaped, unmarked without a query)');
   assert.equal(card.chip('cat').textContent, 'News');
   // contract-empty: the compact index carries none of these fields
   assert.equal(card.attrs['data-rank'], '');
@@ -506,5 +508,6 @@ test('cross-renderer parity: category card and search card agree on every shared
   assert.equal(cat.ring.letter.textContent, search.ring.letter.textContent);
   assert.equal(cat.ring.scoreText.textContent, search.ring.scoreText.textContent);
   assert.equal(cat.chip('cat').textContent, search.chip('cat').textContent);
-  assert.equal(cat.title.textContent, search.title.textContent);
+  assert.equal(cat.title.textContent, search.title.innerHTML,
+    'same title on both surfaces — the search card only escapes it');
 });

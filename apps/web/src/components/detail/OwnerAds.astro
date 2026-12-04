@@ -31,6 +31,9 @@ const copy = {
   statsLine: t('Exposure {impressions} · Clicks {clicks} · CTR {ctr}', '曝光 {impressions} 次 · 点击 {clicks} 次 · 点击率 {ctr}'),
   statsNote: t('Cumulative since the ad went live, recorded by the system per UTC day; CTR = clicks ÷ exposure.', '自广告上线起累计，由系统按 UTC 日记录；点击率 = 点击 ÷ 曝光'),
   listStats: t('Exposure {impressions} · Clicks {clicks}', '曝光 {impressions} · 点击 {clicks}'),
+  listStatus: t('Showing {n} of {t} orders', '已显示 {n}/{t} 条订单'),
+  listMore: t('Show more orders', '显示更多订单'),
+  listAll: t('All orders shown', '已显示全部订单'),
   viewShort: t('View details', '查看详情'),
   unavailable: t('This placement is no longer offered. You can still check your saved order.', '此广告位已停止销售，你仍可查询已保存的订单。'),
   readError: t('Could not read the order. Try checking again.', '暂时无法读取订单，请重试查询。'),
@@ -132,6 +135,8 @@ const copy = {
     <div class="oa-list" data-oa-list hidden>
       <h3>{t('My ad orders', '我的广告订单')}</h3>
       <ul data-oa-list-items></ul>
+      <p class="oa-hint" data-oa-list-status hidden></p>
+      <button class="btn btn-ghost" type="button" data-oa-list-more hidden>{copy.listMore}</button>
       <p data-oa-list-empty hidden>{t('No ad orders yet.', '暂无广告订单。')}</p>
     </div>
     <form class="oa-group" data-oa-lookup hidden>
@@ -348,6 +353,10 @@ const copy = {
     let order: Order | null = null;
     // null = the list endpoint has not answered yet (older workers have none).
     let orders: Partial<Order>[] | null = null;
+    // The endpoint caps the list at 50 rows; the panel pages it ten at a
+    // time in the browser so a long history never dwarfs the page.
+    const LIST_PAGE = 10;
+    let listShown = LIST_PAGE;
     let orderListVersion = 0;
     let salesOpen = false;
     let offerVersion = 0;
@@ -435,6 +444,7 @@ const copy = {
       get('track').hidden = !knownId && !hasToken;
       get('list').hidden = !hasToken || orders === null;
       get('list-empty').hidden = orders === null || orders.length > 0;
+      syncListPaging();
       lookup.hidden = !hasToken;
       get('locked').hidden = hasToken;
       orderInput.disabled = submitting || reading;
@@ -505,9 +515,34 @@ const copy = {
 
     // Compact rows for the owner's own orders: id · placement · status chip ·
     // schedule · exposure/clicks · a button that reuses the lookup flow.
+    // The list pages ten rows at a time: the status line and the button only
+    // appear once there is a second page, and the button is never re-created
+    // (focus stays on it after each activation — keyboard users keep their
+    // place).
+    function syncListPaging() {
+      const status = get('list-status');
+      const more = get<HTMLButtonElement>('list-more');
+      const total = orders?.length ?? 0;
+      const shown = Math.min(listShown, total);
+      const paged = total > LIST_PAGE;
+      status.hidden = !paged;
+      status.textContent = copy.listStatus
+        .replace('{n}', number.format(shown))
+        .replace('{t}', number.format(total));
+      more.hidden = !paged;
+      const done = shown >= total;
+      more.disabled = done;
+      more.textContent = done ? copy.listAll : copy.listMore;
+    }
+
     function paintOrders(items: Partial<Order>[]) {
       orders = items;
-      const rows = items.map((entry) => {
+      listShown = Math.min(LIST_PAGE, items.length);
+      paintOrderRows();
+    }
+
+    function paintOrderRows() {
+      const rows = (orders ?? []).slice(0, listShown).map((entry) => {
         const row = document.createElement('li');
         row.className = 'oa-row';
         const id = document.createElement('span');
@@ -548,6 +583,7 @@ const copy = {
         return row;
       });
       get('list-items').replaceChildren(...rows);
+      syncListPaging();
     }
 
     async function loadOrders() {
@@ -597,6 +633,12 @@ const copy = {
     }
 
     orderInput.addEventListener('input', render);
+    get<HTMLButtonElement>('list-more').addEventListener('click', () => {
+      const total = orders?.length ?? 0;
+      if (listShown >= total) return;
+      listShown = Math.min(listShown + LIST_PAGE, total);
+      paintOrderRows();
+    });
     lookup.addEventListener('submit', (event) => {
       event.preventDefault();
       void checkOrder(parseId(orderInput.value));

@@ -11,7 +11,8 @@
 //   · a zero-boost site showing an empty badge,
 //   · the leaderboard ignoring the URL it was shared with,
 //   · a paid boost that never updates the badge on the same page,
-//   · advertising a shop whose sales gate is closed.
+//   · a closed sales gate hiding the boost entry instead of showing the
+//     honest "opens soon" state (entry first, state as it is).
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -182,6 +183,7 @@ function loadBoard({ serve, search = '', siteBase = '/site/' }) {
   const prev = makeEl();
   const next = makeEl();
   const pageLabel = makeEl({ textContent: 'Page {n} of {m}' });
+  const soon = makeEl({ hidden: true });
   const tabs = ['day', 'week', 'month', 'all'].map((id) =>
     makeEl({ dataset: { torchTab: id }, attrs: { 'aria-selected': 'false' } }),
   );
@@ -194,6 +196,7 @@ function loadBoard({ serve, search = '', siteBase = '/site/' }) {
       '[data-torch-prev]': prev,
       '[data-torch-next]': next,
       '[data-torch-page]': pageLabel,
+      '[data-torch-soon]': soon,
     },
     childrenAll: { '[data-torch-tab]': tabs },
   });
@@ -217,7 +220,7 @@ function loadBoard({ serve, search = '', siteBase = '/site/' }) {
     AbortController,
     console,
   });
-  return { root, list, pager, prev, next, pageLabel, tabs, calls, replaced };
+  return { root, list, pager, prev, next, pageLabel, soon, tabs, calls, replaced };
 }
 
 const boardResponse = (overrides = {}) => ({
@@ -267,23 +270,40 @@ test('board renders rows as validated text and writes shareable URL state', asyn
   assert.ok(page.replaced.at(-1).includes('p=2'));
 });
 
-test('an empty window still shows the tabs; a closed shop or bad payload stays hidden', async () => {
+test('an empty window still shows the tabs; a closed shop shows the notice, bad payload stays hidden', async () => {
   // Open shop, empty window: the four tabs must stay reachable — hiding the
-  // section would trap the reader on the default tab forever.
+  // section would trap the reader on the default tab forever. No notice.
   const empty = loadBoard({ serve: () => jsonResponse(200, boardResponse({ items: [], total: 0 })) });
   await flush();
   assert.equal(empty.root.hidden, false);
   assert.equal(empty.list.innerHTML, '');
+  assert.equal(empty.soon.hidden, true, 'an open gate needs no notice');
 
-  // Closed shop with nothing at all: the board would only advertise a
-  // closed feature, and the one extra look at the whole book confirms it.
+  // Closed shop with nothing sold: the entry must stay visible — the notice
+  // explains the gate and points at the charity page (new contract).
   const closed = loadBoard({
     serve: () => jsonResponse(200, boardResponse({ items: [], total: 0, salesOpen: false })),
   });
   await flush();
-  assert.equal(closed.root.hidden, true);
+  assert.equal(closed.root.hidden, false, 'a closed shop must not erase the entry');
+  assert.equal(closed.soon.hidden, false, 'the "opens soon" notice shows');
   assert.equal(closed.list.innerHTML, '');
 
+  // Closed shop with history: the rows and the notice show together.
+  const history = loadBoard({ serve: () => jsonResponse(200, boardResponse({ salesOpen: false })) });
+  await flush();
+  assert.equal(history.root.hidden, false);
+  assert.equal(history.soon.hidden, false);
+  assert.match(history.list.innerHTML, /example\.com/);
+
+  // The notice links to the charity page with bilingual copy (static markup).
+  const board = read('components/home/TorchBoard.astro');
+  assert.match(board, /data-torch-soon/);
+  assert.match(board, /pathFor\(locale, '\/charity'\)/, 'the notice links to /charity, locale-aware');
+  assert.match(board, /charity pool/, 'the en half exists');
+  assert.match(board, /先了解公益资金池/, 'the zh half exists');
+
+  // Bad payload and a failed fetch still keep the section hidden.
   const junk = loadBoard({ serve: () => jsonResponse(200, { items: 'nope' }) });
   await flush();
   assert.equal(junk.root.hidden, true);
@@ -324,6 +344,7 @@ function loadBoost({ serveOrder, serveStatus, serveDetail = () => jsonResponse(2
 
   const modal = makeEl({ hidden: true });
   const open = makeEl();
+  const closedBox = makeEl({ hidden: true });
   const pay = makeEl({ textContent: COPY.pay });
   const custom = makeEl();
   const error = makeEl({ hidden: true });
@@ -360,6 +381,7 @@ function loadBoost({ serveOrder, serveStatus, serveDetail = () => jsonResponse(2
     children: {
       '[data-torch-modal]': modal,
       '[data-torch-open]': open,
+      '[data-torch-closed]': closedBox,
       '[data-torch-pay]': pay,
       '[data-torch-custom]': custom,
       '[data-torch-error]': error,
@@ -424,7 +446,7 @@ function loadBoost({ serveOrder, serveStatus, serveDetail = () => jsonResponse(2
     }
   };
 
-  return { root, modal, open, pay, error, orderBox, checkout, code, statusText, done, doneText, badge, badgeText, calls, runTimers };
+  return { root, modal, open, closedBox, pay, error, orderBox, checkout, code, statusText, done, doneText, badge, badgeText, calls, runTimers };
 }
 
 const ORDER = {
@@ -476,16 +498,41 @@ test('boost orders, polls, and credits the badge the moment the payment lands', 
   assert.equal(page.badgeText.textContent, '🔥 $52.5 · 4 boosts · #7 all time');
 });
 
-test('a closed sales gate hides the whole block instead of advertising it', async () => {
+test('a closed sales gate shows the honest "opens soon" state with no way to order', async () => {
   const page = loadBoost({
     serveOrder: () => jsonResponse(403, { error: 'torch_sales_closed' }),
     serveStatus: () => jsonResponse(200, { status: 'pending', amount: 10, paidAt: null }),
     serveDetail: () => jsonResponse(200, { ...DETAIL, salesOpen: false }),
   });
   await flush();
-  assert.equal(page.root.hidden, true, 'closed sales must never show the button');
+  // Entry first: the block stays visible with the closed panel, and the
+  // order button is gone — no path may reach POST /api/v1/torch/order.
+  assert.equal(page.root.hidden, false, 'the entry must stay visible');
+  assert.equal(page.closedBox.hidden, false, 'the closed panel shows');
+  assert.equal(page.open.hidden, true, 'no order button in the closed state');
+  assert.equal(page.open.disabled, true, 'and it cannot be clicked');
+  assert.equal(page.modal.hidden, true);
 
-  // Even if the gate flips mid-session, the order error hides the block again.
+  // Even a forced click must not open the dialog or post an order.
+  page.open.dispatch('click');
+  page.pay.dispatch('click');
+  await flush();
+  assert.equal(page.modal.hidden, true);
+  assert.ok(!page.calls.some((c) => c.url.includes('/torch/order')), 'closed sales must never post an order');
+
+  // The open gate keeps the button and hides the panel.
+  const openGate = loadBoost({
+    serveOrder: () => jsonResponse(201, ORDER),
+    serveStatus: () => jsonResponse(200, { status: 'pending', amount: 10, paidAt: null }),
+  });
+  await flush();
+  assert.equal(openGate.root.hidden, false);
+  assert.equal(openGate.closedBox.hidden, true);
+  assert.equal(openGate.open.hidden, false);
+  assert.equal(openGate.open.disabled, false);
+
+  // Even if the gate flips mid-session, the order error swaps to the closed
+  // state instead of vanishing — and no further order can be posted.
   const flipped = loadBoost({
     serveOrder: () => jsonResponse(403, { error: 'torch_sales_closed' }),
     serveStatus: () => jsonResponse(200, { status: 'pending', amount: 10, paidAt: null }),
@@ -495,8 +542,10 @@ test('a closed sales gate hides the whole block instead of advertising it', asyn
   flipped.open.dispatch('click');
   flipped.pay.dispatch('click');
   await flush();
-  assert.equal(flipped.root.hidden, true);
+  assert.equal(flipped.root.hidden, false, 'the entry stays');
+  assert.equal(flipped.closedBox.hidden, false);
   assert.equal(flipped.modal.hidden, true);
+  assert.equal(flipped.open.disabled, true);
 });
 
 test('the daily cap error shows the $1,000 message and keeps the dialog usable', async () => {

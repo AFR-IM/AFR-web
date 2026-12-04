@@ -2,11 +2,13 @@
 // (apps/web/src/pages/[...locale]/charity.astro) and the build-time ledger
 // mirror (apps/web/scripts/fetch-charity-ledger.mjs).
 //
-// The page ships an empty static shell and fills itself in the browser. Two
+// The page ships an empty static shell and fills itself in the browser. Three
 // guarantees are worth a test:
 //   · the empty state (what production looks like today) never throws,
 //   · ledger rows link to basescan with a validated tx hash — an unvalidated
-//     hash must never become an href.
+//     hash must never become an href,
+//   · the "how to take part" CTA ships bilingual, links to /search, and only
+//     claims sales are open when the API says so.
 // Plus the build rule: a dead ledger endpoint must warn, never fail the build.
 
 import assert from 'node:assert/strict';
@@ -80,17 +82,24 @@ const SELECTORS = [
   '[data-charity-ledger-empty]',
   '[data-charity-load-error]',
   '[data-charity-bar]',
+  '[data-charity-cta-status]',
 ];
 
-function loadPage({ serveCharity, serveLedger }) {
+// The server renders the build-time default (sales are closed today).
+const CTA_SOON = 'Boosting opens soon.';
+const CTA_OPEN = 'Boosting is open';
+
+function loadPage({ serveCharity, serveLedger, serveLeaderboard, locale = 'en' }) {
   const els = new Map(SELECTORS.map((sel) => [sel, makeEl()]));
   // empty states start visible (server-rendered), content blocks and the
   // load-error hint start hidden
   for (const sel of els.keys()) {
     els.get(sel).hidden = !sel.includes('-empty]');
   }
+  els.get('[data-charity-cta-status]').textContent =
+    locale === 'zh-CN' ? '助力功能即将开放。' : CTA_SOON;
   const root = makeEl({
-    dataset: { locale: 'en' },
+    dataset: { locale },
     children: Object.fromEntries(els),
   });
   const document = {
@@ -104,6 +113,13 @@ function loadPage({ serveCharity, serveLedger }) {
       const href = String(url);
       calls.push({ url: href, options: options ?? {} });
       if (href.includes('/charity/ledger')) return Promise.resolve(serveLedger());
+      if (href.includes('/torch/leaderboard')) {
+        return Promise.resolve(
+          serveLeaderboard
+            ? serveLeaderboard()
+            : { ok: false, status: 404, json: async () => ({}) },
+        );
+      }
       if (href.includes('/api/v1/charity')) return Promise.resolve(serveCharity());
       return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
     },
@@ -221,6 +237,69 @@ test('ledger entries render with validated basescan links and anchor ids', async
   assert.match(page.els.get('[data-charity-pool-num]').textContent, /\$120/);
   assert.match(page.els.get('[data-charity-beneficiaries]').innerHTML, /water\.example/);
   assert.match(page.els.get('[data-charity-beneficiaries]').innerHTML, /rel="noopener"/);
+});
+
+test('the CTA guides readers, ships bilingual copy, and only claims open when the API says so', async () => {
+  // Static: the panel exists with both languages, a /search button and the
+  // build-time "opens soon" default.
+  assert.match(source, /data-charity-cta/);
+  assert.match(source, /Want to support a site\?/);
+  assert.match(source, /想支持一个网站/);
+  assert.match(source, /pathFor\(locale, '\/search'\)/, 'the button links to /search, locale-aware');
+  assert.match(source, /选择一个网站/);
+  assert.match(source, /data-charity-cta-status/);
+  assert.match(source, /Boosting opens soon/);
+  assert.match(source, /助力功能即将开放/);
+  assert.match(source, /助力本站/);
+  assert.match(source, /绝不影响评分|never affects your score/);
+
+  const flushAll = async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  const okBoard = (salesOpen) => () =>
+    ok({ tab: 'all', page: 1, pages: 1, total: 1, salesOpen, items: [] });
+
+  // Gate open → the status line flips.
+  const open = loadPage({
+    serveCharity: () => ok(EMPTY_CHARITY),
+    serveLedger: () => ok({ generatedAt: '', entries: [] }),
+    serveLeaderboard: okBoard(true),
+  });
+  await flushAll();
+  assert.match(open.els.get('[data-charity-cta-status]').textContent, /is open/);
+
+  // zh-CN gets the Chinese "open" line.
+  const openZh = loadPage({
+    locale: 'zh-CN',
+    serveCharity: () => ok(EMPTY_CHARITY),
+    serveLedger: () => ok({ generatedAt: '', entries: [] }),
+    serveLeaderboard: okBoard(true),
+  });
+  await flushAll();
+  assert.match(openZh.els.get('[data-charity-cta-status]').textContent, /助力已开放/);
+
+  // Gate closed → the build-time default stays.
+  const closed = loadPage({
+    serveCharity: () => ok(EMPTY_CHARITY),
+    serveLedger: () => ok({ generatedAt: '', entries: [] }),
+    serveLeaderboard: okBoard(false),
+  });
+  await flushAll();
+  assert.equal(closed.els.get('[data-charity-cta-status]').textContent, CTA_SOON);
+
+  // Leaderboard unreachable → never claims open, no throw.
+  const down = loadPage({
+    serveCharity: () => ok(EMPTY_CHARITY),
+    serveLedger: () => ok({ generatedAt: '', entries: [] }),
+    serveLeaderboard: () => {
+      throw new Error('offline');
+    },
+  });
+  await flushAll();
+  assert.equal(down.els.get('[data-charity-cta-status]').textContent, CTA_SOON);
+  assert.equal(down.els.get('[data-charity-load-error]').hidden, true, 'only the CTA fetch failed');
 });
 
 /* ── the build-time mirror ──────────────────────────────────────────────── */
