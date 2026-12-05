@@ -327,3 +327,97 @@ test('the guard fails when the page drops the legacy fallback', () => {
     assert.match(result.failures.join('\n'), /no fallback to the legacy single index/);
   });
 });
+
+// ── the two budgets ────────────────────────────────────────────────────────
+//
+// 160 KB bounds what a *current* page downloads (per shard + the top
+// slice). The legacy whole-catalog file only serves pages cached from
+// before the shards existed, so it has its own, larger retention budget —
+// sharing one number made every build past 8k rated sites print a
+// misleading OVER and delete a file only old shells still read.
+
+import {
+  SEARCH_INDEX_WIRE_BUDGET,
+  SEARCH_LEGACY_WIRE_BUDGET,
+} from '../apps/web/scripts/search-index-contract.mjs';
+
+/** A catalog of `n` entries whose bytes do not compress away (seeded, so
+ *  the measured wire size is reproducible): random domains + random
+ *  40-char titles, sorted score desc then domain asc. */
+function bigCatalog(n) {
+  let a = 20261205;
+  const rnd = () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  const rand = (len) => Array.from({ length: len }, () => chars[Math.floor(rnd() * chars.length)]).join('');
+  const domains = Array.from({ length: n }, () => `${rand(13)}.test`);
+  domains.sort();
+  return domains.map((d, i) => ({ d, s: Math.max(1, 100 - Math.floor(i / 50)), t: rand(40) }));
+}
+
+test('the legacy retention budget sits above the per-payload budget', () => {
+  assert.equal(SEARCH_INDEX_WIRE_BUDGET, 160 * 1024, 'a current page still pays at most 160 KB');
+  assert.ok(
+    SEARCH_LEGACY_WIRE_BUDGET > SEARCH_INDEX_WIRE_BUDGET,
+    'the legacy file needs headroom above what a current page pays',
+  );
+});
+
+test('the guard accepts a legacy file between the two budgets', () => {
+  const entries = bigCatalog(5200);
+  withIndexTree({ entries }, ({ dataDir, indexPath, manifestPath, pagePath }) => {
+    const result = runChecks({
+      dataDir,
+      indexPath,
+      manifestPath,
+      pagePath,
+      buildManifestPath: join(dataDir, 'missing-index.json'),
+    });
+    assert.ok(result.metrics.wireBytes > SEARCH_INDEX_WIRE_BUDGET, 'the fixture must exceed 160 KB');
+    assert.ok(
+      result.metrics.wireBytes < SEARCH_LEGACY_WIRE_BUDGET,
+      `the fixture must stay under the legacy budget (got ${result.metrics.wireBytes} B)`,
+    );
+    assert.deepEqual(result.failures, [], 'a legacy file nobody current downloads may exceed 160 KB');
+  });
+});
+
+test('the guard fails when the legacy file outgrows the legacy budget', () => {
+  const entries = bigCatalog(7600);
+  withIndexTree({ entries }, ({ dataDir, indexPath, manifestPath, pagePath }) => {
+    const result = runChecks({
+      dataDir,
+      indexPath,
+      manifestPath,
+      pagePath,
+      buildManifestPath: join(dataDir, 'missing-index.json'),
+    });
+    assert.ok(result.metrics.wireBytes > SEARCH_LEGACY_WIRE_BUDGET, 'the fixture must exceed 256 KB');
+    assert.ok(result.failures.length > 0, 'expected a failure');
+    assert.match(result.failures.join('\n'), /over the \d+ B legacy budget/);
+    // …and nothing else: the shards themselves are still within budget
+    assert.ok(
+      !/shard ".*" wire size/.test(result.failures.join('\n')),
+      'the per-payload budget is judged per shard, not on the whole catalog',
+    );
+  });
+});
+
+test('fetch-data keeps the two budgets apart (legacy retention vs verdict)', () => {
+  const source = readFileSync(new URL('../apps/web/scripts/fetch-data.mjs', import.meta.url), 'utf8');
+  assert.match(
+    source,
+    /const legacyFits = wireBytes <= SEARCH_LEGACY_WIRE_BUDGET/,
+    'the legacy file is judged against the legacy budget, not the per-payload one',
+  );
+  assert.match(
+    source,
+    /const verdict = shardOk && rawOk/,
+    'the verdict must describe what a current page downloads (shards + raw guard)',
+  );
+  assert.ok(!/const legacyFits = wireBytes <= SEARCH_INDEX_WIRE_BUDGET/.test(source));
+});

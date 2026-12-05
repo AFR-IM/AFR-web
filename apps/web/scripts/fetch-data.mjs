@@ -42,6 +42,7 @@ import {
   SEARCH_INDEX_RAW_PER_ENTRY,
   SEARCH_INDEX_WIRE_BUDGET,
   SEARCH_LEGACY_FILE,
+  SEARCH_LEGACY_WIRE_BUDGET,
   SEARCH_MANIFEST_FILE,
   SEARCH_SHARD_DIR,
   SEARCH_TOP_FILE,
@@ -68,7 +69,10 @@ const LEADERBOARD_SIZE = 50;
 const LATEST_SIZE = 24;
 // The index is served with brotli by Cloudflare, so the cost a visitor pays is
 // the wire size, not the raw JSON. Budgets (SSOT §7b/T7):
-//  - wire budget: 160 KB compressed — measured with brotli, not estimated;
+//  - wire budget: 160 KB compressed — measured with brotli, not estimated —
+//    applied per payload a current page downloads (each shard, the top slice);
+//  - legacy budget: 256 KB compressed for the whole-catalog single file, which
+//    only pre-shard cached pages fetch by name (they have no manifest);
 //  - raw guard: 96 B/entry — linear headroom, not a fixed ceiling, so growth
 //    does not warn before it actually matters.
 // Re-shard before 10k sites regardless (SSOT item 20: on-demand detail pages
@@ -561,9 +565,12 @@ async function main() {
 
   // ── the search index: shards + manifest + the legacy single file ────────
   // The browser reads the manifest first, then fetches the shard(s) it
-  // needs. The legacy single file stays as long as the whole catalog fits
-  // the wire budget: a page cached from before the shards existed asks for
-  // /data/search-index.json by name and must find it.
+  // needs. The legacy single file is kept while it fits the *legacy*
+  // budget: a page cached from before the shards existed asks for
+  // /data/search-index.json by name and has nothing else to read. That
+  // budget is deliberately separate from the 160 KB the browser pays per
+  // payload — dropping the file only because the whole catalog grew past
+  // the per-shard number broke those cached pages for no browser gain.
   const searchJson = `${JSON.stringify(searchIndex)}\n`;
   const searchBytes = Buffer.byteLength(searchJson, 'utf8');
   // The browser pays the compressed size — measure it, do not estimate it.
@@ -674,7 +681,7 @@ async function main() {
   }
 
   const legacyPath = path.join(PUBLIC_DATA_DIR, SEARCH_LEGACY_FILE);
-  const legacyFits = wireBytes <= SEARCH_INDEX_WIRE_BUDGET;
+  const legacyFits = wireBytes <= SEARCH_LEGACY_WIRE_BUDGET;
   if (legacyFits) {
     await writeFile(legacyPath, searchJson, 'utf8');
   } else {
@@ -699,24 +706,29 @@ async function main() {
   console.log(`written    : src/data/generated/index.json, home.json, categories.json, details/*.json (${(detailBytes / 1024).toFixed(0)} KB)`);
   console.log(`             home.json ${(homeBytes / 1024).toFixed(1)} KB · categories.json ${(catBytes / 1024).toFixed(1)} KB`);
   const rawBudget = searchIndex.length * SEARCH_INDEX_RAW_PER_ENTRY;
-  const wireOk = wireBytes <= SEARCH_INDEX_WIRE_BUDGET;
+  // The verdict is about the payloads today's browser downloads: every
+  // shard within the wire budget, and the raw guard holding. The legacy
+  // whole-catalog file has its own (larger) retention budget and is
+  // reported on its own line — it is not a cost any current page pays.
+  const shardOk = shardWireMax <= SEARCH_INDEX_WIRE_BUDGET;
   const rawOk = searchBytes <= rawBudget;
-  const verdict = wireOk && rawOk ? 'within' : 'OVER';
+  const verdict = shardOk && rawOk ? 'within' : 'OVER';
   console.log(
     `search idx : ${searchIndex.length} entries in ${shards.size} shards · ` +
-      `raw ${(searchBytes / 1024).toFixed(1)} KB (budget ${(rawBudget / 1024).toFixed(0)} KB = ` +
-      `${searchIndex.length}×${SEARCH_INDEX_RAW_PER_ENTRY}B) · wire ${(wireBytes / 1024).toFixed(1)} KB br ` +
-      `(budget ${SEARCH_INDEX_WIRE_BUDGET / 1024} KB) — ${verdict}`,
+      `raw ${(searchBytes / 1024).toFixed(1)} KB (guard ${(rawBudget / 1024).toFixed(0)} KB = ` +
+      `${searchIndex.length}×${SEARCH_INDEX_RAW_PER_ENTRY}B) · shard wire max ${(shardWireMax / 1024).toFixed(1)} KB ` +
+      `br (budget ${SEARCH_INDEX_WIRE_BUDGET / 1024} KB) — ${verdict}`,
   );
   console.log(
-    `             largest shard ${(shardWireMax / 1024).toFixed(1)} KB br · ` +
+    `             catalog wire ${(wireBytes / 1024).toFixed(1)} KB br · ` +
       `top slice ${topEntries.length} entries ${(topSize.wire / 1024).toFixed(1)} KB br · ` +
-      `legacy file ${legacyFits ? 'kept' : 'dropped (the catalog outgrew the wire budget)'}`,
+      `legacy file ${legacyFits ? 'kept' : 'dropped'} ` +
+      `(${(wireBytes / 1024).toFixed(1)} KB br ${legacyFits ? '≤' : '>'} ${SEARCH_LEGACY_WIRE_BUDGET / 1024} KB legacy budget)`,
   );
-  if (!wireOk) {
+  if (!legacyFits) {
     console.warn(
-      'search idx OVER wire budget: the browser now reads the shards, so this only means the ' +
-        'legacy single file was dropped',
+      'search idx: the legacy single file was dropped (over the legacy budget) — pages cached ' +
+        'from before the shards lost their only payload; every page built since reads the shards',
     );
   }
 }

@@ -46,6 +46,7 @@ import { fileURLToPath } from 'node:url';
 import {
   SEARCH_INDEX_RAW_PER_ENTRY,
   SEARCH_INDEX_WIRE_BUDGET,
+  SEARCH_LEGACY_WIRE_BUDGET,
   SEARCH_MANIFEST_FILE,
   SEARCH_TOP_FILE,
   assignShards,
@@ -121,13 +122,21 @@ export function runChecks({
     if (!/search-index\.json/.test(page)) {
       failures.push('search page has no fallback to the legacy single index — a payload from before the shards must still work');
     }
+    // The legacy file is deleted once the catalog outgrows its budget, so
+    // the page must have a third stop: the leaderboard slice always ships.
+    if (!/search-index-top\.json/.test(page)) {
+      failures.push(
+        'search page has no fallback to the leaderboard slice — a dropped legacy file would ' +
+          'dead-end the browse case',
+      );
+    }
   }
 
   // ── 2. the legacy single file (only when it has been built) ─────────────
   let legacyEntries = null;
   if (!existsSync(indexPath)) {
     notes.push(
-      `legacy search index not built (${indexPath}) — the catalog outgrew the wire budget, ` +
+      `legacy search index not built (${indexPath}) — the catalog outgrew the legacy wire budget, ` +
         'so the browser reads the shards',
     );
   } else {
@@ -151,11 +160,13 @@ export function runChecks({
       legacyEntries = entries;
       metrics.entries = entries.length;
 
-      // 2a. the wire budget — the browser pays the compressed size
-      if (wire > SEARCH_INDEX_WIRE_BUDGET) {
+      // 2a. the legacy wire budget — only pre-shard cached pages download
+      // this file, so it gets its own (larger) budget; the 160 KB shard
+      // budget above is what a current page pays per payload.
+      if (wire > SEARCH_LEGACY_WIRE_BUDGET) {
         failures.push(
-          `search index wire size ${wire} B is over the ${SEARCH_INDEX_WIRE_BUDGET} B budget ` +
-            `(${Math.round(wire / 1024)} KB > ${SEARCH_INDEX_WIRE_BUDGET / 1024} KB)`,
+          `search index wire size ${wire} B is over the ${SEARCH_LEGACY_WIRE_BUDGET} B legacy budget ` +
+            `(${Math.round(wire / 1024)} KB > ${SEARCH_LEGACY_WIRE_BUDGET / 1024} KB)`,
         );
       }
 
@@ -379,7 +390,8 @@ if (isMain) {
     console.log(
       `search index: ${metrics.entries} entries · raw ${(metrics.rawBytes / 1024).toFixed(1)} KB ` +
         `(guard ${(metrics.rawBudget / 1024).toFixed(0)} KB) · wire ${(metrics.wireBytes / 1024).toFixed(1)} KB br ` +
-        `(budget ${SEARCH_INDEX_WIRE_BUDGET / 1024} KB)`,
+        `(legacy budget ${SEARCH_LEGACY_WIRE_BUDGET / 1024} KB; per-payload budget ` +
+        `${SEARCH_INDEX_WIRE_BUDGET / 1024} KB)`,
     );
   }
   if (metrics.shards !== undefined) {

@@ -331,6 +331,9 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
       var DATA_DIR = '/data/';
       var MANIFEST_URL = DATA_DIR + 'search-index-manifest.json';
       var LEGACY_URL = DATA_DIR + 'search-index.json';
+      /* the leaderboard slice ships unconditionally — the last resort when
+         neither the manifest nor the legacy single file is fetchable */
+      var TOP_URL = DATA_DIR + 'search-index-top.json';
       var matches = []; /* entries matching the current query */
       var domCount = 0; /* result cards currently in the grid */
       var cap = PAGE; /* how many matches may be rendered */
@@ -828,13 +831,28 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
       }
 
       /* The legacy single file — the payload of a build from before the
-         shards existed. It is the whole catalog in one file. */
+         shards existed. It is the whole catalog in one file. The file is
+         dropped once the catalog outgrows its (legacy) budget, so a 404
+         here is a normal state, not a broken deploy: the caller falls on
+         the leaderboard slice instead of dead-ending on a retry loop. */
       function loadLegacy() {
         return fetchJson(LEGACY_URL).then(function (data) {
           var list = normalizeEntries(data);
           INDEX.entries = list;
           INDEX.total = list.length;
           INDEX.full = true;
+          return list;
+        });
+      }
+
+      /* The leaderboard slice straight from its own file — no manifest,
+         no legacy file. It is always published, so the browse case still
+         renders cards when both of the above are unavailable. */
+      function loadTopSlice() {
+        return fetchJson(TOP_URL).then(function (data) {
+          var list = normalizeEntries(data);
+          if (!INDEX.full) INDEX.entries = list;
+          if (!INDEX.total) INDEX.total = list.length;
           return list;
         });
       }
@@ -857,7 +875,10 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
             })
             .catch(function () {
               INDEX.topPromise = null; /* retry on the next interaction */
-              return loadLegacy();
+              return loadLegacy().catch(function () {
+                /* legacy dropped (or unreachable) — the slice still ships */
+                return loadTopSlice();
+              });
             });
         }
         return INDEX.topPromise;
@@ -887,6 +908,10 @@ const loadMoreErrorText = uiText(L.ui, 'loadMoreError', locale);
             })
             .catch(function () {
               INDEX.fullPromise = null; /* retry on the next interaction */
+              /* no top-slice fallback here: a query must see the whole
+                 catalog, and resolving a *partial* list while INDEX.full
+                 stays false would spin the apply() handler forever. The
+                 retry button is the designed path for this failure. */
               return loadLegacy();
             });
         }

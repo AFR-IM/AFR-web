@@ -97,7 +97,7 @@ async function flush() {
 }
 
 /** Run the page script against a fake DOM + fake shard loader. */
-async function run({ search = '', entries = AI_ENTRIES } = {}) {
+async function run({ search = '', entries = AI_ENTRIES, missing = [] } = {}) {
   const sorted = [...entries].sort((a, b) => b.s - a.s || (a.d < b.d ? -1 : 1));
   const top = sorted.slice(0, 2);
   const manifest = {
@@ -111,9 +111,15 @@ async function run({ search = '', entries = AI_ENTRIES } = {}) {
   const fetch = (url) => {
     const u = String(url);
     calls.push(u);
+    /* a URL listed in `missing` answers 404 — the payload was never
+       published (or was dropped by the build), not a network hiccup */
+    if (missing.some((m) => u.includes(m))) {
+      return Promise.resolve({ ok: false, status: 404, json: () => Promise.reject(new Error('404')) });
+    }
     let body = [];
     if (u.includes('search-index-manifest.json')) body = manifest;
     else if (u.includes('search-index-top')) body = top;
+    else if (u.includes('search-index.json')) body = sorted; /* the legacy whole-catalog file */
     else if (u.includes('search-index/')) body = sorted;
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
   };
@@ -324,6 +330,25 @@ test('the plain browse case still loads only the leaderboard slice', async () =>
   assert.ok(!page.calls.some((u) => u.includes('/data/search-index/a.json')), 'no shard download for browse');
   assert.equal(page.cards().length, 2);
   assert.equal(page.count.hidden, true, 'browse count stays silent');
+});
+
+test('the browse case survives a missing manifest: legacy file first', async () => {
+  /* a deploy that published shards but whose manifest is unreachable —
+     the page must still find the whole catalog in the legacy file */
+  const page = await run({ missing: ['search-index-manifest.json'] });
+  assert.ok(page.calls.some((u) => u.includes('search-index.json')), 'legacy fallback is attempted');
+  assert.equal(page.cards().length, AI_ENTRIES.length, 'the legacy file is the whole catalog');
+  assert.equal(page.moreWrap.hidden, true, 'no retry/dead-end surfaced');
+});
+
+test('the browse case survives a missing manifest AND a dropped legacy file', async () => {
+  /* the legacy single file is deleted once the catalog outgrows its
+     budget — the leaderboard slice still ships, so the browse case must
+     render instead of dead-ending on a retry loop */
+  const page = await run({ missing: ['search-index-manifest.json', 'search-index.json'] });
+  assert.ok(page.calls.some((u) => u.includes('search-index-top.json')), 'the slice is the last stop');
+  assert.equal(page.cards().length, 2, 'the browse case renders the leaderboard slice');
+  assert.equal(page.moreWrap.hidden, true, 'no retry/dead-end surfaced');
 });
 
 test('an unusable ?grade= is ignored instead of filtering the list to zero', async () => {

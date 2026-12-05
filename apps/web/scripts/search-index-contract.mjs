@@ -63,11 +63,13 @@
 // falls back to the legacy single file, so a deploy never breaks a cached
 // page.
 //
-// The legacy single file stays as long as the whole catalog fits the wire
-// budget: an old page (a cached HTML shell from before the shards existed)
-// asks for /data/search-index.json and must find it. When the catalog
-// outgrows the budget the file is dropped — by then the old pages are long
-// gone and the shards are the only sensible payload.
+// The legacy single file stays as long as the whole catalog fits the
+// *legacy* budget (SEARCH_LEGACY_WIRE_BUDGET, the higher of the two): an
+// old page (a cached HTML shell from before the shards existed) asks for
+// /data/search-index.json by name and has no other payload to read, so the
+// file must outlive the shells that depend on it. Only when the catalog
+// outgrows that budget is it dropped — every page built since then reads
+// the shards, and the search page degrades to the leaderboard slice.
 
 import { CATEGORY_SLUGS } from '../src/data/categorize.mjs';
 import { gradeFor } from '../../../packages/afr/src/index.ts';
@@ -83,8 +85,23 @@ export const SEARCH_ENTRY_KEYS = ['d', 's', 'c', 't'];
  *  hold — verified by fetch-data's budget line. */
 export const SEARCH_TITLE_MAX = 40;
 
-/** Wire budget: brotli-compressed bytes of the whole index (160 KB). */
+/** Wire budget per payload a *new* page downloads (160 KB brotli).
+ *
+ *  Applied to each shard (a query) and to the leaderboard slice (the
+ *  browse case) — those are the bytes today's browser actually pays. */
 export const SEARCH_INDEX_WIRE_BUDGET = 160 * 1024;
+
+/** Wire budget for the legacy whole-catalog file (256 KB brotli).
+ *
+ *  Two budgets because there are two different payers: the 160 KB shard
+ *  budget bounds what a current page downloads, while this one only caps
+ *  the single file a pre-shard cached page fetches by name (it has no
+ *  manifest to fall back to). Sharing one number made every build past
+ *  8k rated sites print a misleading OVER and delete a file only old
+ *  shells still read. The legacy file is exactly the bytes the shards
+ *  partition, so a query never costs more than the sum of the shards —
+ *  this budget is a retention rule for old pages, not a browser cost. */
+export const SEARCH_LEGACY_WIRE_BUDGET = 256 * 1024;
 
 /** Raw guard: bytes per entry — linear headroom, not a fixed ceiling. */
 export const SEARCH_INDEX_RAW_PER_ENTRY = 96;
